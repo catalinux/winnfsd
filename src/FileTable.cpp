@@ -150,14 +150,21 @@ unsigned long CFileTable::GetIDByPath(const char *path)
     return id;
 }
 
-unsigned char *CFileTable::GetHandleByPath(const char *path, const FileIdentity *expected)
+unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *check)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	if (!path) return NULL;
 	tree_node_<FILE_ITEM> *node;
 	FileIdentity identity = {};
+#ifdef WINNFSD_STORAGE_TEST
+    extern bool NfsTestFailCreateLookup();
+    if (check && NfsTestFailCreateLookup()) return NULL;
+#endif
 	if (!ReadFileIdentity(path, identity)) return NULL;
-	if (expected && !SameFileIdentity(*expected, identity)) return NULL;
+    if (check && !SameFileIdentity(check->expected, identity)) {
+        check->changed = true;
+        return NULL;
+    }
 
 	node = g_FileTree.FindFileItemForPath(path);
 	if (node && !SameFileIdentity(node->data.identity, identity)) {
@@ -292,9 +299,9 @@ unsigned long GetFileID(const char *path)
     return g_FileTable.GetIDByPath(path);
 }
 
-unsigned char *GetFileHandle(const char *path, const FileIdentity *expected)
+unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check)
 {
-    return g_FileTable.GetHandleByPath(path, expected);
+    return g_FileTable.GetHandleByPath(path, check);
 }
 
 bool GetFilePath(unsigned char *handle, std::string &filePath)

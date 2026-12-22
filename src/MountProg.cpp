@@ -1,5 +1,6 @@
 #include "MountProg.h"
 #include "FileTable.h"
+#include "conv.h"
 #include <string.h>
 #include <map>
 #include <fstream>
@@ -50,7 +51,7 @@ static bool FinalDirectoryPath(const std::string &path, std::string &result)
     CloseHandle(handle);
     if (!length || length >= buffer.size()) return false;
     result.assign(&buffer[0], length);
-    while (result.size() > 7 && result.back() == '\\') result.pop_back();
+    while (result.size() > 7 && EndsInPathSeparator(result)) result.pop_back();
     return true;
 }
 
@@ -296,7 +297,8 @@ bool CMountProg::GetPath(char **returnPath)
         m_pInStream->Read(m_pathBuffer, size) != size || m_pInStream->Skip(padding) != padding) return false;
     if (memchr(m_pathBuffer, '\0', size)) return false;
     std::string requested(m_pathBuffer, size);
-    std::replace(requested.begin(), requested.end(), '\\', '/');
+    if (!MultiByteToWideChar(GetACP(), MB_ERR_INVALID_CHARS, requested.c_str(), -1, NULL, 0)) return false;
+    NormalizeMountSeparators(requested);
     while (requested.size() > 1 && requested.back() == '/') requested.pop_back();
     if (requested.empty() || requested[0] != '/') return false;
     for (size_t start = 1; start < requested.size();) {
@@ -310,7 +312,7 @@ bool CMountProg::GetPath(char **returnPath)
     std::string selectedAlias;
     for (const auto &entry : m_PathMap) {
         std::string alias = entry.first;
-        std::replace(alias.begin(), alias.end(), '\\', '/');
+        NormalizeMountSeparators(alias);
         while (alias.size() > 1 && alias.back() == '/') alias.pop_back();
         if (requested.compare(0, alias.size(), alias) != 0 ||
             (alias != "/" && requested.size() > alias.size() && requested[alias.size()] != '/')) continue;
@@ -325,7 +327,7 @@ bool CMountProg::GetPath(char **returnPath)
     std::string root, target;
     if (!FinalDirectoryPath(*selectedRoot, root) || !FinalDirectoryPath(JoinNfsPath(*selectedRoot, suffix), target)) return false;
     if (_strnicmp(root.c_str(), target.c_str(), root.size()) != 0 ||
-        (target.size() > root.size() && root.back() != '\\' && target[root.size()] != '\\') ||
+        (target.size() > root.size() && !EndsInPathSeparator(root) && target[root.size()] != '\\') ||
         target.size() >= sizeof(m_finalPath)) return false;
     RegisterNfsExportRoot(root.c_str());
     memcpy(m_finalPath, target.c_str(), target.size() + 1);
@@ -359,12 +361,7 @@ bool CMountProg::ReadPathsFromFile(const char* sFileName)
 				paths.push_back(paths[0]);
 			}
 
-			// clean path, trim spaces and slashes (except drive letter)
-			paths[0].erase(paths[0].find_last_not_of(" ") + 1);
-			if (paths[0].size() < 2 || (paths[0].substr(paths[0].size() - 2) != ":\\" && paths[0].substr(paths[0].size() - 2) != ":/")) {
-				paths[0].erase(paths[0].find_last_not_of("/\\ ") + 1);
-			}
-
+			// Export uses FormatPath for both file and command-line paths.
 			Export(paths[0].c_str(), paths[1].c_str());
 		}
 	} else {
@@ -391,16 +388,6 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 		len--;
 	}
 
-	//Remove windows tail slashes (except when its only a drive letter)
-	while (len > 1 && *(pPath + len - 2) != ':' && *(pPath + len - 1) == '\\') {
-		len--;
-	}
-
-	//Remove unix tail slashes
-	while (len > 1 && *(pPath + len - 2) != ':' && *(pPath + len - 1) == '/') {
-		len--;
-	}
-
 	//Is comment?
 	if (*pPath == '#') {
 		return NULL;
@@ -417,6 +404,10 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 		len--;
 	}
 
+	std::string trimmed(pPath, len);
+	while (trimmed.size() > 1 && trimmed[trimmed.size() - 2] != ':' &&
+	       (trimmed.back() == '/' || EndsInPathSeparator(trimmed))) trimmed.pop_back();
+	len = trimmed.size();
 	if (len < 1) {
 		return NULL;
 	}
@@ -465,8 +456,8 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 		bool extendedUnc = len > 8 && _strnicmp(result, "\\\\?\\UNC\\", 8) == 0;
 		if (uncPath || extendedUnc) {
 			const char *server = result + (extendedUnc ? 8 : 2);
-			const char *separator = strchr(server, '\\');
-			if (!separator || separator == server || !separator[1]) uncPath = extendedUnc = false;
+			const size_t separator = PathSeparator(server, true);
+			if (separator == std::string::npos || !separator || !server[separator + 1]) uncPath = extendedUnc = false;
 		}
 		if (!drivePath && !uncPath && !extendedUnc) {
 			printf("Path %s format is incorrect.\n", pPath);
@@ -481,11 +472,9 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 			//transform Windows format to mount path d:\work => /d/work
             result[1] = result[0];
             result[0] = '/';
-			for (size_t i = 2; i < strlen(result); i++) {
-				if (result[i] == '\\') {
-                    result[i] = '/';
-				}
-			}
+			std::string alias(result);
+			NormalizeMountSeparators(alias);
+			strcpy_s(result, len + 1, alias.c_str());
 		} else if (pPath[0] != '/') { //check path alias format
 			printf("Path alias format is incorrect.\n");
 			printf("Please use a path like /exports\n");

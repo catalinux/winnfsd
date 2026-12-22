@@ -428,15 +428,13 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
     Read(&new_attributes);
     Read(&guard);
     stat = CheckFile(cStr);
-    if (stat == NFS3_OK && new_attributes.size.set_it &&
-        (GetFileAttributesA(cStr) & FILE_ATTRIBUTE_REPARSE_POINT)) stat = NFS3ERR_INVAL;
+#ifdef WINNFSD_RACE_TEST
+    if (stat == NFS3_OK) NfsTestBeforeFileOpen(cStr, NFSPROC3_SETATTR);
+#endif
     obj_wcc.before.attributes_follow = GetFileAttributesForNFS(cStr, &obj_wcc.before.attributes, &requestHandle);
 
     if (stat == NFS3_OK && (new_attributes.mode.set_it || new_attributes.size.set_it ||
         new_attributes.mtime.set_it == SET_TO_SERVER_TIME || new_attributes.atime.set_it == SET_TO_SERVER_TIME)) {
-#ifdef WINNFSD_RACE_TEST
-        NfsTestBeforeFileOpen(cStr, 2);
-#endif
         DWORD access = FILE_READ_ATTRIBUTES;
         if (new_attributes.mode.set_it || new_attributes.mtime.set_it == SET_TO_SERVER_TIME ||
             new_attributes.atime.set_it == SET_TO_SERVER_TIME) access |= FILE_WRITE_ATTRIBUTES;
@@ -446,10 +444,12 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
         if (hFile == INVALID_HANDLE_VALUE) stat = NFS3ERR_IO;
         else if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(hFile))) stat = NFS3ERR_STALE;
         else {
-            if (new_attributes.mode.set_it) {
+            if (new_attributes.size.set_it || new_attributes.mode.set_it) {
                 FILE_BASIC_INFO info;
                 if (!GetFileInformationByHandleEx(hFile, FileBasicInfo, &info, sizeof(info))) stat = NFS3ERR_IO;
-                else {
+                else if (new_attributes.size.set_it && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                    stat = NFS3ERR_INVAL;
+                else if (new_attributes.mode.set_it) {
                     // This server deliberately grants write permission for SETATTR modes.
                     info.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
                     if (!info.FileAttributes) info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
@@ -552,8 +552,6 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
 {
     PrintLog("READLINK");
     std::string path;
-    char *pMBBuffer = 0;
-
     post_op_attr symlink_attributes;
     nfspath3 data = nfspath3();
 
@@ -591,70 +589,32 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
                     CloseHandle(hFile);
                     throw __LINE__;
                 }
-                std::string finalSymlinkPath;
-                if (lpOutBuffer->ReparseTag == IO_REPARSE_TAG_SYMLINK || lpOutBuffer->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
-                {
-                    if (lpOutBuffer->ReparseTag == IO_REPARSE_TAG_SYMLINK)
-                    {
-                        size_t base = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
-                        if (bytesReturned < base) { free(lpOutBuffer); CloseHandle(hFile); throw __LINE__; }
-                        size_t offset = lpOutBuffer->SymbolicLinkReparseBuffer.PrintNameOffset;
-                        size_t length = lpOutBuffer->SymbolicLinkReparseBuffer.PrintNameLength;
-                        if (((offset | length) & 1) || offset > bytesReturned - base || length > bytesReturned - base - offset) {
-                            free(lpOutBuffer); CloseHandle(hFile); throw __LINE__;
-                        }
-                        size_t plen = lpOutBuffer->SymbolicLinkReparseBuffer.PrintNameLength / sizeof(WCHAR);
-                        WCHAR *szPrintName = new WCHAR[plen + 1];
-                        wcsncpy_s(szPrintName, plen + 1, &lpOutBuffer->SymbolicLinkReparseBuffer.PathBuffer[lpOutBuffer->SymbolicLinkReparseBuffer.PrintNameOffset / sizeof(WCHAR)], plen);
-                        szPrintName[plen] = 0;
-                        std::wstring wStringTemp(szPrintName);
-                        delete[] szPrintName;
-                        std::string cPrintName(wStringTemp.begin(), wStringTemp.end());
-                        finalSymlinkPath.assign(cPrintName);
-                        // TODO: Revisit with cleaner solution
-                        if (!PathIsRelative(cPrintName.c_str()))
-                        {
-                            std::string strFromChar;
-                            strFromChar.append("\\\\?\\");
-                            strFromChar.append(cPrintName);
-                            char szOut[MAX_PATH] = "";
-                            PathRelativePathTo(szOut, cStr, FILE_ATTRIBUTE_NORMAL, strFromChar.c_str(), FILE_ATTRIBUTE_DIRECTORY);
-                            std::string symlinkPath(szOut);
-                            finalSymlinkPath.assign(symlinkPath);
-                        }
-                    }
-
-                    // TODO: Revisit with cleaner solution
-                    if (lpOutBuffer->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
-                    {
-                        size_t base = FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
-                        if (bytesReturned < base) { free(lpOutBuffer); CloseHandle(hFile); throw __LINE__; }
-                        size_t offset = lpOutBuffer->MountPointReparseBuffer.SubstituteNameOffset;
-                        size_t length = lpOutBuffer->MountPointReparseBuffer.SubstituteNameLength;
-                        if (((offset | length) & 1) || offset > bytesReturned - base || length > bytesReturned - base - offset) {
-                            free(lpOutBuffer); CloseHandle(hFile); throw __LINE__;
-                        }
-                        size_t slen = lpOutBuffer->MountPointReparseBuffer.SubstituteNameLength / sizeof(WCHAR);
-                        WCHAR *szSubName = new WCHAR[slen + 1];
-                        wcsncpy_s(szSubName, slen + 1, &lpOutBuffer->MountPointReparseBuffer.PathBuffer[lpOutBuffer->MountPointReparseBuffer.SubstituteNameOffset / sizeof(WCHAR)], slen);
-                        szSubName[slen] = 0;
-                        std::wstring wStringTemp(szSubName);
-                        delete[] szSubName;
-                        std::string target(wStringTemp.begin(), wStringTemp.end());
-                        target.erase(0, 2);
-                        target.insert(0, 2, '\\');
-                        char szOut[MAX_PATH] = "";
-                        PathRelativePathTo(szOut, cStr, FILE_ATTRIBUTE_NORMAL, target.c_str(), FILE_ATTRIBUTE_DIRECTORY);
-                        std::string symlinkPath = szOut;
-                        finalSymlinkPath.assign(symlinkPath);
-                    }
-
-                    // write path always with / separator, so windows created symlinks work too
-                    std::replace(finalSymlinkPath.begin(), finalSymlinkPath.end(), '\\', '/');
-                    if (finalSymlinkPath.size() > MAXPATHLEN) { free(lpOutBuffer); CloseHandle(hFile); throw __LINE__; }
-                    data.Set(const_cast<char *>(finalSymlinkPath.c_str()));
-                } else {
+                const bool symlink = lpOutBuffer->ReparseTag == IO_REPARSE_TAG_SYMLINK;
+                if (!symlink && lpOutBuffer->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
                     stat = NFS3ERR_INVAL;
+                } else {
+                    const size_t base = symlink ?
+                        FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) :
+                        FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
+                    if (bytesReturned < base) {
+                        stat = NFS3ERR_IO;
+                    } else {
+                        const auto &symbol = lpOutBuffer->SymbolicLinkReparseBuffer;
+                        const auto &mount = lpOutBuffer->MountPointReparseBuffer;
+                        const size_t offset = symlink ? symbol.PrintNameOffset : mount.SubstituteNameOffset;
+                        const size_t length = symlink ? symbol.PrintNameLength : mount.SubstituteNameLength;
+                        if (((offset | length) & 1) || offset > bytesReturned - base ||
+                            length > bytesReturned - base - offset) {
+                            stat = NFS3ERR_IO;
+                        } else {
+                            const WCHAR *buffer = symlink ? symbol.PathBuffer : mount.PathBuffer;
+                            std::wstring target(buffer + offset / sizeof(WCHAR), length / sizeof(WCHAR));
+                            std::string encoded;
+                            if (!FormatLinkTarget(cStr, target, encoded) || encoded.size() > MAXPATHLEN)
+                                stat = NFS3ERR_IO;
+                            else data.Set(&encoded[0]);
+                        }
+                    }
                 }
                 free(lpOutBuffer);
             }
@@ -948,9 +908,12 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(path, NFSPROC3_CREATE);
 #endif
-        obj.handle_follows = GetFileHandle(path, &obj.handle, &created);
-        if (!obj.handle_follows) stat = NFS3ERR_STALE;
-        else obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes, &obj.handle);
+        FileIdentityCheck check = { created, false };
+        obj.handle_follows = GetFileHandle(path, &obj.handle, &check);
+        if (check.changed) stat = NFS3ERR_STALE;
+        // Both post-op fields are optional when the successful CREATE cannot be re-read.
+        obj_attributes.attributes_follow = obj.handle_follows &&
+            GetFileAttributesForNFS(path, &obj_attributes.attributes, &obj.handle);
     }
     
     dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
@@ -1809,9 +1772,9 @@ nfsstat3 CNFS3Prog::CheckFile(const char *directory, const char *fullPath)
     return NFS3_OK;
 }
 
-bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject, const FileIdentity *expected)
+bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCheck *check)
 {
-	unsigned char *handle = path && pObject && IsNfsPathAllowed(path) ? ::GetFileHandle(path, expected) : NULL;
+	unsigned char *handle = path && pObject && IsNfsPathAllowed(path) ? ::GetFileHandle(path, check) : NULL;
 	if (!handle) {
 		PrintLog("no filehandle(path %s)", path);
 		return false;

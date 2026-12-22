@@ -224,7 +224,7 @@ typedef struct _REPARSE_DATA_BUFFER {
 	};
 } REPARSE_DATA_BUFFER, *PREPARSE_DATA_BUFFER;
 
-struct FileIdentity;
+struct FileIdentityCheck;
 
 class CNFS3Prog : public CRPCProg
 {
@@ -295,7 +295,7 @@ class CNFS3Prog : public CRPCProg
     nfsstat3 ReadDirectoryEntries(bool plus);
     nfsstat3 CheckFile(const char *fullPath);
     nfsstat3 CheckFile(const char *directory, const char *fullPath);
-    bool GetFileHandle(const char *path, nfs_fh3 *pObject, const FileIdentity *expected = nullptr);
+    bool GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCheck *check = nullptr);
     bool GetFileAttributesForNFS(const char *path, wcc_attr *pAttr, const nfs_fh3 *expected = nullptr);
     bool GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const nfs_fh3 *expected = nullptr);
     UINT32 FileTimeToPOSIX(FILETIME ft);

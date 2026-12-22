@@ -14,6 +14,13 @@ struct FileIdentity
     unsigned long creationTimeHigh, creationTimeLow;
 };
 
+// A failed lookup alone does not establish that the object was replaced.
+struct FileIdentityCheck
+{
+    const FileIdentity &expected;
+    bool changed;
+};
+
 typedef struct
 {
     char *path;
@@ -26,7 +33,7 @@ class CFileTable
 {
     public:
     unsigned long GetIDByPath(const char *path);
-    unsigned char *GetHandleByPath(const char *path, const FileIdentity *expected = nullptr);
+    unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr);
     bool GetPathByHandle(unsigned char *handle, std::string &path);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
@@ -48,7 +55,7 @@ std::string JoinNfsPath(const std::string &directory, const std::string &child);
 extern bool FileExists(const char *path);
 extern unsigned long GetFileID(const char *path);
 bool ReadHandleIdentity(void *handle, FileIdentity &identity);
-extern unsigned char *GetFileHandle(const char *path, const FileIdentity *expected = nullptr);
+extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check = nullptr);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
 extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
 extern void RegisterNfsExportRoot(const char *path);

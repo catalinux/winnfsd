@@ -20,8 +20,13 @@ static CNFS3Prog program;
 static std::string root;
 static Bytes directory;
 static unsigned flushes;
-enum Fault { None, ShortWrite, FullDisk, FlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate };
+enum Fault { None, ShortWrite, FullDisk, FlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup };
 static Fault fault;
+
+bool NfsTestFailCreateLookup()
+{
+    return fault == FailCreateLookup;
+}
 
 BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPOVERLAPPED)
 {
@@ -197,38 +202,38 @@ static Bytes lookup(const char *name)
     return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
 }
 
-static void checkLink(const Bytes &link)
+static void checkLink(const Bytes &link, const std::string &name)
 {
     CHECK(lookup("symbolic") == link);
     CHECK(get(request(1, link, 0), 4) == 5); // NF3LNK
     const auto reply = request(5, link, 0);
     size_t pos = 8 + (get(reply, 4) ? 84 : 0);
-    CHECK(get(reply, pos) == 6 && reply.size() >= pos + 10);
-    CHECK(memcmp(reply.data() + pos + 4, "target", 6) == 0);
+    CHECK(get(reply, pos) == name.size() && reply.size() >= pos + 4 + name.size());
+    CHECK(memcmp(reply.data() + pos + 4, name.data(), name.size()) == 0);
 }
 
-static void checkSymlink()
+static void checkSymlink(const std::string &name)
 {
-    const auto path = root + "\\symbolic", target = root + "\\target", moved = root + "\\moved";
-    if (!CreateSymbolicLinkA(path.c_str(), "target", SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) &&
-        !CreateSymbolicLinkA(path.c_str(), "target", 0)) {
+    const auto path = root + "\\symbolic", target = root + "\\" + name, moved = root + "\\moved";
+    if (!CreateSymbolicLinkA(path.c_str(), name.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) &&
+        !CreateSymbolicLinkA(path.c_str(), name.c_str(), 0)) {
         CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
         puts("SKIP symlink test: Windows requires Developer Mode or symlink privilege");
         return;
     }
     const auto link = lookup("symbolic");
-    checkLink(link); // dangling
+    checkLink(link, name); // dangling
     save(target, "FIRST", 5);
-    checkLink(link);
+    checkLink(link, name);
     CHECK(MoveFileA(target.c_str(), moved.c_str()));
     save(target, "SECOND", 6);
-    checkLink(link);
+    checkLink(link, name);
     Bytes truncate = link;
     for (unsigned v : {0, 0, 0, 1, 0, 0, 0, 0, 0}) word(truncate, v);
     request(2, truncate, 22);
     CHECK(contents(target) == "SECOND" && contents(moved) == "FIRST");
     CHECK(DeleteFileA(target.c_str()) && DeleteFileA(moved.c_str()));
-    checkLink(link);
+    checkLink(link, name);
     request(12, entry("symbolic"), 0);
     CHECK(GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES);
     puts("PASS symlink identity, dangling LOOKUP/READLINK, target replacement, SETATTR and REMOVE");
@@ -245,6 +250,13 @@ static void checkCp932()
         puts("SKIP CP932 filesystem calls: Windows did not select code page 932");
         return;
     }
+    std::string target;
+    CHECK(FormatLinkTarget("link", L"dir\\\u8868.txt", target));
+    CHECK(target == std::string("dir/") + name);
+    CHECK(FormatLinkTarget("link", L"\u8868", target) && target == "\x95\x5c");
+    CHECK(!FormatLinkTarget("link", L"\xD83D\xDE00", target));
+    puts("PASS CP932 relative symlink target, separators and unrepresentable characters");
+    checkSymlink(name);
     create(name, 2, 0);
     const auto original = lookup(name);
     writeData(original, 2, 0);
@@ -371,7 +383,25 @@ int main(int argc, char **argv)
     create("other", 0, 0, 0, true);
     CHECK(contents(other).empty());
     puts("PASS RENAME: self, hardlink, sharing failure, replacement and handle identity");
-    checkSymlink();
+    for (unsigned mode : {0u, 1u, 2u}) {
+        fault = FailCreateLookup;
+        const auto reply = create("optional", mode, 0);
+        fault = None;
+        CHECK(get(reply, 4) == 0 && get(reply, 8) == 0); // absent handle and attributes
+        const auto file = lookup("optional");
+        writeData(file, 2, 0);
+        CHECK(contents(root + "\\optional") == "DATA");
+        if (mode == 2) {
+            fault = FailCreateLookup;
+            const auto replay = create("optional", mode, 0);
+            fault = None;
+            CHECK(get(replay, 4) == 0 && get(replay, 8) == 0);
+            CHECK(lookup("optional") == file && contents(root + "\\optional") == "DATA");
+        }
+        request(12, entry("optional"), 0);
+    }
+    puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
+    checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
     CHECK(RemoveDirectoryA(root.c_str()));
     return 0;

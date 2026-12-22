@@ -32,7 +32,34 @@ static void put32(unsigned char *buffer, unsigned int value)
     buffer[2] = (unsigned char)(value >> 8); buffer[3] = (unsigned char)value;
 }
 
-static int runRace(int procedure, unsigned int stable = 0)
+// A junction exercises a real reparse point without requiring symlink privileges.
+static bool makeJunction(const std::string &path, const std::string &destination)
+{
+    WCHAR target[MAX_PATH];
+    int count = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, destination.c_str(), -1, target, MAX_PATH);
+    if (count < 5 || wcsncmp(target, L"\\\\?\\", 4) != 0) return false;
+    target[1] = L'?'; // extended Win32 path to NT substitute name
+    alignas(REPARSE_DATA_BUFFER) unsigned char storage[MAXIMUM_REPARSE_DATA_BUFFER_SIZE] = {};
+    auto *point = reinterpret_cast<REPARSE_DATA_BUFFER *>(storage);
+    point->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+    auto &mount = point->MountPointReparseBuffer;
+    mount.SubstituteNameLength = (USHORT)((count - 1) * sizeof(WCHAR));
+    mount.PrintNameOffset = (USHORT)(count * sizeof(WCHAR));
+    memcpy(mount.PathBuffer, target, mount.PrintNameOffset);
+    DWORD length = FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer) +
+                   mount.PrintNameOffset + sizeof(WCHAR);
+    point->ReparseDataLength = (USHORT)(length - FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer));
+    if (!CreateDirectoryA(path.c_str(), NULL)) return false;
+    HANDLE dir = CreateFileA(path.c_str(), GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return false;
+    DWORD returned = 0;
+    bool ok = DeviceIoControl(dir, FSCTL_SET_REPARSE_POINT, point, length, NULL, 0, &returned, NULL) != 0;
+    CloseHandle(dir);
+    return ok;
+}
+
+static int runRace(int procedure, unsigned int stable = 0, bool junction = false)
 {
     char cwd[MAX_PATH];
     if (!GetCurrentDirectoryA(MAX_PATH, cwd)) return 1;
@@ -47,6 +74,8 @@ static int runRace(int procedure, unsigned int stable = 0)
     root = canonical;
     RegisterNfsExportRoot(root.c_str());
     std::string file = root + "\\file", old = root + "\\old";
+    const std::string target = root + "\\target", prepared = root + "\\prepared";
+    if (junction && (!CreateDirectoryA(target.c_str(), NULL) || !makeJunction(prepared, target))) return 7;
     if (procedure != 8 && !writeFile(file, "original")) return 4;
     unsigned char *handle = GetFileHandle(procedure == 3 || procedure == 8 ? root.c_str() : file.c_str());
     if (!handle) return 5;
@@ -82,7 +111,8 @@ static int runRace(int procedure, unsigned int stable = 0)
     bool replacedOk = false;
     std::thread worker([&]() {
         if (WaitForSingleObject(checked, 5000) == WAIT_OBJECT_0)
-            replacedOk = MoveFileA(file.c_str(), old.c_str()) && (procedure == 3 || writeFile(file, "replacement"));
+            replacedOk = MoveFileA(file.c_str(), old.c_str()) &&
+                (procedure == 3 || (junction ? MoveFileA(prepared.c_str(), file.c_str()) : writeFile(file, "replacement")));
         SetEvent(replaced);
     });
     CNFS3Prog program;
@@ -102,9 +132,16 @@ static int runRace(int procedure, unsigned int stable = 0)
                    memcmp(output + 4, absent, replySize - 4) == 0;
     }
     WIN32_FILE_ATTRIBUTE_DATA attrs = {};
-    bool intact = GetFileAttributesExA(procedure == 3 ? old.c_str() : file.c_str(),
-        GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == (procedure == 3 ? 8 : 11);
-    if (procedure != 3) {
+    const bool checkOld = procedure == 3 || junction;
+    bool intact = GetFileAttributesExA(checkOld ? old.c_str() : file.c_str(),
+        GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == (checkOld ? 8 : 11);
+    if (junction) {
+        DWORD flags = GetFileAttributesA(file.c_str());
+        intact = intact && flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_REPARSE_POINT);
+        RemoveDirectoryA(file.c_str());
+        RemoveDirectoryA(prepared.c_str());
+        RemoveDirectoryA(target.c_str());
+    } else if (procedure != 3) {
         char bytes[12] = {};
         FILE *replacement = fopen(file.c_str(), "rb");
         intact = intact && replacement && fread(bytes, 1, sizeof(bytes), replacement) == 11 &&
@@ -114,7 +151,8 @@ static int runRace(int procedure, unsigned int stable = 0)
     CloseHandle(checked); CloseHandle(replaced);
     DeleteFileA(file.c_str()); DeleteFileA(old.c_str()); RemoveDirectoryA(root.c_str());
     if (!replacedOk || result != PRC_OK || !rejected || !intact) {
-        fprintf(stderr, "procedure %d, stable %u failed\n", procedure, stable);
+        fprintf(stderr, "procedure %d, stable %u, junction %d failed, status %u\n",
+                procedure, stable, junction, stream.GetOutputSize() >= 4 ? output[3] : 255);
         return 6;
     }
     return 0;
@@ -124,6 +162,8 @@ int main()
 {
     if (runRace(3) || runRace(2) || runRace(6) || runRace(7, 0) || runRace(7, 2)) return 1;
     if (runRace(8, 0) || runRace(8, 1) || runRace(8, 2)) return 1;
+    if (runRace(2, 0, true)) return 1;
+    puts("PASS SETATTR: file replaced with junction returns STALE before size validation");
     puts("PASS LOOKUP, CREATE in all modes, SETATTR, READ and WRITE replacement races and stale XDR");
     return 0;
 }

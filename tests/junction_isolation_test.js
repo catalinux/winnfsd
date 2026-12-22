@@ -8,9 +8,14 @@ const { spawn } = require('child_process');
 
 const root = path.resolve(__dirname, '..', 'build-codex');
 const prefix = `junction-test-${process.pid}`;
-const exported = path.join(root, prefix + '-export');
+// Run with a server built with tests/cp932.manifest for the CP932 cases.
+const cp932 = process.env.WINNFSD_TEST_CP932 === '1';
+const table = Buffer.from([0x95, 0x5c]); // U+8868
+const exportBase = path.join(root, prefix + '-export');
+const exported = exportBase + (cp932 ? '\u8868' : '');
+const pathFile = path.join(root, prefix + '-paths.txt');
 const outside = path.join(root, prefix + '-outside');
-const inside = path.join(exported, 'inside');
+const inside = path.join(exported, cp932 ? '\u8868' : 'inside');
 const link = path.join(exported, 'link');
 const exe = process.env.CODEX_TEST_SERVER_EXE || path.join(root, 'next', 'out', 'WinNFSd.exe');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -56,8 +61,12 @@ async function checkLink(rootHandle,dir) {
     assert.equal(body.readUInt32BE(0),0,'READLINK failed');
     assert.equal(body.readUInt32BE(4),1);
     assert.equal(body.readUInt32BE(8),5,'expected NF3LNK');
-    const target=body.subarray(96,96+body.readUInt32BE(92)).toString();
-    assert.equal(path.resolve(exported,target),inside,'READLINK must be relative to the parent');
+    const target=body.subarray(96,96+body.readUInt32BE(92));
+    assert.equal(target.length,body.readUInt32BE(92));
+    if (cp932) {
+        assert.deepStrictEqual(target.subarray(0,2).equals(Buffer.from('./')) ? target.subarray(2) : target,
+            table, 'READLINK corrupted CP932 target');
+    } else assert.equal(path.resolve(exported,target.toString()),inside,'READLINK must be relative to the parent');
 }
 async function checkTargetReplacement(rootHandle,dir) {
     const moved=inside+'-saved';
@@ -74,6 +83,10 @@ async function checkTargetReplacement(rootHandle,dir) {
             assert.equal(result.accept,0);
             assert.equal(result.body.readUInt32BE(0),0);
             assert.equal(fs.statSync(inside).mtimeMs,stamp.getTime(),'SETATTR changed the target');
+            const truncate=words(0,0,0,1,0,0,0,0,0);
+            const invalid=await rpc(nfsPort,100003,3,2,Buffer.concat([opaque(dir),truncate]));
+            assert.equal(invalid.accept,0);
+            assert.equal(invalid.body.readUInt32BE(0),22,'SETATTR size on the original link must return INVAL');
         } finally { fs.rmdirSync(inside); }
     } finally { fs.renameSync(moved,inside); }
     await checkLink(rootHandle,dir);
@@ -85,13 +98,32 @@ async function main() {
     fs.writeFileSync(path.join(inside,'marker.txt'),'inside',{flag:'wx'});
     fs.writeFileSync(path.join(outside,'marker.txt'),'outside',{flag:'wx'});
     fs.symlinkSync(inside,link,'junction');
-    const child=spawn(exe,['-addr','127.0.0.1',exported,'/test'],{stdio:['pipe','ignore','ignore']});
+    const args=['-addr','127.0.0.1'];
+    if (cp932) {
+        assert(/^[\x00-\x7f]+$/.test(exportBase),'CP932 fixture requires an ASCII build directory');
+        fs.writeFileSync(pathFile,Buffer.concat([Buffer.from(exportBase),table,Buffer.from('>/from-'),table,
+            Buffer.from('\r\n')]),{flag:'wx'});
+        args.push('-pathFile',pathFile);
+    }
+    const child=spawn(exe,[...args,exported,'/test'],{stdio:['pipe','ignore','ignore']});
     try {
         let ready=false;for(let i=0;i<50;i++){if(child.exitCode!==null)throw Error(`server exited ${child.exitCode}`);try{const s=net.createConnection(portmapPort,'127.0.0.1');await new Promise((r,j)=>{s.once('connect',r);s.once('error',j)});s.destroy();ready=true;break}catch(e){await delay(100)}}
         assert(ready,'server not listening');
         const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from('/test')));
         assert.equal(mount.accept,0);assert.equal(mount.body.readUInt32BE(0),0);
         const rootHandle=mount.body.subarray(8,8+mount.body.readUInt32BE(4));
+        if (cp932) {
+            const alias=await rpc(mountPort,100005,3,1,opaque(Buffer.concat([Buffer.from('/from-'),table])));
+            assert.equal(alias.accept,0);
+            assert.equal(alias.body.readUInt32BE(0),0,'CP932 export from path file failed');
+            assert.deepStrictEqual(alias.body.subarray(8,8+alias.body.readUInt32BE(4)),rootHandle);
+            const nested=await rpc(mountPort,100005,3,1,opaque(Buffer.concat([Buffer.from('/test/'),table])));
+            assert.equal(nested.accept,0);
+            assert.equal(nested.body.readUInt32BE(0),0,'CP932 subdirectory mount failed');
+            const sub=nested.body.subarray(8,8+nested.body.readUInt32BE(4));
+            assert.equal(await read(await lookup(sub,'marker.txt')),'inside');
+            console.log('CP932 MOUNT via argument, path file, alias and subdirectory passed');
+        }
         const dir=await lookup(rootHandle,'link');assert(dir,'internal junction lookup failed');
         await checkTargetReplacement(rootHandle,dir);
         const file=await lookup(dir,'marker.txt');assert(file,'internal junction child lookup failed');
@@ -103,6 +135,7 @@ async function main() {
         console.log('junction identity, dangling READLINK, SETATTR and external junction isolation passed');
     } finally {
         child.kill();removeLink();
+        if (cp932) fs.unlinkSync(pathFile);
         fs.unlinkSync(path.join(inside,'marker.txt'));fs.unlinkSync(path.join(outside,'marker.txt'));
         fs.rmdirSync(inside);fs.rmdirSync(exported);fs.rmdirSync(outside);
     }

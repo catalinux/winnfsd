@@ -1,4 +1,7 @@
 #include <windows.h>
+#include <shlwapi.h>
+#include <algorithm>
+#pragma comment(lib, "Shlwapi.lib")
 #include "conv.h"
 #include <string.h>
 
@@ -35,6 +38,49 @@ size_t PathSeparator(const std::string &path, bool first)
 bool EndsInPathSeparator(const std::string &path)
 {
     return !path.empty() && path.back() == '\\' && PathSeparator(path) == path.size() - 1;
+}
+
+void NormalizeMountSeparators(std::string &path)
+{
+    const UINT cp = GetACP();
+    for (size_t i = 0; i < path.size(); ++i) {
+        const unsigned char c = path[i];
+        if (c >= 0x80 && IsDBCSLeadByteEx(cp, c)) ++i;
+        else if (c == '\\') path[i] = '/';
+    }
+}
+
+bool FormatLinkTarget(const char *link, std::wstring target, std::string &result)
+{
+    if (target.empty() || target.find(L'\0') != std::wstring::npos) return false;
+    const UINT cp = GetACP();
+    if (!PathIsRelativeW(target.c_str())) {
+        // Junction substitute names use the NT prefix. Match the extended
+        // Win32 path of the link before computing a path from its parent.
+        if (target.compare(0, 4, L"\\??\\") == 0) target[1] = L'\\';
+        else if (target.compare(0, 4, L"\\\\?\\") != 0) {
+            if (target.compare(0, 2, L"\\\\") == 0)
+                target = L"\\\\?\\UNC\\" + target.substr(2);
+            else target = L"\\\\?\\" + target;
+        }
+        wchar_t source[MAX_PATH], relative[MAX_PATH];
+        if (target.size() >= MAX_PATH ||
+            !MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, link, -1, source, MAX_PATH) ||
+            !PathRelativePathToW(relative, source, FILE_ATTRIBUTE_NORMAL,
+                                 target.c_str(), FILE_ATTRIBUTE_DIRECTORY)) return false;
+        target = relative;
+    }
+    // Replace separators before encoding. A CP932 trail byte can also be 0x5c.
+    std::replace(target.begin(), target.end(), L'\\', L'/');
+    BOOL substituted = FALSE;
+    BOOL *usedDefault = cp == CP_UTF8 ? nullptr : &substituted;
+    const DWORD flags = cp == CP_UTF8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+    int bytes = WideCharToMultiByte(cp, flags, target.data(), (int)target.size(),
+                                    nullptr, 0, nullptr, usedDefault);
+    if (!bytes || substituted) return false;
+    result.resize(bytes);
+    return WideCharToMultiByte(cp, flags, target.data(), (int)target.size(),
+                               &result[0], bytes, nullptr, usedDefault) == bytes && !substituted;
 }
 
 wchar_t* _conv_from_utf8(const char* s) {
