@@ -44,9 +44,39 @@ async function read(handle) {
     const length=result.body.readUInt32BE(pos+8);return result.body.subarray(pos+12,pos+12+length).toString();
 }
 function removeLink() {
-    if (!fs.existsSync(link)) return;
-    if (!fs.lstatSync(link).isSymbolicLink()) throw Error('refusing to remove non-junction');
+    const info=fs.lstatSync(link,{throwIfNoEntry:false});
+    if (!info) return;
+    if (!info.isSymbolicLink()) throw Error('refusing to remove non-junction');
     fs.unlinkSync(link);
+}
+async function checkLink(rootHandle,dir) {
+    assert.deepStrictEqual(await lookup(rootHandle,'link'),dir,'target changed link handle');
+    const {accept,body}=await rpc(nfsPort,100003,3,5,opaque(dir));
+    assert.equal(accept,0);
+    assert.equal(body.readUInt32BE(0),0,'READLINK failed');
+    assert.equal(body.readUInt32BE(4),1);
+    assert.equal(body.readUInt32BE(8),5,'expected NF3LNK');
+    const target=body.subarray(96,96+body.readUInt32BE(92)).toString();
+    assert.equal(path.resolve(exported,target),inside,'READLINK must be relative to the parent');
+}
+async function checkTargetReplacement(rootHandle,dir) {
+    const moved=inside+'-saved';
+    fs.renameSync(inside,moved);
+    try {
+        await checkLink(rootHandle,dir);
+        fs.mkdirSync(inside);
+        try {
+            await checkLink(rootHandle,dir);
+            const stamp=new Date('2001-01-01T00:00:00Z');
+            fs.utimesSync(inside,stamp,stamp);
+            const times=words(0,0,0,0,0,1,0); // SETATTR mtime to server time
+            const result=await rpc(nfsPort,100003,3,2,Buffer.concat([opaque(dir),times]));
+            assert.equal(result.accept,0);
+            assert.equal(result.body.readUInt32BE(0),0);
+            assert.equal(fs.statSync(inside).mtimeMs,stamp.getTime(),'SETATTR changed the target');
+        } finally { fs.rmdirSync(inside); }
+    } finally { fs.renameSync(moved,inside); }
+    await checkLink(rootHandle,dir);
 }
 async function main() {
     const busy=await new Promise(resolve=>{const s=net.createConnection(portmapPort,'127.0.0.1');s.once('connect',()=>{s.destroy();resolve(true)});s.once('error',()=>resolve(false))});
@@ -63,13 +93,14 @@ async function main() {
         assert.equal(mount.accept,0);assert.equal(mount.body.readUInt32BE(0),0);
         const rootHandle=mount.body.subarray(8,8+mount.body.readUInt32BE(4));
         const dir=await lookup(rootHandle,'link');assert(dir,'internal junction lookup failed');
+        await checkTargetReplacement(rootHandle,dir);
         const file=await lookup(dir,'marker.txt');assert(file,'internal junction child lookup failed');
         assert.equal(await read(file),'inside');
         removeLink();fs.symlinkSync(outside,link,'junction');
         const escaped=await lookup(dir,'marker.txt');
         assert(!escaped,'junction retarget allowed lookup outside the export');
         assert.equal(await read(file),null,'existing file handle escaped after junction retarget');
-        console.log('internal junction access and external junction isolation passed');
+        console.log('junction identity, dangling READLINK, SETATTR and external junction isolation passed');
     } finally {
         child.kill();removeLink();
         fs.unlinkSync(path.join(inside,'marker.txt'));fs.unlinkSync(path.join(outside,'marker.txt'));

@@ -3,6 +3,7 @@
 #include "../src/NFS3Prog.h"
 #include "../src/FileTable.h"
 #include "../src/SocketStream.h"
+#include "../src/conv.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -182,6 +183,79 @@ static void save(const std::string &path, const void *data, size_t length)
     CHECK(f && fwrite(data, 1, length, f) == length && fclose(f) == 0);
 }
 
+static Bytes entry(const char *name)
+{
+    Bytes b = directory;
+    blob(b, name, (unsigned)strlen(name));
+    return b;
+}
+
+static Bytes lookup(const char *name)
+{
+    const auto reply = request(3, entry(name), 0);
+    CHECK(get(reply, 4) == NFS3_FHSIZE && reply.size() >= 8 + NFS3_FHSIZE);
+    return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
+}
+
+static void checkLink(const Bytes &link)
+{
+    CHECK(lookup("symbolic") == link);
+    CHECK(get(request(1, link, 0), 4) == 5); // NF3LNK
+    const auto reply = request(5, link, 0);
+    size_t pos = 8 + (get(reply, 4) ? 84 : 0);
+    CHECK(get(reply, pos) == 6 && reply.size() >= pos + 10);
+    CHECK(memcmp(reply.data() + pos + 4, "target", 6) == 0);
+}
+
+static void checkSymlink()
+{
+    const auto path = root + "\\symbolic", target = root + "\\target", moved = root + "\\moved";
+    if (!CreateSymbolicLinkA(path.c_str(), "target", SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) &&
+        !CreateSymbolicLinkA(path.c_str(), "target", 0)) {
+        CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+        puts("SKIP symlink test: Windows requires Developer Mode or symlink privilege");
+        return;
+    }
+    const auto link = lookup("symbolic");
+    checkLink(link); // dangling
+    save(target, "FIRST", 5);
+    checkLink(link);
+    CHECK(MoveFileA(target.c_str(), moved.c_str()));
+    save(target, "SECOND", 6);
+    checkLink(link);
+    Bytes truncate = link;
+    for (unsigned v : {0, 0, 0, 1, 0, 0, 0, 0, 0}) word(truncate, v);
+    request(2, truncate, 22);
+    CHECK(contents(target) == "SECOND" && contents(moved) == "FIRST");
+    CHECK(DeleteFileA(target.c_str()) && DeleteFileA(moved.c_str()));
+    checkLink(link);
+    request(12, entry("symbolic"), 0);
+    CHECK(GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES);
+    puts("PASS symlink identity, dangling LOOKUP/READLINK, target replacement, SETATTR and REMOVE");
+}
+
+static void checkCp932()
+{
+    // U+8868 ends in 0x5c in Windows code page 932.
+    const char *name = "\x95\x5c.txt", *renamed = "new-\x95\x5c";
+    CHECK(ValidNfsComponent(name, 932) && ValidNfsComponent(renamed, 932));
+    CHECK(!ValidNfsComponent("\x95\x5c\\child", 932) && !ValidNfsComponent("\x95", 932));
+    CHECK(!ValidNfsComponent(name, 1252));
+    if (GetACP() != 932) {
+        puts("SKIP CP932 filesystem calls: Windows did not select code page 932");
+        return;
+    }
+    create(name, 2, 0);
+    const auto original = lookup(name);
+    writeData(original, 2, 0);
+    renameEntry(name, renamed, 0);
+    CHECK(lookup(renamed) == original);
+    CHECK(contents(root + "\\" + renamed) == "DATA");
+    request(12, entry(renamed), 0);
+    request(3, entry(renamed), 2);
+    puts("PASS CP932 CREATE/LOOKUP/WRITE/RENAME/REMOVE and real separator rejection");
+}
+
 static void afterRestart()
 {
     auto other = handle(root + "\\other");
@@ -204,12 +278,18 @@ int main(int argc, char **argv)
     program.SetLogOn(false);
     char cwd[MAX_PATH];
     CHECK(GetCurrentDirectoryA(MAX_PATH, cwd));
-    std::string pid = argc > 1 ? argv[1] : std::to_string(GetCurrentProcessId());
+    bool cp932 = argc == 2 && strcmp(argv[1], "--cp932") == 0;
+    std::string pid = argc > 1 && !cp932 ? argv[1] : std::to_string(GetCurrentProcessId());
     CHECK(pid.find_first_not_of("0123456789") == std::string::npos);
     root = std::string("\\\\?\\") + cwd + "\\build-codex\\storage-" + pid;
-    if (argc == 1) CHECK(CreateDirectoryA(root.c_str(), NULL));
+    if (argc == 1 || cp932) CHECK(CreateDirectoryA(root.c_str(), NULL));
     RegisterNfsExportRoot(root.c_str());
     directory = handle(root);
+    if (cp932) {
+        checkCp932();
+        CHECK(RemoveDirectoryA(root.c_str()));
+        return 0;
+    }
     if (argc == 3) {
         fault = strcmp(argv[2], "write") == 0 ? StopBeforeWrite : StopBeforePublish;
         create("interrupted", 2, 0);
@@ -291,6 +371,7 @@ int main(int argc, char **argv)
     create("other", 0, 0, 0, true);
     CHECK(contents(other).empty());
     puts("PASS RENAME: self, hardlink, sharing failure, replacement and handle identity");
+    checkSymlink();
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
     CHECK(RemoveDirectoryA(root.c_str()));
     return 0;

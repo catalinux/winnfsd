@@ -14,12 +14,12 @@ static bool IsChildPath(const std::string &path, const std::string &parent)
 {
 	return !parent.empty() && path.size() > parent.size() &&
 		path.compare(0, parent.size(), parent) == 0 &&
-		(parent[parent.size() - 1] == '\\' || path[parent.size()] == '\\');
+		(EndsInPathSeparator(parent) || path[parent.size()] == '\\');
 }
 
 static size_t ChildOffset(const std::string &parent)
 {
-	return parent.size() + (parent[parent.size() - 1] == '\\' ? 0 : 1);
+	return parent.size() + (EndsInPathSeparator(parent) ? 0 : 1);
 }
 
 static void FreeNodeContents(tree_node_<FILE_ITEM>* node)
@@ -30,76 +30,6 @@ static void FreeNodeContents(tree_node_<FILE_ITEM>* node)
 	delete[] node->data.handle;
 }
 
-std::string _first_dirname(std::string path) {
-	auto wcs = _conv_from_932(path.c_str());
-	if (wcs == NULL) {
-		return path.substr(0, path.find('\\'));
-	}
-	auto wpath = std::basic_string<wchar_t>(wcs);
-	delete[] wcs;
-	auto dest = _conv_to_932(wpath.substr(0, wpath.find(L'\\')).c_str());
-	if (dest == NULL) {
-		return path.substr(0, path.find('\\'));
-	}
-	auto result = std::string(dest);
-	delete[] dest;
-	return result;
-}
-
-std::string _dirname_932(std::string path) {
-	auto wcs = _conv_from_932(path.c_str());
-	auto result = path.find('\\') != std::string::npos ? path.substr(0, path.find_last_of('\\')) : std::string("");
-	if (wcs == NULL) {
-		return result;
-	}
-	auto wpath = std::basic_string<wchar_t>(wcs);
-	delete[] wcs;
-	if (wpath.find(L'\\') == std::basic_string<wchar_t>::npos) {
-		return result;
-	}
-	auto dest = _conv_to_932(wpath.substr(0, wpath.find_last_of(L'\\')).c_str());
-	if (dest == NULL) {
-		return result;
-	}
-	result = std::string(dest);
-	delete[] dest;
-	return result;
-}
-
-std::string _following_path(std::string path) {
-	auto wcs = _conv_from_932(path.c_str());
-	if (wcs == NULL) {
-		return path.find('\\') != std::string::npos ? path.substr(path.find('\\') + 1) : std::string("");
-	}
-	auto wpath = std::basic_string<wchar_t>(wcs);
-	delete[] wcs;
-	if (wpath.find(L'\\') == std::basic_string<wchar_t>::npos) {
-		return std::string("");
-	}
-	auto dest = _conv_to_932(wpath.substr(wpath.find(L'\\') + 1).c_str());
-	if (dest == NULL) {
-		return path.find('\\') != std::string::npos ? path.substr(path.find('\\') + 1) : std::string("");
-	}
-	auto result = std::string(dest);
-	delete[] dest;
-	return result;
-}
-
-std::string _basename_932(std::string path) {
-	auto wcs = _conv_from_932(path.c_str());
-	if (wcs == NULL) {
-		return path.substr(path.find_last_of('\\') + 1);
-	}
-	auto wpath = std::basic_string<wchar_t>(wcs);
-	delete[] wcs;
-	auto dest = _conv_to_932(wpath.substr(wpath.find_last_of(L'\\') + 1).c_str());
-	if (dest == NULL) {
-		return path.substr(path.find_last_of('\\') + 1);
-	}
-	auto result = std::string(dest);
-	delete[] dest;
-	return result;
-}
 
 FILE_ITEM CFileTree::AddItem(const char *absolutePath, unsigned char* handle)
 {
@@ -119,7 +49,7 @@ FILE_ITEM CFileTree::AddItem(const char *absolutePath, unsigned char* handle)
 		// Check if the requested path belongs to an already registered parent node.
 		std::string sPath(absolutePath);
 		tree_node_<FILE_ITEM>* parentNode = findParentNodeFromRootForPath(absolutePath);
-		std::string splittedPath = _basename_932(sPath);
+		std::string splittedPath = sPath.substr(PathSeparator(sPath) + 1);
 		//printf("spl %s %s\n", splittedPath.c_str(), absolutePath);
 		item.path = new char[splittedPath.length() + 1];
 		strcpy_s(item.path, (splittedPath.length() + 1), splittedPath.c_str());
@@ -182,7 +112,7 @@ void CFileTree::RenameItem(const char *absolutePathFrom, const char *absolutePat
 		}
 
 		std::string sPath(absolutePathTo);
-		std::string splittedPath = sPath.substr(sPath.find_last_of('\\') + 1);
+		std::string splittedPath = sPath.substr(PathSeparator(sPath) + 1);
 		delete[] node->data.path;
 		node->data.path = new char[splittedPath.length() + 1];
 		strcpy_s(node->data.path, (splittedPath.length() + 1), splittedPath.c_str());
@@ -256,22 +186,17 @@ tree_node_<FILE_ITEM>* CFileTree::findNodeWithPathFromNode(const char *path, tre
 {
 	tree<FILE_ITEM>::sibling_iterator sib = filesTree.begin(node);
 	tree<FILE_ITEM>::sibling_iterator end = filesTree.end(node);
-	bool currentLevel = true;
-
-	std::string currentPath = _first_dirname(path);
-
-	size_t position = currentPath.size();
-	std::string followingPath = _following_path(path);
-	currentLevel = followingPath.empty();
+	const std::string relative(path);
+	const size_t separator = PathSeparator(relative, true);
+	const std::string currentPath = relative.substr(0, separator);
 
 	while (sib != end) {
-		// printf("sib->path '%s' lv %d curpath '%s' follow '%s'\n", sib->path, currentLevel, currentPath.c_str(), followingPath.c_str());
 		if (strcmp(sib->path, currentPath.c_str()) == 0) {
-			if (currentLevel) {
+			if (separator == std::string::npos) {
 				return sib.node;
 			}
 			else {
-				return findNodeWithPathFromNode(followingPath.c_str(), sib.node);
+				return findNodeWithPathFromNode(path + separator + 1, sib.node);
 			}
 		}
 		++sib;
@@ -292,11 +217,11 @@ tree_node_<FILE_ITEM>* CFileTree::findParentNodeFromRootForPath(const char *path
 		return NULL;
 	}
 	std::string currentPath = sPath.substr(ChildOffset(nPath));
-	std::string followingPath = _dirname_932(currentPath);
-	if (followingPath.empty()) {
+	const size_t separator = PathSeparator(currentPath);
+	if (separator == std::string::npos) {
 		return topNode.node;
 	} else {
-		return findNodeWithPathFromNode(followingPath.c_str(), topNode.node);
+		return findNodeWithPathFromNode(currentPath.substr(0, separator).c_str(), topNode.node);
 	}
 }
 
@@ -306,8 +231,7 @@ void CFileTree::GetNodeFullPath(tree_node_<FILE_ITEM>* node, std::string &path)
 	tree_node_<FILE_ITEM>* parentNode = node->parent;
 	while (parentNode != NULL)
 	{
-		size_t length = strlen(parentNode->data.path);
-		if (length && parentNode->data.path[length - 1] != '\\') path.insert(0, "\\");
+		if (*parentNode->data.path && !EndsInPathSeparator(parentNode->data.path)) path.insert(0, "\\");
 		path.insert(0, parentNode->data.path);
 		parentNode = parentNode->parent;
 	}

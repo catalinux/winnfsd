@@ -61,7 +61,8 @@ async function staleDirectoryReplies(stale, rootHandle, fileHandle) {
   [3, dir, 1], [8, Buffer.concat([dir,words(0),attrs]), 2],
   [9, Buffer.concat([dir,attrs]), 2], [10, Buffer.concat([dir,attrs,name]), 2],
   [12, dir, 2], [13, dir, 2], [14, Buffer.concat([dir,live]), 4],
-  [14, Buffer.concat([live,dir]), 4], [15, Buffer.concat([opaque(fileHandle),dir]), 3]
+  [14, Buffer.concat([live,dir]), 4], [15, Buffer.concat([opaque(fileHandle),dir]), 3],
+  [18, opaque(stale), 1], [19, opaque(stale), 1], [20, opaque(stale), 1]
  ]) {
   const reply = await rpc(nfsPort,100003,3,proc,args);
   assert.deepStrictEqual(reply, words(70,...Array(absent).fill(0)), 'stale procedure ' + proc);

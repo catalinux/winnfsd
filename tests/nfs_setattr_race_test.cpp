@@ -47,8 +47,8 @@ static int runRace(int procedure, unsigned int stable = 0)
     root = canonical;
     RegisterNfsExportRoot(root.c_str());
     std::string file = root + "\\file", old = root + "\\old";
-    if (!writeFile(file, "original")) return 4;
-    unsigned char *handle = GetFileHandle(procedure == 3 ? root.c_str() : file.c_str());
+    if (procedure != 8 && !writeFile(file, "original")) return 4;
+    unsigned char *handle = GetFileHandle(procedure == 3 || procedure == 8 ? root.c_str() : file.c_str());
     if (!handle) return 5;
 
     CSocketStream stream;
@@ -60,10 +60,13 @@ static int runRace(int procedure, unsigned int stable = 0)
         // SETATTR: only size is set, to zero; guard is absent.
         put32(input + 68 + 12, 1);
         stream.SetInputSize(104);
-    } else if (procedure == 3) {
+    } else if (procedure == 3 || procedure == 8) {
         put32(input + 68, 4);
         memcpy(input + 72, "file", 4);
-        stream.SetInputSize(76);
+        if (procedure == 8) {
+            put32(input + 76, stable); // CREATE mode, followed by empty attrs or verifier
+            stream.SetInputSize(stable == 2 ? 88 : 104);
+        } else stream.SetInputSize(76);
     } else if (procedure == 6) {
         put32(input + 68 + 8, 1);
         stream.SetInputSize(80);
@@ -91,9 +94,23 @@ static int runRace(int procedure, unsigned int stable = 0)
     const unsigned int expected = procedure == 3 ? 5 : 70; // IO for missing LOOKUP result, STALE for existing handles
     bool rejected = stream.GetOutputSize() >= 4 && output[0] == 0 && output[1] == 0 &&
         output[2] == 0 && output[3] == expected;
+    // Neither the replacement's attributes nor the old WCC may be sent on STALE.
+    if (procedure == 2 || procedure == 6 || procedure == 7) {
+        const unsigned int replySize = procedure == 6 ? 8 : 12;
+        const unsigned char absent[8] = {};
+        rejected = rejected && stream.GetOutputSize() == replySize &&
+                   memcmp(output + 4, absent, replySize - 4) == 0;
+    }
     WIN32_FILE_ATTRIBUTE_DATA attrs = {};
     bool intact = GetFileAttributesExA(procedure == 3 ? old.c_str() : file.c_str(),
         GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == (procedure == 3 ? 8 : 11);
+    if (procedure != 3) {
+        char bytes[12] = {};
+        FILE *replacement = fopen(file.c_str(), "rb");
+        intact = intact && replacement && fread(bytes, 1, sizeof(bytes), replacement) == 11 &&
+                 strcmp(bytes, "replacement") == 0;
+        if (replacement) fclose(replacement);
+    }
     CloseHandle(checked); CloseHandle(replaced);
     DeleteFileA(file.c_str()); DeleteFileA(old.c_str()); RemoveDirectoryA(root.c_str());
     if (!replacedOk || result != PRC_OK || !rejected || !intact) {
@@ -106,6 +123,7 @@ static int runRace(int procedure, unsigned int stable = 0)
 int main()
 {
     if (runRace(3) || runRace(2) || runRace(6) || runRace(7, 0) || runRace(7, 2)) return 1;
-    puts("LOOKUP rejects disappeared files; SETATTR, READ and unstable/stable WRITE reject replacement after validation");
+    if (runRace(8, 0) || runRace(8, 1) || runRace(8, 2)) return 1;
+    puts("PASS LOOKUP, CREATE in all modes, SETATTR, READ and WRITE replacement races and stale XDR");
     return 0;
 }

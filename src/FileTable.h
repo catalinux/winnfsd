@@ -8,20 +8,25 @@
 #include <mutex>
 #include <stdint.h>
 
+struct FileIdentity
+{
+    unsigned long volumeSerial, fileIndexHigh, fileIndexLow;
+    unsigned long creationTimeHigh, creationTimeLow;
+};
+
 typedef struct
 {
     char *path;
     unsigned int nPathLen;
     unsigned char *handle;
-    unsigned long volumeSerial, fileIndexHigh, fileIndexLow;
-    unsigned long creationTimeHigh, creationTimeLow;
+    FileIdentity identity;
 } FILE_ITEM;
 
 class CFileTable
 {
     public:
     unsigned long GetIDByPath(const char *path);
-    unsigned char *GetHandleByPath(const char *path);
+    unsigned char *GetHandleByPath(const char *path, const FileIdentity *expected = nullptr);
     bool GetPathByHandle(unsigned char *handle, std::string &path);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
@@ -42,7 +47,8 @@ uint64_t NfsServerEpoch();
 std::string JoinNfsPath(const std::string &directory, const std::string &child);
 extern bool FileExists(const char *path);
 extern unsigned long GetFileID(const char *path);
-extern unsigned char *GetFileHandle(const char *path);
+bool ReadHandleIdentity(void *handle, FileIdentity &identity);
+extern unsigned char *GetFileHandle(const char *path, const FileIdentity *expected = nullptr);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
 extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
 extern void RegisterNfsExportRoot(const char *path);

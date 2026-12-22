@@ -1,5 +1,6 @@
 #include "FileTable.h"
 #include "FileTree.h"
+#include "conv.h"
 #include <string.h>
 #include <io.h>
 #include <stdio.h>
@@ -33,7 +34,7 @@ static CFileTree g_FileTree;
 static std::mutex g_exportRootsMutex;
 static std::vector<std::string> g_exportRoots;
 
-static bool ReadHandleIdentity(HANDLE handle, FILE_ITEM &item)
+bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
 {
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(handle, &info)) return false;
@@ -45,18 +46,18 @@ static bool ReadHandleIdentity(HANDLE handle, FILE_ITEM &item)
     return true;
 }
 
-static bool ReadFileIdentity(const char *path, FILE_ITEM &item, DWORD flags = 0)
+static bool ReadFileIdentity(const char *path, FileIdentity &item)
 {
     HANDLE handle = CreateFileA(path, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | flags, NULL);
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (handle == INVALID_HANDLE_VALUE) return false;
     bool ok = ReadHandleIdentity(handle, item);
     CloseHandle(handle);
     return ok;
 }
 
-static bool SameFileIdentity(const FILE_ITEM &a, const FILE_ITEM &b)
+static bool SameFileIdentity(const FileIdentity &a, const FileIdentity &b)
 {
     return a.volumeSerial == b.volumeSerial && a.fileIndexHigh == b.fileIndexHigh &&
         a.fileIndexLow == b.fileIndexLow && a.creationTimeHigh == b.creationTimeHigh &&
@@ -66,7 +67,7 @@ static bool SameFileIdentity(const FILE_ITEM &a, const FILE_ITEM &b)
 std::string JoinNfsPath(const std::string &directory, const std::string &child)
 {
     if (child.empty()) return directory;
-    const bool trailing = !directory.empty() && directory.back() == '\\';
+    const bool trailing = EndsInPathSeparator(directory);
     if (child.front() == '\\') return directory + child.substr(trailing ? 1 : 0);
     return directory + (trailing ? "" : "\\") + child;
 }
@@ -74,14 +75,15 @@ std::string JoinNfsPath(const std::string &directory, const std::string &child)
 static bool IsPathUnder(const std::string &root, const std::string &path)
 {
     return path.size() >= root.size() && _strnicmp(root.c_str(), path.c_str(), root.size()) == 0 &&
-        (path.size() == root.size() || root.back() == '\\' || path[root.size()] == '\\');
+        (path.size() == root.size() || EndsInPathSeparator(root) || path[root.size()] == '\\');
 }
 
-static bool ResolveExistingPath(const std::string &path, std::string &resolved, DWORD &error)
+static bool ResolveExistingPath(const std::string &path, std::string &resolved, DWORD &error,
+                                DWORD flags = 0)
 {
     HANDLE handle = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        FILE_FLAG_BACKUP_SEMANTICS | flags, NULL);
     if (handle == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
     std::vector<char> buffer(32768);
     DWORD length = GetFinalPathNameByHandleA(handle, &buffer[0], (DWORD)buffer.size(), FILE_NAME_NORMALIZED);
@@ -89,7 +91,7 @@ static bool ResolveExistingPath(const std::string &path, std::string &resolved, 
     CloseHandle(handle);
     if (!length || length >= buffer.size()) return false;
     resolved.assign(&buffer[0], length);
-    while (resolved.size() > 7 && resolved.back() == '\\') resolved.pop_back();
+    while (resolved.size() > 7 && EndsInPathSeparator(resolved)) resolved.pop_back();
     return true;
 }
 
@@ -114,11 +116,18 @@ bool IsNfsPathAllowed(const char *path, bool allowMissing)
     DWORD error = ERROR_SUCCESS;
     std::string resolved;
     if (!ResolveExistingPath(requested, resolved, error)) {
-        if (!allowMissing || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) return false;
-        size_t separator = requested.find_last_of('\\');
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+        // A dangling final link still has its own identity. Resolve its parent
+        // normally, and never retry an existing out-of-export target this way.
+        DWORD attrs = GetFileAttributesA(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ResolveExistingPath(requested, resolved, error, FILE_FLAG_OPEN_REPARSE_POINT) &&
+                   IsPathUnder(root, resolved);
+        if (!allowMissing) return false;
+        size_t separator = PathSeparator(requested);
         if (separator == std::string::npos) return false;
         // A direct child of a drive shares its last separator with the root.
-        if (root.back() == '\\' && separator + 1 == root.size()) ++separator;
+        if (EndsInPathSeparator(root) && separator + 1 == root.size()) ++separator;
         if (separator < root.size() ||
             !ResolveExistingPath(requested.substr(0, separator), resolved, error)) return false;
     }
@@ -141,16 +150,17 @@ unsigned long CFileTable::GetIDByPath(const char *path)
     return id;
 }
 
-unsigned char *CFileTable::GetHandleByPath(const char *path)
+unsigned char *CFileTable::GetHandleByPath(const char *path, const FileIdentity *expected)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	if (!path) return NULL;
 	tree_node_<FILE_ITEM> *node;
-	FILE_ITEM identity = {};
+	FileIdentity identity = {};
 	if (!ReadFileIdentity(path, identity)) return NULL;
+	if (expected && !SameFileIdentity(*expected, identity)) return NULL;
 
 	node = g_FileTree.FindFileItemForPath(path);
-	if (node && !SameFileIdentity(node->data, identity)) {
+	if (node && !SameFileIdentity(node->data.identity, identity)) {
 		RemoveItem(path);
 		node = NULL;
 	}
@@ -158,11 +168,7 @@ unsigned char *CFileTable::GetHandleByPath(const char *path)
     if (!node) {
         node = AddItem(path);
         if (!node) return NULL;
-        node->data.volumeSerial = identity.volumeSerial;
-        node->data.fileIndexHigh = identity.fileIndexHigh;
-        node->data.fileIndexLow = identity.fileIndexLow;
-        node->data.creationTimeHigh = identity.creationTimeHigh;
-        node->data.creationTimeLow = identity.creationTimeLow;
+        node->data.identity = identity;
     }
 
 	static thread_local unsigned char snapshot[NFS3_FHSIZE];
@@ -183,9 +189,9 @@ bool CFileTable::GetPathByHandle(unsigned char *handle, std::string &path)
 	if (node && memcmp(handle, node->data.handle, NFS3_FHSIZE) == 0) {
 		path.clear();
 		g_FileTree.GetNodeFullPath(node, path);
-		FILE_ITEM identity = {};
+		FileIdentity identity = {};
 		if (!ReadFileIdentity(path.c_str(), identity)) return false;
-		if (!SameFileIdentity(node->data, identity)) {
+		if (!SameFileIdentity(node->data.identity, identity)) {
 			RemoveItem(path.c_str());
 			return false;
 		}
@@ -202,10 +208,10 @@ bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle)
     unsigned int id;
     memcpy(&id, handle, sizeof(id));
     tree_node_<FILE_ITEM> *node = GetItemByID(id);
-    FILE_ITEM identity = {};
+    FileIdentity identity = {};
     if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0 ||
         !ReadHandleIdentity(reinterpret_cast<HANDLE>(nativeHandle), identity) ||
-        !SameFileIdentity(node->data, identity)) return false;
+        !SameFileIdentity(node->data.identity, identity)) return false;
     std::vector<char> buffer(32768);
     DWORD length = GetFinalPathNameByHandleA(reinterpret_cast<HANDLE>(nativeHandle),
         &buffer[0], (DWORD)buffer.size(), FILE_NAME_NORMALIZED);
@@ -277,8 +283,8 @@ bool FileExists(const char *path)
     handle = _findfirst(path, &fileinfo);
     if (handle == -1) return false;
     _findclose(handle);
-    const char *name = strrchr(path, '\\');
-    return strcmp(fileinfo.name, name ? name + 1 : path) == 0;
+    const size_t separator = PathSeparator(path);
+    return strcmp(fileinfo.name, path + (separator + 1)) == 0;
 }
 
 unsigned long GetFileID(const char *path)
@@ -286,9 +292,9 @@ unsigned long GetFileID(const char *path)
     return g_FileTable.GetIDByPath(path);
 }
 
-unsigned char *GetFileHandle(const char *path)
+unsigned char *GetFileHandle(const char *path, const FileIdentity *expected)
 {
-    return g_FileTable.GetHandleByPath(path);
+    return g_FileTable.GetHandleByPath(path, expected);
 }
 
 bool GetFilePath(unsigned char *handle, std::string &filePath)
@@ -303,12 +309,12 @@ bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle)
 
 unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
 {
-    FILE_ITEM from = {}, to = {};
+    FileIdentity from = {}, to = {};
     // Compare the directory entries themselves, not their symlink targets.
-    if (!ReadFileIdentity(pathFrom, from, FILE_FLAG_OPEN_REPARSE_POINT))
+    if (!ReadFileIdentity(pathFrom, from))
         return ERROR_FILE_NOT_FOUND;
     DWORD flags = MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING;
-    if (ReadFileIdentity(pathTo, to, FILE_FLAG_OPEN_REPARSE_POINT) && SameFileIdentity(from, to)) {
+    if (ReadFileIdentity(pathTo, to) && SameFileIdentity(from, to)) {
         // Two existing directory entries for the same object are a no-op.
         // If only the requested spelling is missing, Windows resolved the
         // destination through its case-insensitive lookup. Rename that entry.
@@ -332,7 +338,7 @@ bool RemoveFile(const char *path)
 	int nMode = 0;
 	nMode |= S_IREAD;
 	nMode |= S_IWRITE;
-	_chmod(path, nMode);
+	if (!(GetFileAttributesA(path) & FILE_ATTRIBUTE_REPARSE_POINT)) _chmod(path, nMode);
 
     if (remove(path) == 0){
         g_FileTable.RemoveItem(path);
@@ -347,7 +353,7 @@ int RemoveFolder(const char *path)
 	unsigned long errorCode = 0;
 	nMode |= S_IREAD;
 	nMode |= S_IWRITE;
-	_chmod(path, nMode);
+	if (!(GetFileAttributesA(path) & FILE_ATTRIBUTE_REPARSE_POINT)) _chmod(path, nMode);
 
     if (RemoveDirectory(path) != 0) {
 		std::string directory(path);

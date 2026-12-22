@@ -1,6 +1,7 @@
 #pragma comment(lib, "Shlwapi.lib")
 #include "NFSProg.h"
 #include "FileTable.h"
+#include "conv.h"
 #include <string.h>
 #include <io.h>
 #include <direct.h>
@@ -414,7 +415,7 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
     std::string path;
     sattr3 new_attributes;
     sattrguard3 guard;
-    wcc_data obj_wcc;
+    wcc_data obj_wcc = {};
     nfsstat3 stat;
     nfs_fh3 requestHandle;
     HANDLE hFile = INVALID_HANDLE_VALUE;
@@ -427,7 +428,9 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
     Read(&new_attributes);
     Read(&guard);
     stat = CheckFile(cStr);
-    obj_wcc.before.attributes_follow = GetFileAttributesForNFS(cStr, &obj_wcc.before.attributes);
+    if (stat == NFS3_OK && new_attributes.size.set_it &&
+        (GetFileAttributesA(cStr) & FILE_ATTRIBUTE_REPARSE_POINT)) stat = NFS3ERR_INVAL;
+    obj_wcc.before.attributes_follow = GetFileAttributesForNFS(cStr, &obj_wcc.before.attributes, &requestHandle);
 
     if (stat == NFS3_OK && (new_attributes.mode.set_it || new_attributes.size.set_it ||
         new_attributes.mtime.set_it == SET_TO_SERVER_TIME || new_attributes.atime.set_it == SET_TO_SERVER_TIME)) {
@@ -439,7 +442,7 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
             new_attributes.atime.set_it == SET_TO_SERVER_TIME) access |= FILE_WRITE_ATTRIBUTES;
         if (new_attributes.size.set_it) access |= FILE_WRITE_DATA;
         hFile = CreateFileA(cStr, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (hFile == INVALID_HANDLE_VALUE) stat = NFS3ERR_IO;
         else if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(hFile))) stat = NFS3ERR_STALE;
         else {
@@ -473,7 +476,8 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
         if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
     }
 
-    obj_wcc.after.attributes_follow = GetFileAttributesForNFS(cStr, &obj_wcc.after.attributes);
+    if (stat == NFS3ERR_STALE) obj_wcc = {};
+    else obj_wcc.after.attributes_follow = GetFileAttributesForNFS(cStr, &obj_wcc.after.attributes, &requestHandle);
 
     Write(&stat);
     Write(&obj_wcc);
@@ -497,7 +501,7 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
         NfsTestBeforeFileOpen(path, NFSPROC3_LOOKUP);
 #endif
         if (!GetFileHandle(path, &object)) stat = NFS3ERR_IO;
-        else obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes);
+        else obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes, &object);
     }
 
     if (stat != NFS3ERR_STALE)
@@ -561,7 +565,8 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
     lpOutBuffer = NULL;
     DWORD bytesReturned;
 
-    bool validHandle = GetPath(path);
+    nfs_fh3 requestHandle;
+    bool validHandle = GetPath(path, &requestHandle);
     const char* cStr = validHandle ? path.c_str() : NULL;
     stat = CheckFile(cStr);
     if (stat == NFS3_OK) {
@@ -571,6 +576,8 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
         if (hFile == INVALID_HANDLE_VALUE) {
             stat = NFS3ERR_IO;
         }
+        else if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(hFile)))
+            stat = NFS3ERR_STALE;
         else
         {
             lpOutBuffer = (REPARSE_DATA_BUFFER*)malloc(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
@@ -611,7 +618,7 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
                             strFromChar.append("\\\\?\\");
                             strFromChar.append(cPrintName);
                             char szOut[MAX_PATH] = "";
-                            PathRelativePathTo(szOut, cStr, FILE_ATTRIBUTE_DIRECTORY, strFromChar.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+                            PathRelativePathTo(szOut, cStr, FILE_ATTRIBUTE_NORMAL, strFromChar.c_str(), FILE_ATTRIBUTE_DIRECTORY);
                             std::string symlinkPath(szOut);
                             finalSymlinkPath.assign(symlinkPath);
                         }
@@ -637,7 +644,7 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
                         target.erase(0, 2);
                         target.insert(0, 2, '\\');
                         char szOut[MAX_PATH] = "";
-                        PathRelativePathTo(szOut, cStr, FILE_ATTRIBUTE_DIRECTORY, target.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+                        PathRelativePathTo(szOut, cStr, FILE_ATTRIBUTE_NORMAL, target.c_str(), FILE_ATTRIBUTE_DIRECTORY);
                         std::string symlinkPath = szOut;
                         finalSymlinkPath.assign(symlinkPath);
                     }
@@ -655,7 +662,8 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
         if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
     }
 
-    symlink_attributes.attributes_follow = GetFileAttributesForNFS(cStr, &symlink_attributes.attributes);
+    symlink_attributes.attributes_follow = stat != NFS3ERR_STALE &&
+        GetFileAttributesForNFS(cStr, &symlink_attributes.attributes, &requestHandle);
 
     Write(&stat);
     Write(&symlink_attributes);
@@ -720,7 +728,8 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
         }
     }
 
-    file_attributes.attributes_follow = GetFileAttributesForNFS(cStr, &file_attributes.attributes);
+    file_attributes.attributes_follow = stat != NFS3ERR_STALE &&
+        GetFileAttributesForNFS(cStr, &file_attributes.attributes, &requestHandle);
 
     Write(&stat);
     Write(&file_attributes);
@@ -789,7 +798,7 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
 
     if (stat == NFS3_OK) {
         const char *name = path.c_str();
-        file_wcc.before.attributes_follow = GetFileAttributesForNFS(name, &file_wcc.before.attributes);
+        file_wcc.before.attributes_follow = GetFileAttributesForNFS(name, &file_wcc.before.attributes, &requestHandle);
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(name, 7);
 #endif
@@ -807,7 +816,8 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
             }
             if (!CloseHandle(file) && stat == NFS3_OK) stat = NFS3ERR_IO;
         }
-        file_wcc.after.attributes_follow = GetFileAttributesForNFS(name, &file_wcc.after.attributes);
+        if (stat == NFS3ERR_STALE) file_wcc = {};
+        else file_wcc.after.attributes_follow = GetFileAttributesForNFS(name, &file_wcc.after.attributes, &requestHandle);
     }
 
     Write(&stat);
@@ -825,7 +835,7 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
 
 static const char kCreateVerifier[] = ":WinNFSd.CreateVerifier";
 
-static nfsstat3 CheckExclusiveReplay(const std::string &path, createverf3 verifier)
+static nfsstat3 CheckExclusiveReplay(const std::string &path, createverf3 verifier, FileIdentity &created)
 {
     HANDLE stream = CreateFileA((path + kCreateVerifier).c_str(), GENERIC_READ, FILE_SHARE_READ,
                                 NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -836,8 +846,11 @@ static nfsstat3 CheckExclusiveReplay(const std::string &path, createverf3 verifi
     bool match = GetFileSizeEx(stream, &length) && length.QuadPart == sizeof(saved) &&
                  ReadFile(stream, &saved, sizeof(saved), &bytes, NULL) &&
                  bytes == sizeof(saved) && saved == verifier;
+    // The named stream belongs to the same file as the original CREATE.
+    bool identified = match && ReadHandleIdentity(stream, created);
     CloseHandle(stream);
-    return match ? NFS3_OK : NFS3ERR_EXIST;
+    if (!match) return NFS3ERR_EXIST;
+    return identified ? NFS3_OK : NFS3ERR_IO;
 }
 
 static nfsstat3 ExclusiveError(DWORD error)
@@ -847,14 +860,14 @@ static nfsstat3 ExclusiveError(DWORD error)
     return FileError(error);
 }
 
-static nfsstat3 ExclusiveCreate(const std::string &path, createverf3 verifier)
+static nfsstat3 ExclusiveCreate(const std::string &path, createverf3 verifier, FileIdentity &created)
 {
     if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
-        return CheckExclusiveReplay(path, verifier);
+        return CheckExclusiveReplay(path, verifier, created);
 
     // Stage on the same volume. Closing this handle (including on process
     // termination) unlinks only the staging name, even after publication.
-    const std::string parent = path.substr(0, path.find_last_of('\\') + 1);
+    const std::string parent = path.substr(0, PathSeparator(path) + 1);
     uint64_t nonce;
     if (BCryptGenRandom(NULL, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return NFS3ERR_IO;
@@ -874,19 +887,20 @@ static nfsstat3 ExclusiveCreate(const std::string &path, createverf3 verifier)
     }
 
     // CreateHardLink never replaces a competing creator's directory entry.
+    if (stat == NFS3_OK && !ReadHandleIdentity(file, created)) stat = NFS3ERR_IO;
     if (stat == NFS3_OK && !CreateHardLinkA(path.c_str(), staging.c_str(), NULL)) {
         const DWORD error = GetLastError();
         if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
-            stat = CheckExclusiveReplay(path, verifier);
+            stat = CheckExclusiveReplay(path, verifier, created);
         else stat = ExclusiveError(error);
     }
     if (!CloseHandle(file)) stat = NFS3ERR_IO;
     return stat;
 }
 
-static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how)
+static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how, FileIdentity &created)
 {
-    if (how.mode == EXCLUSIVE) return ExclusiveCreate(path, how.verf);
+    if (how.mode == EXCLUSIVE) return ExclusiveCreate(path, how.verf, created);
     if (how.mode != GUARDED && how.mode != UNCHECKED) return NFS3ERR_INVAL;
 
     const auto &size = how.obj_attributes.size;
@@ -905,6 +919,7 @@ static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how
         if (!SetFileInformationByHandle(file, FileEndOfFileInfo, &eof, sizeof(eof)))
             stat = FileError(GetLastError());
     }
+    if (stat == NFS3_OK && !ReadHandleIdentity(file, created)) stat = NFS3ERR_IO;
     if (!CloseHandle(file) && stat == NFS3_OK) stat = NFS3ERR_IO;
     return stat;
 }
@@ -926,11 +941,16 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
 
     dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
 
-    stat = CreateRegularFile(fullPath, how);
+    FileIdentity created = {};
+    stat = CreateRegularFile(fullPath, how, created);
 
     if (stat == NFS3_OK) {
-        obj.handle_follows = GetFileHandle(path, &obj.handle);
-        obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes);
+#ifdef WINNFSD_RACE_TEST
+        NfsTestBeforeFileOpen(path, NFSPROC3_CREATE);
+#endif
+        obj.handle_follows = GetFileHandle(path, &obj.handle, &created);
+        if (!obj.handle_follows) stat = NFS3ERR_STALE;
+        else obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes, &obj.handle);
     }
     
     dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
@@ -1316,7 +1336,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
 nfsstat3 CNFS3Prog::ProcedureFSSTAT(void)
 {
     std::string path;
-    post_op_attr obj_attributes;
+    post_op_attr obj_attributes = {};
     size3 tbytes = 0, fbytes = 0, abytes = 0, tfiles = 0, ffiles = 0, afiles = 0;
     uint32 invarsec;
 
@@ -1361,7 +1381,7 @@ nfsstat3 CNFS3Prog::ProcedureFSSTAT(void)
 nfsstat3 CNFS3Prog::ProcedureFSINFO(void)
 {
     std::string path;
-    post_op_attr obj_attributes;
+    post_op_attr obj_attributes = {};
     uint32 rtmax, rtpref, rtmult, wtmax, wtpref, wtmult, dtpref;
     size3 maxfilesize;
     nfstime3 time_delta;
@@ -1415,7 +1435,7 @@ nfsstat3 CNFS3Prog::ProcedureFSINFO(void)
 nfsstat3 CNFS3Prog::ProcedurePATHCONF(void)
 {
     std::string path;
-    post_op_attr obj_attributes;
+    post_op_attr obj_attributes = {};
     nfsstat3 stat;
     uint32 linkmax, name_max;
     bool no_trunc, chown_restricted, case_insensitive, case_preserving;
@@ -1743,8 +1763,7 @@ nfsstat3 CNFS3Prog::ReadDirectory(std::string &dirName, std::string &fullPath)
     diropargs3 request;
     Read(&request);
     std::string name(request.name.name, request.name.length);
-    if (name.empty() || name == ".." || name.find_first_of("/\\:") != std::string::npos ||
-        name.find('\0') != std::string::npos) throw __LINE__;
+    if (!ValidNfsComponent(name, GetACP())) throw __LINE__;
 
     if (!GetFilePath(request.dir.contents, dirName) || !IsNfsPathAllowed(dirName.c_str()))
         return NFS3ERR_STALE;
@@ -1769,8 +1788,7 @@ nfsstat3 CNFS3Prog::CheckFile(const char *fullPath)
         return NFS3ERR_STALE;
     }
 
-	//if (!FileExists(fullPath)) {
-	if (_access(fullPath, 0) != 0) {
+    if (GetFileAttributesA(fullPath) == INVALID_FILE_ATTRIBUTES) {
         return NFS3ERR_NOENT;
     }
 
@@ -1791,9 +1809,9 @@ nfsstat3 CNFS3Prog::CheckFile(const char *directory, const char *fullPath)
     return NFS3_OK;
 }
 
-bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject)
+bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject, const FileIdentity *expected)
 {
-	unsigned char *handle = path && pObject && IsNfsPathAllowed(path) ? ::GetFileHandle(path) : NULL;
+	unsigned char *handle = path && pObject && IsNfsPathAllowed(path) ? ::GetFileHandle(path, expected) : NULL;
 	if (!handle) {
 		PrintLog("no filehandle(path %s)", path);
 		return false;
@@ -1807,8 +1825,16 @@ bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject)
     return true;
 }
 
-bool CNFS3Prog::GetFileAttributesForNFS(const char *path, wcc_attr *pAttr)
+bool CNFS3Prog::GetFileAttributesForNFS(const char *path, wcc_attr *pAttr, const nfs_fh3 *expected)
 {
+    if (expected) {
+        fattr3 attrs = {};
+        if (!GetFileAttributesForNFS(path, &attrs, expected)) return false;
+        pAttr->size = attrs.size;
+        pAttr->mtime = attrs.mtime;
+        pAttr->ctime = attrs.ctime;
+        return true;
+    }
     struct stat data;
 
     if (path == NULL) {
@@ -1831,16 +1857,17 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, wcc_attr *pAttr)
     return true;
 }
 
-bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr)
+bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const nfs_fh3 *expected)
 {
     DWORD fileAttr;
     BY_HANDLE_FILE_INFORMATION lpFileInformation;
     HANDLE hFile;
     DWORD dwFlagsAndAttributes;
 
+    if (!path) return false;
     fileAttr = GetFileAttributes(path);
 
-    if (path == NULL || fileAttr == INVALID_FILE_ATTRIBUTES)
+    if (fileAttr == INVALID_FILE_ATTRIBUTES)
     {
         return false;
     }
@@ -1873,8 +1900,10 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr)
         return false;
     }
 
-    GetFileInformationByHandle(hFile, &lpFileInformation);
+    bool valid = (!expected || IsExpectedOpenFile(expected->contents, reinterpret_cast<intptr_t>(hFile))) &&
+                 GetFileInformationByHandle(hFile, &lpFileInformation);
 	CloseHandle(hFile);
+    if (!valid) return false;
     pAttr->mode = 0;
 
 	// Set execution right for all
@@ -1899,7 +1928,11 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr)
     pAttr->rdev.specdata1 = 0;
     pAttr->rdev.specdata2 = 0;
     pAttr->fsid = 7; //NTFS //4; 
-    pAttr->fileid = GetFileID(path);
+    if (expected) {
+        unsigned int id;
+        memcpy(&id, expected->contents, sizeof(id));
+        pAttr->fileid = id;
+    } else pAttr->fileid = GetFileID(path);
     pAttr->atime.seconds = FileTimeToPOSIX(lpFileInformation.ftLastAccessTime);
     pAttr->atime.nseconds = 0;
     pAttr->mtime.seconds = FileTimeToPOSIX(lpFileInformation.ftLastWriteTime);
