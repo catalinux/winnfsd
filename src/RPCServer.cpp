@@ -61,43 +61,42 @@ CRPCServer::~CRPCServer()
 
 void CRPCServer::Set(int nProg, CRPCProg *pRPCProg)
 {
+    if (nProg < MIN_PROG_NUM || nProg >= MIN_PROG_NUM + PROG_NUM) return;
+    WaitForSingleObject(m_hMutex, INFINITE);
     m_pProgTable[nProg - MIN_PROG_NUM] = pRPCProg;  //set program handler
+    ReleaseMutex(m_hMutex);
 }
 
 void CRPCServer::SetLogOn(bool bLogOn)
 {
     int i;
 
+    WaitForSingleObject(m_hMutex, INFINITE);
     for (i = 0; i < PROG_NUM; i++) {
         if (m_pProgTable[i] != NULL) {
             m_pProgTable[i]->SetLogOn(bLogOn);
         }
-    }  
+    }
+    ReleaseMutex(m_hMutex);
 }
 
 void CRPCServer::SocketReceived(CSocket *pSocket)
 {
-    IInputStream *pInStream;
-    int nResult;
+    IInputStream *pInStream = pSocket->GetInputStream();
+    if (pInStream->GetSize() == 0) return;
 
+    // The receive loop delivers exactly one RPC record or datagram per callback.
     WaitForSingleObject(m_hMutex, INFINITE);
-    pInStream = pSocket->GetInputStream();
-
-    while (pInStream->GetSize() > 0) {
-        nResult = Process(pSocket->GetType(), pInStream, pSocket->GetOutputStream(), pSocket->GetRemoteAddress());  //process input data
-        pSocket->Send();  //send response
-
-        if (nResult != PRC_OK || pSocket->GetType() == SOCK_DGRAM) {
-            break;
-        }
-    }
-
+    Process(pSocket->GetType(), pInStream, pSocket->GetOutputStream(), pSocket->GetRemoteAddress());
     ReleaseMutex(m_hMutex);
+
+    // The response buffer belongs to this socket. Sending can block on the peer.
+    pSocket->Send();
 }
 
 int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutStream, char *pRemoteAddr)
 {
-    RPC_HEADER header;
+    RPC_HEADER header = {};
     int nPos, nSize;
     ProcessParam param;
     int nResult;
@@ -105,19 +104,19 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
     nResult = PRC_OK;
 
     if (nType == SOCK_STREAM) {
-        pInStream->Read(&header.header);
+        if (pInStream->Read(&header.header) != sizeof(header.header)) nResult = PRC_FAIL;
     }    
 
-    pInStream->Read(&header.XID);
-    pInStream->Read(&header.msg);
-    pInStream->Read(&header.rpcvers);  //rpc version
-    pInStream->Read(&header.prog);  //program
-    pInStream->Read(&header.vers);  //program version
-    pInStream->Read(&header.proc);  //procedure
-    pInStream->Read(&header.cred.flavor);
-    pInStream->Read(&header.cred.length);
-    pInStream->Skip(header.cred.length);
-    pInStream->Read(&header.verf.flavor);  //vefifier
+    if (pInStream->Read(&header.XID) != sizeof(header.XID) ||
+        pInStream->Read(&header.msg) != sizeof(header.msg) ||
+        pInStream->Read(&header.rpcvers) != sizeof(header.rpcvers) ||
+        pInStream->Read(&header.prog) != sizeof(header.prog) ||
+        pInStream->Read(&header.vers) != sizeof(header.vers) ||
+        pInStream->Read(&header.proc) != sizeof(header.proc) ||
+        pInStream->Read(&header.cred.flavor) != sizeof(header.cred.flavor) ||
+        pInStream->Read(&header.cred.length) != sizeof(header.cred.length) ||
+        pInStream->Skip(header.cred.length) != header.cred.length ||
+        pInStream->Read(&header.verf.flavor) != sizeof(header.verf.flavor)) nResult = PRC_FAIL;
 
     if (pInStream->Read(&header.verf.length) < sizeof(header.verf.length)) {
         nResult = PRC_FAIL;

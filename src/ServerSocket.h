@@ -19,7 +19,7 @@ class CServerSocket
     private:
     int m_nPort, m_nMaxNum;
     SOCKET m_ServerSocket;
-    bool m_bClosed;
+    volatile LONG m_bClosed;
     ISocketListener *m_pListener;
     HANDLE m_hThread;
     CSocket **m_pSockets;

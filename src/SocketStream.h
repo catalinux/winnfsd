@@ -25,10 +25,12 @@ class CSocketStream : public IInputStream, public IOutputStream
     void Seek(int nOffset, int nFrom);
     int GetPosition(void);
     void Reset(void);
+    bool Good(void) const;
 
     private:
     unsigned char *m_pInBuffer, *m_pOutBuffer;
     unsigned int m_nInBufferIndex, m_nInBufferSize, m_nOutBufferIndex, m_nOutBufferSize;
+    bool m_bWriteFailed;
 };
 
 #endif

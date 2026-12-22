@@ -9,6 +9,7 @@ CSocketStream::CSocketStream()
     m_pOutBuffer = new unsigned char[MAXDATA];
     m_nInBufferIndex = m_nInBufferSize = 0;
     m_nOutBufferIndex = m_nOutBufferSize = 0;
+    m_bWriteFailed = false;
 }
 
 CSocketStream::~CSocketStream()
@@ -25,7 +26,7 @@ unsigned char *CSocketStream::GetInput(void)
 void CSocketStream::SetInputSize(unsigned int nSize)
 {
     m_nInBufferIndex = 0;  //seek to the beginning of the input buffer
-    m_nInBufferSize = nSize;
+    m_nInBufferSize = nSize > MAXDATA ? MAXDATA : nSize;
 }
 
 unsigned char *CSocketStream::GetOutput(void)
@@ -103,8 +104,11 @@ unsigned int CSocketStream::GetSize(void)
 
 void CSocketStream::Write(void *pData, unsigned int nSize)
 {
-    if (m_nOutBufferIndex + nSize > MAXDATA) { //over the size of output buffer
-        nSize = MAXDATA - m_nOutBufferIndex;
+    if (!pData && nSize) { m_bWriteFailed = true; return; }
+    if (!nSize) return;
+    if (nSize > MAXDATA - m_nOutBufferIndex) { //over the size of output buffer
+        m_bWriteFailed = true;
+        return;
     }
 
     memcpy(m_pOutBuffer + m_nOutBufferIndex, pData, nSize);
@@ -146,13 +150,17 @@ void CSocketStream::Write8(unsigned __int64 nValue)
 
 void CSocketStream::Seek(int nOffset, int nFrom)
 {
+    __int64 position;
     if (nFrom == SEEK_SET) {
-        m_nOutBufferIndex = nOffset;
+        position = nOffset;
     } else if (nFrom == SEEK_CUR) {
-        m_nOutBufferIndex += nOffset;
+        position = (__int64)m_nOutBufferIndex + nOffset;
     } else if (nFrom == SEEK_END) {
-        m_nOutBufferIndex = m_nOutBufferSize + nOffset;
-    }
+        position = (__int64)m_nOutBufferSize + nOffset;
+    } else return;
+    if (position < 0) position = 0;
+    if (position > m_nOutBufferSize) position = m_nOutBufferSize;
+    m_nOutBufferIndex = (unsigned int)position;
 }
 
 int CSocketStream::GetPosition(void)
@@ -163,4 +171,10 @@ int CSocketStream::GetPosition(void)
 void CSocketStream::Reset(void)
 {
     m_nOutBufferIndex = m_nOutBufferSize = 0;  //clear output buffer
+    m_bWriteFailed = false;
+}
+
+bool CSocketStream::Good(void) const
+{
+    return !m_bWriteFailed;
 }

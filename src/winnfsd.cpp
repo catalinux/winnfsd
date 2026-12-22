@@ -12,11 +12,15 @@
 #include <vector>
 
 #define SOCKET_NUM 3
+// Integration builds can coexist with a running NFS server.
+#ifndef WINNFSD_TEST_PORT_OFFSET
+#define WINNFSD_TEST_PORT_OFFSET 0
+#endif
 enum
 {
-    PORTMAP_PORT = 111,
-    MOUNT_PORT = 1058,
-    NFS_PORT = 2049
+    PORTMAP_PORT = 111 + WINNFSD_TEST_PORT_OFFSET,
+    MOUNT_PORT = 1058 + WINNFSD_TEST_PORT_OFFSET,
+    NFS_PORT = 2049 + WINNFSD_TEST_PORT_OFFSET
 };
 enum
 {
@@ -106,7 +110,8 @@ static void printList(void)
     nNum = g_MountProg.GetMountNumber();
 
     for (i = 0; i < nNum; i++) {
-        printf("%s\n", g_MountProg.GetClientAddr(i));
+        char *address = g_MountProg.GetClientAddr(i);
+        if (address) printf("%s\n", address);
     }
 
     printCount();
@@ -139,10 +144,11 @@ static void inputCommand(void)
 	printf("Type 'help' to see help\n\n");
 
 	while (true) {
-		fgets(command, 20, stdin);
+		if (!fgets(command, sizeof(command), stdin)) return;
 
-		if (command[strlen(command) - 1] == '\n') {
-			command[strlen(command) - 1] = '\0';
+		size_t length = strlen(command);
+		if (length > 0 && command[length - 1] == '\n') {
+			command[length - 1] = '\0';
 		}
 
 		if (_stricmp(command, "about") == 0) {
@@ -160,7 +166,7 @@ static void inputCommand(void)
 				break;
 			} else {
 				printConfirmQuit();
-				fgets(command, 20, stdin);
+				if (!fgets(command, sizeof(command), stdin)) return;
 
 				if (command[0] == 'y' || command[0] == 'Y') {
 					break;

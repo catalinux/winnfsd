@@ -5,6 +5,8 @@ CDatagramSocket::CDatagramSocket()
     m_nPort = 0;
     m_bClosed = true;
     m_pSocket = NULL;
+    m_pListener = NULL;
+    m_Socket = INVALID_SOCKET;
 }
 
 CDatagramSocket::~CDatagramSocket()
@@ -40,20 +42,28 @@ bool CDatagramSocket::Open(int nPort)
     memset(&localAddr, 0, sizeof(localAddr));
     localAddr.sin_family = AF_INET;
     localAddr.sin_port = htons(m_nPort);
-	localAddr.sin_addr.s_addr = inet_addr(g_sInAddr);
+	localAddr.sin_addr.s_addr = g_sInAddr ? inet_addr(g_sInAddr) : INADDR_ANY;
 	if (localAddr.sin_addr.s_addr == INADDR_NONE) {
-		g_sInAddr = "0.0.0.0";
 		localAddr.sin_addr.s_addr = INADDR_ANY;
 	}
 
     if (bind(m_Socket, (struct sockaddr *)&localAddr, sizeof(struct sockaddr)) == SOCKET_ERROR) {
         closesocket(m_Socket);
+        m_Socket = INVALID_SOCKET;
         return false;
     }
 
     m_bClosed = false;
     m_pSocket = new CSocket(SOCK_DGRAM);
+    m_pSocket->SetPoolOwned();
     m_pSocket->Open(m_Socket, m_pListener);  //wait for receiving data
+    if (!m_pSocket->Active()) {
+        delete m_pSocket;
+        m_pSocket = NULL;
+        m_Socket = INVALID_SOCKET;
+        m_bClosed = true;
+        return false;
+    }
     return true;
 }
 
@@ -65,6 +75,8 @@ void CDatagramSocket::Close(void)
 
     m_bClosed = true;
     delete m_pSocket;
+    m_pSocket = NULL;
+    m_Socket = INVALID_SOCKET;
 }
 
 int CDatagramSocket::GetPort(void)

@@ -1,6 +1,9 @@
 #include "ServerSocket.h"
 #include <process.h>
 #include <assert.h>
+#ifndef SD_BOTH
+#define SD_BOTH 2
+#endif
 
 static unsigned int __stdcall ThreadProc(void *lpParameter)
 {
@@ -15,6 +18,9 @@ CServerSocket::CServerSocket()
     m_bClosed = true;
     m_pListener = NULL;
     m_pSockets = NULL;
+    m_ServerSocket = INVALID_SOCKET;
+    m_hThread = NULL;
+    m_nMaxNum = 0;
 }
 
 CServerSocket::~CServerSocket()
@@ -34,6 +40,7 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
     unsigned int id;
 
     Close();
+    if (nMaxNum <= 0) return false;
 
     m_nPort = nPort;
     m_nMaxNum = nMaxNum;  //max number of concurrent clients
@@ -46,20 +53,21 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
     memset(&localAddr, 0, sizeof(localAddr));
     localAddr.sin_family = AF_INET;
     localAddr.sin_port = htons(m_nPort);
-	localAddr.sin_addr.s_addr = inet_addr(g_sInAddr);
+	localAddr.sin_addr.s_addr = g_sInAddr ? inet_addr(g_sInAddr) : INADDR_ANY;
 	if (localAddr.sin_addr.s_addr == INADDR_NONE) {
-		g_sInAddr = "0.0.0.0";
 		localAddr.sin_addr.s_addr = INADDR_ANY;
 	}
 
     if (bind(m_ServerSocket, (struct sockaddr *)&localAddr, sizeof(localAddr)) == SOCKET_ERROR)	{
         closesocket(m_ServerSocket);
+        m_ServerSocket = INVALID_SOCKET;
 
         return false;
     }
 
     if (listen(m_ServerSocket, m_nMaxNum) == SOCKET_ERROR) {
         closesocket(m_ServerSocket);
+        m_ServerSocket = INVALID_SOCKET;
 
         return false;
     }
@@ -68,10 +76,16 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
 
     for (i = 0; i < m_nMaxNum; i++) {
         m_pSockets[i] = new CSocket(SOCK_STREAM);
+        m_pSockets[i]->SetPoolOwned();
     }
 
-    m_bClosed = false;
+    InterlockedExchange(&m_bClosed, FALSE);
     m_hThread = (HANDLE)_beginthreadex(NULL, 0, ThreadProc, this, 0, &id);  //begin thread
+
+    if (m_hThread == NULL) {
+        Close();
+        return false;
+    }
 
     return true;
 }
@@ -80,17 +94,16 @@ void CServerSocket::Close(void)
 {
     int i;
 
-    if (m_bClosed) {
+    if (InterlockedExchange(&m_bClosed, TRUE)) {
         return;
     }
-
-    m_bClosed = true;
-
+    shutdown(m_ServerSocket, SD_BOTH);
     closesocket(m_ServerSocket);
 
     if (m_hThread != NULL) {
         WaitForSingleObject(m_hThread, INFINITE);
         CloseHandle(m_hThread);
+        m_hThread = NULL;
     }
 
     if (m_pSockets != NULL) {
@@ -101,6 +114,7 @@ void CServerSocket::Close(void)
         delete[] m_pSockets;
         m_pSockets = NULL;
     }
+    m_ServerSocket = INVALID_SOCKET;
 }
 
 int CServerSocket::GetPort(void)
@@ -114,10 +128,14 @@ void CServerSocket::Run(void)
     struct sockaddr_in remoteAddr;
     SOCKET socket;
 
-    nSize = sizeof(remoteAddr);
-
-    while (!m_bClosed) {
-        socket = accept(m_ServerSocket, (struct sockaddr *)&remoteAddr, &nSize);  //accept connection
+    while (!InterlockedCompareExchange(&m_bClosed, 0, 0)) {
+        nSize = sizeof(remoteAddr);
+#ifdef WINNFSD_RACE_TEST
+        extern SOCKET TestAccept(SOCKET, sockaddr *, int *);
+        socket = TestAccept(m_ServerSocket, (sockaddr *)&remoteAddr, &nSize);
+#else
+        socket = accept(m_ServerSocket, (sockaddr *)&remoteAddr, &nSize);
+#endif
 
         if (socket != INVALID_SOCKET) {
             for (i = 0; i < m_nMaxNum; i++) {
@@ -126,7 +144,18 @@ void CServerSocket::Run(void)
                     break;
                 }
             }
+            if (i == m_nMaxNum) closesocket(socket);
+        } else {
+            int error = WSAGetLastError();
+            if (InterlockedCompareExchange(&m_bClosed, 0, 0)) break;
+            // A queued connection may disappear before accept completes.
+            if (error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAEINTR)
+                continue;
+            if (error == WSAENOBUFS || error == WSAEMFILE) {
+                Sleep(100);
+                continue;
+            }
+            break;
         }
-
     }
 }
