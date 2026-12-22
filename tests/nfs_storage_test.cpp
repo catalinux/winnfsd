@@ -1,0 +1,297 @@
+// In-process NFSv3 requests, with a second process for restart/replay tests.
+// Run via tests\run_race_tests.cmd. No listeners or installed server required.
+#include "../src/NFS3Prog.h"
+#include "../src/FileTable.h"
+#include "../src/SocketStream.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <process.h>
+#include <string>
+#include <vector>
+
+#define CHECK(expr) do { if (!(expr)) { \
+    fprintf(stderr, "storage test line %d failed: %s (Windows %lu)\n", __LINE__, #expr, GetLastError()); \
+    exit(1); } } while (0)
+
+using Bytes = std::vector<unsigned char>;
+static CNFS3Prog program;
+static std::string root;
+static Bytes directory;
+static unsigned flushes;
+enum Fault { None, ShortWrite, FullDisk, FlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate };
+static Fault fault;
+
+BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPOVERLAPPED)
+{
+    if (fault == StopBeforeWrite) _exit(80);
+    if (fault == FullDisk) { SetLastError(ERROR_DISK_FULL); return FALSE; }
+    return WriteFile(file, data, fault == ShortWrite ? size - 1 : size, written, NULL);
+}
+
+BOOL NfsTestFlush(HANDLE file)
+{
+    ++flushes;
+    if (fault == FlushError) { SetLastError(ERROR_WRITE_FAULT); return FALSE; }
+    if (!FlushFileBuffers(file)) return FALSE;
+    if (flushes == 2 && fault == StopBeforePublish) _exit(81);
+    if (flushes == 2 && fault == CompetingCreate) {
+        HANDLE winner = CreateFileA((root + "\\race").c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                    NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(winner != INVALID_HANDLE_VALUE);
+        DWORD written = 0;
+        CHECK(WriteFile(winner, "KEEP", 4, &written, NULL) && written == 4);
+        CHECK(CloseHandle(winner));
+    }
+    return TRUE;
+}
+
+static void word(Bytes &b, unsigned n)
+{
+    for (int shift = 24; shift >= 0; shift -= 8) b.push_back((unsigned char)(n >> shift));
+}
+
+static unsigned get(const Bytes &b, size_t i)
+{
+    CHECK(i + 4 <= b.size());
+    return (unsigned(b[i]) << 24) | (b[i+1] << 16) | (b[i+2] << 8) | b[i+3];
+}
+
+static void blob(Bytes &b, const void *data, unsigned size)
+{
+    word(b, size);
+    size_t start = b.size();
+    b.resize(start + ((size + 3) & ~3u), 0);
+    memcpy(b.data() + start, data, size);
+}
+
+static Bytes handle(const std::string &path)
+{
+    auto *h = GetFileHandle(path.c_str());
+    CHECK(h);
+    Bytes b;
+    blob(b, h, NFS3_FHSIZE);
+    return b;
+}
+
+static Bytes request(unsigned procedure, const Bytes &args, unsigned expected)
+{
+    CSocketStream stream;
+    memcpy(stream.GetInput(), args.data(), args.size());
+    stream.SetInputSize((unsigned)args.size());
+    char remote[] = "127.0.0.1";
+    ProcessParam param = {3, procedure, remote};
+    CHECK(program.Process(&stream, &stream, &param) == PRC_OK);
+    Bytes result(stream.GetOutput(), stream.GetOutput() + stream.GetOutputSize());
+    if (get(result, 0) != expected)
+        fprintf(stderr, "procedure %u: expected %u, got %u\n", procedure, expected, get(result, 0));
+    CHECK(get(result, 0) == expected);
+    return result;
+}
+
+static Bytes create(const char *name, unsigned mode, unsigned status, unsigned verifier = 42, bool truncate = false)
+{
+    Bytes b = directory;
+    blob(b, name, (unsigned)strlen(name));
+    word(b, mode);
+    if (mode == 2) {
+        word(b, 123); word(b, verifier);
+    } else {
+        for (int i = 0; i < 3; ++i) word(b, 0);
+        word(b, truncate);
+        if (truncate) { word(b, 0); word(b, 0); }
+        word(b, 0); word(b, 0);
+    }
+    return request(8, b, status);
+}
+
+static Bytes writeData(Bytes b, unsigned stable, unsigned status, unsigned count = 4)
+{
+    word(b, 0); word(b, 0); word(b, count); word(b, stable);
+    blob(b, "DATA", 4);
+    Bytes reply = request(7, b, status);
+    if (status) return {};
+    CHECK(reply.size() >= 16 && get(reply, reply.size()-16) == 4);
+    CHECK(get(reply, reply.size()-12) == 2); // FILE_SYNC, including UNSTABLE requests
+    return Bytes(reply.end()-8, reply.end());
+}
+
+static Bytes commit(Bytes b, unsigned status)
+{
+    word(b, 0); word(b, 1); word(b, 2);
+    Bytes reply = request(21, b, status);
+    if (status) { CHECK(reply.size() == 12); return {}; }
+    return Bytes(reply.end()-8, reply.end());
+}
+
+static void renameEntry(const char *src, const char *dst, unsigned status)
+{
+    Bytes b;
+    for (auto name : {src, dst}) {
+        b.insert(b.end(), directory.begin(), directory.end());
+        blob(b, name, (unsigned)strlen(name));
+    }
+    request(14, b, status);
+}
+
+static std::string contents(const std::string &path)
+{
+    char buffer[128];
+    FILE *f = fopen(path.c_str(), "rb");
+    CHECK(f);
+    size_t n = fread(buffer, 1, sizeof(buffer), f);
+    CHECK(!ferror(f) && fclose(f) == 0);
+    return std::string(buffer, n);
+}
+
+static void checkCaseRename(const Bytes &original)
+{
+    renameEntry("first", "First", 0);
+    Bytes lookup = directory;
+    blob(lookup, "First", 5);
+    const auto result = request(3, lookup, 0);
+    CHECK(result.size() >= original.size() + 4);
+    CHECK(memcmp(result.data() + 4, original.data(), original.size()) == 0);
+    CHECK(contents(root + "\\First") == "DATA");
+
+    Bytes args = directory;
+    for (int i = 0; i < 4; ++i) word(args, 0);
+    word(args, 4096);
+    const Bytes page = request(16, args, 0);
+    size_t pos = 8 + (get(page, 4) ? 84 : 0) + 8;
+    bool found = false;
+    while (get(page, pos)) {
+        pos += 4 + 8; // entry present, fileid
+        unsigned length = get(page, pos);
+        pos += 4;
+        CHECK(length <= page.size() - pos);
+        std::string name(page.begin() + pos, page.begin() + pos + length);
+        CHECK(name != "first");
+        if (name == "First") found = true;
+        pos += ((length + 3) & ~3u) + 8;
+    }
+    CHECK(found && get(page, pos + 4)); // all entries fit in one page
+    renameEntry("First", "first", 0);
+    CHECK(handle(root + "\\first") == original);
+    puts("PASS case-only RENAME: LOOKUP, READDIR, original handle and contents");
+}
+
+static void save(const std::string &path, const void *data, size_t length)
+{
+    FILE *f = fopen(path.c_str(), "wb");
+    CHECK(f && fwrite(data, 1, length, f) == length && fclose(f) == 0);
+}
+
+static void afterRestart()
+{
+    auto other = handle(root + "\\other");
+    std::string previous = contents(root + "\\state");
+    CHECK(previous.size() == other.size() + 8);
+    Bytes old(previous.begin(), previous.end()-8), verifier(previous.end()-8, previous.end());
+    CHECK(get(other, 4) == get(old, 4)); // same slot, different object
+    writeData(old, 2, 70);
+    commit(old, 70);
+    CHECK(contents(root + "\\other") == "KEEP");
+    CHECK(commit(other, 0) != verifier);
+    create("first", 2, 0);
+    create("first", 2, 17, 43);
+    CHECK(contents(root + "\\first") == "DATA");
+    puts("PASS restart: stale handle rejected, verifier changed, EXCLUSIVE replay preserved");
+}
+
+int main(int argc, char **argv)
+{
+    program.SetLogOn(false);
+    char cwd[MAX_PATH];
+    CHECK(GetCurrentDirectoryA(MAX_PATH, cwd));
+    std::string pid = argc > 1 ? argv[1] : std::to_string(GetCurrentProcessId());
+    CHECK(pid.find_first_not_of("0123456789") == std::string::npos);
+    root = std::string("\\\\?\\") + cwd + "\\build-codex\\storage-" + pid;
+    if (argc == 1) CHECK(CreateDirectoryA(root.c_str(), NULL));
+    RegisterNfsExportRoot(root.c_str());
+    directory = handle(root);
+    if (argc == 3) {
+        fault = strcmp(argv[2], "write") == 0 ? StopBeforeWrite : StopBeforePublish;
+        create("interrupted", 2, 0);
+        return 2; // The requested interruption did not happen.
+    }
+    if (argc == 2) { afterRestart(); return 0; }
+
+    const auto first = root + "\\first", other = root + "\\other", link = root + "\\alias";
+    // Seed slot 1 in the first process before any unrelated lookup.
+    create("first", 2, 0);
+    Bytes original = handle(first);
+    flushes = 0;
+    Bytes verifier = writeData(original, 0, 0);
+    CHECK(verifier != Bytes(8) && flushes == 1 && contents(first) == "DATA");
+    CHECK(writeData(original, 1, 0) == verifier);
+    CHECK(writeData(original, 2, 0) == verifier && flushes == 3);
+    CHECK(commit(original, 0) == verifier);
+    writeData(original, 2, 22, 3);
+    writeData(original, 3, 22);
+    fault = ShortWrite; writeData(original, 2, 5);
+    fault = FullDisk; writeData(original, 0, 28);
+    fault = FlushError; writeData(original, 2, 5); writeData(original, 0, 5);
+    fault = None;
+    CHECK(writeData(original, 0, 0) == verifier);
+    puts("PASS WRITE/COMMIT: stable replies, partial I/O, disk full and flush failures");
+
+    create("first", 1, 17);
+    create("first", 0, 0);
+    create("first", 2, 0);
+    create("first", 2, 17, 43);
+    CHECK(contents(first) == "DATA");
+    fault = FlushError;
+    create("other", 2, 5);
+    fault = None;
+    CHECK(GetFileAttributesA(other.c_str()) == INVALID_FILE_ATTRIBUTES);
+    create("other", 1, 0);
+    save(other, "KEEP", 4);
+    create("other", 2, 17);
+    Bytes state = original;
+    state.insert(state.end(), verifier.begin(), verifier.end());
+    save(root + "\\state", state.data(), state.size());
+    CHECK(_spawnl(_P_WAIT, argv[0], argv[0], pid.c_str(), (char*)NULL) == 0);
+    puts("PASS CREATE: guarded, unchecked and exclusive collisions");
+
+    for (auto point : {"write", "publish"}) {
+        const int expected = strcmp(point, "write") == 0 ? 80 : 81;
+        CHECK(_spawnl(_P_WAIT, argv[0], argv[0], pid.c_str(), point, (char*)NULL) == expected);
+        const auto interrupted = root + "\\interrupted";
+        CHECK(GetFileAttributesA(interrupted.c_str()) == INVALID_FILE_ATTRIBUTES);
+        create("interrupted", 2, 0);
+        create("interrupted", 2, 0);
+        create("interrupted", 2, 17, 43);
+        CHECK(DeleteFileA(interrupted.c_str()));
+    }
+    flushes = 0;
+    fault = CompetingCreate;
+    create("race", 2, 17);
+    fault = None;
+    CHECK(contents(root + "\\race") == "KEEP");
+    CHECK(DeleteFileA((root + "\\race").c_str()));
+    puts("PASS EXCLUSIVE: process exits before write/publication, retry and competing creator");
+
+    checkCaseRename(original);
+    renameEntry("first", "first", 0);
+    CHECK(CreateHardLinkA(link.c_str(), first.c_str(), NULL));
+    renameEntry("first", "alias", 0);
+    CHECK(contents(first) == "DATA" && contents(link) == "DATA");
+    CHECK(DeleteFileA(link.c_str()));
+    HANDLE locked = CreateFileA(first.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(locked != INVALID_HANDLE_VALUE);
+    renameEntry("first", "other", 13);
+    CloseHandle(locked);
+    CHECK(contents(first) == "DATA" && contents(other) == "KEEP");
+    auto replaced = handle(other);
+    renameEntry("first", "other", 0);
+    CHECK(contents(other) == "DATA" && GetFileAttributesA(first.c_str()) == INVALID_FILE_ATTRIBUTES);
+    CHECK(commit(original, 0) == verifier);
+    commit(replaced, 70);
+    create("other", 0, 0, 0, true);
+    CHECK(contents(other).empty());
+    puts("PASS RENAME: self, hardlink, sharing failure, replacement and handle identity");
+    CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
+    CHECK(RemoveDirectoryA(root.c_str()));
+    return 0;
+}

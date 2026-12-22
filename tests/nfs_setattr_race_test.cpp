@@ -1,0 +1,111 @@
+#include "../src/NFS3Prog.h"
+#include "../src/FileTable.h"
+#include "../src/SocketStream.h"
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+
+static HANDLE checked, replaced;
+
+void NfsTestBeforeFileOpen(const char *, int)
+{
+    SetEvent(checked);
+    WaitForSingleObject(replaced, INFINITE);
+}
+
+static bool writeFile(const std::string &path, const char *contents)
+{
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, contents, (DWORD)strlen(contents), &written, NULL) && written == strlen(contents);
+    CloseHandle(file);
+    return ok;
+}
+
+static void put32(unsigned char *buffer, unsigned int value)
+{
+    buffer[0] = (unsigned char)(value >> 24); buffer[1] = (unsigned char)(value >> 16);
+    buffer[2] = (unsigned char)(value >> 8); buffer[3] = (unsigned char)value;
+}
+
+static int runRace(int procedure, unsigned int stable = 0)
+{
+    char cwd[MAX_PATH];
+    if (!GetCurrentDirectoryA(MAX_PATH, cwd)) return 1;
+    std::string root = std::string(cwd) + "\\build-codex\\setattr-race-" + std::to_string(GetCurrentProcessId());
+    if (!CreateDirectoryA(root.c_str(), NULL)) return 2;
+    HANDLE directory = CreateFileA(root.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    char canonical[MAX_PATH];
+    if (directory == INVALID_HANDLE_VALUE || !GetFinalPathNameByHandleA(directory, canonical, MAX_PATH, FILE_NAME_NORMALIZED)) return 3;
+    CloseHandle(directory);
+    root = canonical;
+    RegisterNfsExportRoot(root.c_str());
+    std::string file = root + "\\file", old = root + "\\old";
+    if (!writeFile(file, "original")) return 4;
+    unsigned char *handle = GetFileHandle(procedure == 3 ? root.c_str() : file.c_str());
+    if (!handle) return 5;
+
+    CSocketStream stream;
+    unsigned char *input = stream.GetInput();
+    put32(input, 64);
+    memcpy(input + 4, handle, 64);
+    memset(input + 68, 0, 36);
+    if (procedure == 2) {
+        // SETATTR: only size is set, to zero; guard is absent.
+        put32(input + 68 + 12, 1);
+        stream.SetInputSize(104);
+    } else if (procedure == 3) {
+        put32(input + 68, 4);
+        memcpy(input + 72, "file", 4);
+        stream.SetInputSize(76);
+    } else if (procedure == 6) {
+        put32(input + 68 + 8, 1);
+        stream.SetInputSize(80);
+    } else {
+        put32(input + 68 + 8, 1);
+        put32(input + 68 + 12, stable);
+        put32(input + 68 + 16, 1);
+        input[68 + 20] = 'x';
+        stream.SetInputSize(92);
+    }
+    checked = CreateEvent(NULL, TRUE, FALSE, NULL);
+    replaced = CreateEvent(NULL, TRUE, FALSE, NULL);
+    bool replacedOk = false;
+    std::thread worker([&]() {
+        if (WaitForSingleObject(checked, 5000) == WAIT_OBJECT_0)
+            replacedOk = MoveFileA(file.c_str(), old.c_str()) && (procedure == 3 || writeFile(file, "replacement"));
+        SetEvent(replaced);
+    });
+    CNFS3Prog program;
+    char remote[] = "127.0.0.1";
+    ProcessParam param = { 3, (unsigned int)procedure, remote };
+    int result = program.Process(&stream, &stream, &param);
+    worker.join();
+    const unsigned char *output = stream.GetOutput();
+    const unsigned int expected = procedure == 3 ? 5 : 70; // IO for missing LOOKUP result, STALE for existing handles
+    bool rejected = stream.GetOutputSize() >= 4 && output[0] == 0 && output[1] == 0 &&
+        output[2] == 0 && output[3] == expected;
+    WIN32_FILE_ATTRIBUTE_DATA attrs = {};
+    bool intact = GetFileAttributesExA(procedure == 3 ? old.c_str() : file.c_str(),
+        GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == (procedure == 3 ? 8 : 11);
+    CloseHandle(checked); CloseHandle(replaced);
+    DeleteFileA(file.c_str()); DeleteFileA(old.c_str()); RemoveDirectoryA(root.c_str());
+    if (!replacedOk || result != PRC_OK || !rejected || !intact) {
+        fprintf(stderr, "procedure %d, stable %u failed\n", procedure, stable);
+        return 6;
+    }
+    return 0;
+}
+
+int main()
+{
+    if (runRace(3) || runRace(2) || runRace(6) || runRace(7, 0) || runRace(7, 2)) return 1;
+    puts("LOOKUP rejects disappeared files; SETATTR, READ and unstable/stable WRITE reject replacement after validation");
+    return 0;
+}

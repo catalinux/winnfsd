@@ -4,7 +4,6 @@
 #include "RPCProg.h"
 #include <string>
 #include <windows.h>
-#include <unordered_map>
 
 typedef unsigned __int64 uint64;
 typedef unsigned long uint32;
@@ -229,7 +228,6 @@ class CNFS3Prog : public CRPCProg
 {
     public:
     CNFS3Prog();
-    ~CNFS3Prog();
     void SetUserID(unsigned int nUID, unsigned int nGID);
     int Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam);
 
@@ -289,16 +287,16 @@ class CNFS3Prog : public CRPCProg
     private:
     int m_nResult;
 
-    bool GetPath(std::string &path);
-    bool ReadDirectory(std::string &dirName, std::string &fileName);
-    char *GetFullPath(std::string &dirName, std::string &fileName);
+    bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
+    nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath);
+    nfsstat3 WriteDirectoryFailure(nfsstat3 status);
+    nfsstat3 ReadDirectoryEntries(bool plus);
     nfsstat3 CheckFile(const char *fullPath);
     nfsstat3 CheckFile(const char *directory, const char *fullPath);
     bool GetFileHandle(const char *path, nfs_fh3 *pObject);
     bool GetFileAttributesForNFS(const char *path, wcc_attr *pAttr);
     bool GetFileAttributesForNFS(const char *path, fattr3 *pAttr);
     UINT32 FileTimeToPOSIX(FILETIME ft);
-    std::unordered_map<int, FILE*> unstableStorageFile;
 };
 
 #endif
