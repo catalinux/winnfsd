@@ -1,0 +1,95 @@
+#include "../src/MountProg.h"
+#include "../src/SocketStream.h"
+#include "../src/FileTable.h"
+#include <windows.h>
+#include <stdio.h>
+#include <string>
+#include <stdlib.h>
+
+static bool mountPath(CMountProg &program, const char *path, bool expected, std::string *resolved = NULL)
+{
+    CSocketStream stream;
+    unsigned int length = (unsigned int)strlen(path);
+    unsigned char *input = stream.GetInput();
+    input[0] = (unsigned char)(length >> 24); input[1] = (unsigned char)(length >> 16);
+    input[2] = (unsigned char)(length >> 8); input[3] = (unsigned char)length;
+    memcpy(input + 4, path, length);
+    unsigned int padded = (length + 3) & ~3U;
+    memset(input + 4 + length, 0, padded - length);
+    stream.SetInputSize(4 + padded);
+    char remote[] = "127.0.0.1";
+    ProcessParam param = { 3, 1, remote };
+    if (program.Process(&stream, &stream, &param) != PRC_OK || stream.GetOutputSize() < 4) return false;
+    const unsigned char *output = stream.GetOutput();
+    bool ok = output[0] == 0 && output[1] == 0 && output[2] == 0 && output[3] == 0;
+    if (ok != expected) {
+        printf("mount %s: expected %s, status %lu\n", path, expected ? "success" : "failure",
+            (unsigned long)((output[0] << 24) | (output[1] << 16) | (output[2] << 8) | output[3]));
+        return false;
+    }
+    if (ok && resolved) {
+        if (stream.GetOutputSize() < 8 + NFS3_FHSIZE) return false;
+        bool found = GetFilePath(const_cast<unsigned char *>(output + 8), *resolved);
+        if (!found) printf("mount %s: returned handle did not resolve\n", path);
+        return found;
+    }
+    return true;
+}
+
+int main()
+{
+    char cwd[MAX_PATH];
+    if (!GetCurrentDirectoryA(MAX_PATH, cwd)) return 1;
+    std::string prefix = std::string(cwd) + "\\build-codex\\mount-policy-" + std::to_string(GetCurrentProcessId());
+    std::string first = prefix + "-first", second = prefix + "-second";
+    if (!CreateDirectoryA(first.c_str(), NULL) || !CreateDirectoryA(second.c_str(), NULL)) return 2;
+    CMountProg program;
+    char *driveRoot = program.FormatPath("D:/", FORMAT_PATH);
+    char *unc = program.FormatPath("\\\\server\\share\\folder", FORMAT_PATH);
+    char *extendedUnc = program.FormatPath("\\\\?\\UNC\\server\\share\\folder", FORMAT_PATH);
+    bool formatsOk = driveRoot && std::string(driveRoot) == "\\\\?\\D:\\" &&
+        unc && std::string(unc) == "\\\\server\\share\\folder" &&
+        extendedUnc && std::string(extendedUnc) == "\\\\?\\UNC\\server\\share\\folder";
+    free(driveRoot); free(unc); free(extendedUnc);
+    if (!formatsOk) return 4;
+    program.Export(first.c_str(), "/alpha");
+    program.Export(second.c_str(), "/alpha/nested");
+    std::string localRoot(cwd, 2);
+    localRoot += "/";
+    program.Export(localRoot.c_str(), "/drive-root");
+    std::string resolved;
+    bool ok = mountPath(program, "/alpha/nested", true, &resolved) &&
+        resolved.find("-second") != std::string::npos &&
+        mountPath(program, "/alpha-other", false) &&
+        mountPath(program, "/alpha/../outside", false) &&
+        mountPath(program, "/drive-root", true, &resolved);
+    if (!ok || resolved.empty() || resolved.back() != '\\') return 5;
+    // Exercise a real direct child without writing to the drive root.
+    const std::string firstComponent = std::string(cwd).substr(3, std::string(cwd).find('\\', 3) - 3);
+    const std::string child = resolved + firstComponent;
+    const std::string missing = resolved + "winnfsd-missing-" + std::to_string(GetCurrentProcessId());
+    std::string mountedChild;
+    ok = JoinNfsPath(resolved, firstComponent) == child &&
+        JoinNfsPath(resolved, "*") == resolved + "*" &&
+        IsNfsPathAllowed(missing.c_str(), true) && !IsNfsPathAllowed(missing.c_str()) &&
+        mountPath(program, ("/drive-root/" + firstComponent).c_str(), true, &mountedChild) &&
+        _stricmp(mountedChild.c_str(), child.c_str()) == 0;
+    const char *uncRoot = getenv("WINNFSD_TEST_UNC_ROOT");
+    if (uncRoot && *uncRoot) {
+        program.Export(uncRoot, "/unc");
+        ok = ok && mountPath(program, "/unc", true, &resolved) && IsNfsPathAllowed(resolved.c_str());
+        std::string uncPath(uncRoot);
+        if (uncPath.compare(0, 2, "\\\\") == 0 && uncPath.compare(0, 4, "\\\\?\\") != 0) {
+            std::string extended = "\\\\?\\UNC\\" + uncPath.substr(2);
+            program.Export(extended.c_str(), "/unc-extended");
+            ok = ok && mountPath(program, "/unc-extended", true, &resolved) && IsNfsPathAllowed(resolved.c_str());
+        }
+    } else {
+        puts("UNC mount integration skipped: set WINNFSD_TEST_UNC_ROOT to an accessible share directory");
+    }
+    RemoveDirectoryA(second.c_str());
+    RemoveDirectoryA(first.c_str());
+    if (!ok) return 3;
+    puts("longest alias and mount path boundaries passed");
+    return 0;
+}

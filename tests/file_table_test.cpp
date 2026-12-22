@@ -1,0 +1,120 @@
+#include "../src/FileTable.h"
+#include "../src/conv.h"
+#include <atomic>
+#include <cstring>
+#include <stdio.h>
+#include <string>
+#include <thread>
+#include <vector>
+#include <windows.h>
+
+extern void RemovePathFromFileTable(char *path);
+
+static bool copyHandle(const char *path, unsigned char (&out)[64]) {
+    unsigned char *handle = GetFileHandle(path);
+    if (!handle) return false;
+    memcpy(out, handle, sizeof(out));
+    return true;
+}
+
+int main() {
+    if (_conv_from_utf8(NULL) || _conv_to_932(NULL) || _utf8_to_932("\xff")) return 1;
+    wchar_t *empty = _conv_from_utf8("");
+    if (!empty || *empty) return 2;
+    delete[] empty;
+
+    char cwd[MAX_PATH];
+    if (!GetCurrentDirectoryA(MAX_PATH, cwd)) return 8;
+    std::string root = std::string(cwd) + "\\build-codex\\table-test-" + std::to_string(GetCurrentProcessId());
+    std::string child = root + "\\child", leaf = child + "\\leaf";
+    if (!CreateDirectoryA(root.c_str(), NULL) || !CreateDirectoryA(child.c_str(), NULL) ||
+        !CreateDirectoryA(leaf.c_str(), NULL)) return 9;
+    HANDLE rootHandle = CreateFileA(root.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    char canonicalRoot[MAX_PATH];
+    if (rootHandle == INVALID_HANDLE_VALUE ||
+        !GetFinalPathNameByHandleA(rootHandle, canonicalRoot, MAX_PATH, FILE_NAME_NORMALIZED)) return 18;
+    CloseHandle(rootHandle);
+    RegisterNfsExportRoot(canonicalRoot);
+    root = canonicalRoot;
+    child = root + "\\child";
+    leaf = child + "\\leaf";
+    unsigned char a[64], b[64], c[64];
+    if (!copyHandle(root.c_str(), a) || !copyHandle(child.c_str(), b) || !copyHandle(leaf.c_str(), c)) return 3;
+    std::string path;
+    if (!GetFilePath(c, path) || path != leaf) return 4;
+    RemovePathFromFileTable(&child[0]);
+    path.clear();
+    if (GetFilePath(b, path) || GetFilePath(c, path)) return 5;
+    RemovePathFromFileTable(&root[0]);
+    if (GetFilePath(a, path) || !copyHandle(root.c_str(), a)) return 6;
+
+    std::string original = root + "\\original", moved = root + "\\moved";
+    HANDLE file = CreateFileA(original.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 10;
+    CloseHandle(file);
+    unsigned char oldHandle[64], newHandle[64];
+    if (!copyHandle(original.c_str(), oldHandle)) return 11;
+    HANDLE opened = CreateFileA(original.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (opened == INVALID_HANDLE_VALUE || !IsExpectedOpenFile(oldHandle, (intptr_t)opened)) return 20;
+    CloseHandle(opened);
+    if (!GetFilePath(oldHandle, path)) return 21;
+    if (!MoveFileA(original.c_str(), moved.c_str())) return 11;
+    file = CreateFileA(original.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 12;
+    CloseHandle(file);
+    HANDLE replacement = CreateFileA(original.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (replacement == INVALID_HANDLE_VALUE || IsExpectedOpenFile(oldHandle, (intptr_t)replacement)) return 19;
+    CloseHandle(replacement);
+    if (!copyHandle(original.c_str(), newHandle) || !memcmp(oldHandle, newHandle, 64) ||
+        GetFilePath(oldHandle, path) || !GetFilePath(newHandle, path)) return 13;
+    if (!DeleteFileA(original.c_str())) return 15;
+    file = CreateFileA(original.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 16;
+    CloseHandle(file);
+    if (GetFilePath(newHandle, path) || !copyHandle(original.c_str(), oldHandle) ||
+        !memcmp(oldHandle, newHandle, 64)) return 17;
+    DeleteFileA(original.c_str());
+    DeleteFileA(moved.c_str());
+
+    std::atomic<bool> failed(false);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        std::string name = root + "\\thread" + std::to_string(i);
+        if (!CreateDirectoryA(name.c_str(), NULL)) return 14;
+        threads.emplace_back([name, &failed]() mutable {
+        for (int j = 0; j < 500; ++j) {
+            unsigned char handle[64];
+            if (!copyHandle(name.c_str(), handle)) { failed = true; break; }
+            std::string actual;
+            if (!GetFilePath(handle, actual) || actual != name) { failed = true; break; }
+            RemovePathFromFileTable(&name[0]);
+        }
+        });
+    }
+    for (auto &thread : threads) thread.join();
+
+    // After 2,000 retired IDs, invalidating a branch must leave its sibling live.
+    const std::string sibling = root + "\\thread0";
+    unsigned char siblingHandle[64], recreated[64];
+    if (!copyHandle(child.c_str(), b) || !copyHandle(leaf.c_str(), c) ||
+        !copyHandle(sibling.c_str(), siblingHandle)) return 22;
+    RemovePathFromFileTable(&child[0]);
+    if (GetFilePath(b, path) || GetFilePath(c, path) ||
+        !GetFilePath(siblingHandle, path) || path != sibling ||
+        !copyHandle(child.c_str(), recreated) || !memcmp(recreated, b, sizeof(b))) return 23;
+    RemovePathFromFileTable(&root[0]);
+    for (int i = 0; i < 4; ++i) RemoveDirectoryA((root + "\\thread" + std::to_string(i)).c_str());
+    RemoveDirectoryA(leaf.c_str());
+    RemoveDirectoryA(child.c_str());
+    RemoveDirectoryA(root.c_str());
+    if (failed) return 7;
+    puts("conversion, subtree invalidation and concurrent table operations passed");
+    return 0;
+}

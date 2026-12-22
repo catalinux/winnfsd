@@ -4,6 +4,7 @@
 #include "RPCProg.h"
 #include <map>
 #include <string>
+#include <mutex>
 
 #define MOUNT_NUM_MAX 100
 #define MOUNT_PATH_MAX 100
@@ -45,6 +46,8 @@ class CMountProg : public CRPCProg
     private:
     ProcessParam *m_pParam;
     int m_nResult;
+	std::recursive_mutex m_mutex;
+	char m_pathBuffer[MAXPATHLEN + 1], m_finalPath[MAXPATHLEN + 1];
 
 	bool GetPath(char **returnPath);
     char *GetPath(int &pathNumber);

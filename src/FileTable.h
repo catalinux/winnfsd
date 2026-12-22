@@ -1,61 +1,53 @@
 #ifndef _FILETABLE_H_
 #define _FILETABLE_H_
 
-#define TABLE_SIZE 1024
+#include <string>
+#include <vector>
 
 #include "tree.hh"
+#include <mutex>
+#include <stdint.h>
 
 typedef struct
 {
     char *path;
     unsigned int nPathLen;
     unsigned char *handle;
-    bool bCached;
+    unsigned long volumeSerial, fileIndexHigh, fileIndexLow;
+    unsigned long creationTimeHigh, creationTimeLow;
 } FILE_ITEM;
-
-typedef struct _FILE_TABLE
-{
-	 tree_node_<FILE_ITEM>* pItems[TABLE_SIZE];
-    _FILE_TABLE *pNext;
-} FILE_TABLE;
-
-typedef struct _CACHE_LIST
-{
-    FILE_ITEM *pItem;
-    _CACHE_LIST *pNext;
-} CACHE_LIST;
 
 class CFileTable
 {
     public:
-    CFileTable();
-    ~CFileTable();
     unsigned long GetIDByPath(const char *path);
     unsigned char *GetHandleByPath(const char *path);
     bool GetPathByHandle(unsigned char *handle, std::string &path);
-	tree_node_<FILE_ITEM>* FindItemByPath(const char *path);
+    bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
 	void RenameFile(const char *pathFrom, const char *pathTo);
 
-    protected:
-		tree_node_<FILE_ITEM>* AddItem(const char *path);
-
     private:
-    FILE_TABLE *m_pFirstTable, *m_pLastTable;
-    unsigned int m_nTableSize;
-    CACHE_LIST *m_pCacheList;
-
-	tree_node_<FILE_ITEM>* GetItemByID(unsigned int nID);
-    void PutItemInCache(FILE_ITEM *pItem);
-
+    // The slot index is the wire ID. Deleted slots must never be reused.
+    std::vector<tree_node_<FILE_ITEM>*> m_items;
+    std::recursive_mutex m_mutex;
+    tree_node_<FILE_ITEM>* AddItem(const char *path);
+    tree_node_<FILE_ITEM>* GetItemByID(unsigned int id);
+    void InvalidateSubtree(tree_node_<FILE_ITEM>* node);
 };
 
+// Preserve the legacy slot and reserved bytes in the first 32 bytes.
+constexpr unsigned int NFS_EPOCH_OFFSET = 24;
+uint64_t NfsServerEpoch();
+std::string JoinNfsPath(const std::string &directory, const std::string &child);
 extern bool FileExists(const char *path);
 extern unsigned long GetFileID(const char *path);
 extern unsigned char *GetFileHandle(const char *path);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
-extern int RenameFile(const char *pathFrom, const char *pathTo);
-extern int RenameDirectory(const char *pathFrom, const char *pathTo);
+extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
+extern void RegisterNfsExportRoot(const char *path);
+extern bool IsNfsPathAllowed(const char *path, bool allowMissing = false);
+extern unsigned long RenameDirectory(const char *pathFrom, const char *pathTo);
 extern int RemoveFolder(const char *path);
 extern bool RemoveFile(const char *path);
 #endif

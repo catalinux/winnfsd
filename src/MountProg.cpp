@@ -7,6 +7,9 @@
 #include <iostream>
 #include <string>
 #include <direct.h>
+#include <windows.h>
+#include <algorithm>
+#include <vector>
 
 enum
 {
@@ -30,6 +33,26 @@ enum
 };
 
 typedef void (CMountProg::*PPROC)(void);
+
+static bool FinalDirectoryPath(const std::string &path, std::string &result)
+{
+    HANDLE handle = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(handle);
+        return false;
+    }
+    std::vector<char> buffer(32768);
+    DWORD length = GetFinalPathNameByHandleA(handle, &buffer[0], (DWORD)buffer.size(), FILE_NAME_NORMALIZED);
+    CloseHandle(handle);
+    if (!length || length >= buffer.size()) return false;
+    result.assign(&buffer[0], length);
+    while (result.size() > 7 && result.back() == '\\') result.pop_back();
+    return true;
+}
 
 CMountProg::CMountProg() : CRPCProg()
 {
@@ -55,6 +78,7 @@ CMountProg::~CMountProg()
 
 bool CMountProg::SetPathFile(const char *file)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	char *formattedFile = FormatPath(file, FORMAT_PATH);
 
 	if (!formattedFile) {
@@ -79,24 +103,27 @@ bool CMountProg::SetPathFile(const char *file)
 
 void CMountProg::Export(const char *path, const char *pathAlias)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	char *formattedPath = FormatPath(path, FORMAT_PATH);
-	pathAlias = FormatPath(pathAlias, FORMAT_PATHALIAS);
+	char *formattedAlias = FormatPath(pathAlias, FORMAT_PATHALIAS);
 
-	if (path != NULL && pathAlias != NULL) {
-		if (m_PathMap.count(pathAlias) == 0) {
-			m_PathMap[pathAlias] = formattedPath;
+	if (formattedPath != NULL && formattedAlias != NULL) {
+		if (m_PathMap.count(formattedAlias) == 0) {
+			m_PathMap[formattedAlias] = formattedPath;
 			printf("Path #%i is: %s, path alias is: %s\n", m_PathMap.size(), path, pathAlias);
 		} else {
 			printf("Path %s with path alias %s already known\n", path, pathAlias);
 		}
 
-		free(formattedPath);
 	}
+	free(formattedPath);
+	free(formattedAlias);
 
 }
 
 bool CMountProg::Refresh()
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	if (m_pPathFile != NULL) {
 		ReadPathsFromFile(m_pPathFile);
 		return true;
@@ -107,11 +134,13 @@ bool CMountProg::Refresh()
 
 int CMountProg::GetMountNumber(void)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return m_nMountNum;  //the number of clients mounted
 }
 
 char *CMountProg::GetClientAddr(int nIndex)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
     int i;
 
     if (nIndex < 0 || nIndex >= m_nMountNum) {
@@ -121,7 +150,9 @@ char *CMountProg::GetClientAddr(int nIndex)
     for (i = 0; i < MOUNT_NUM_MAX; i++) {
         if (m_pClientAddr[i] != NULL) {
             if (nIndex == 0) {
-                return m_pClientAddr[i];  //client address
+                static thread_local std::string address;
+                address = m_pClientAddr[i];
+                return &address[0];
             } else {
                 --nIndex;
             }
@@ -133,6 +164,7 @@ char *CMountProg::GetClientAddr(int nIndex)
 
 int CMountProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
     static PPROC pf[] = { &CMountProg::ProcedureNULL, &CMountProg::ProcedureMNT, &CMountProg::ProcedureNOIMP, &CMountProg::ProcedureUMNT, &CMountProg::ProcedureUMNTALL, &CMountProg::ProcedureEXPORT };
 
     PrintLog("MOUNT ");
@@ -161,29 +193,30 @@ void CMountProg::ProcedureNULL(void)
 void CMountProg::ProcedureMNT(void)
 {
 	Refresh();
-    char *path = new char[MAXPATHLEN + 1];
+    char *path = NULL;
 	int i;
 
 	PrintLog("MNT");
-	PrintLog(" from %s\n", m_pParam->pRemoteAddr);
+	PrintLog(" from %s\n", m_pParam->pRemoteAddr ? m_pParam->pRemoteAddr : "unknown");
 
-	if (GetPath(&path)) {
+	bool found = GetPath(&path);
+	unsigned char *handle = found ? GetFileHandle(path) : NULL;
+	if (handle && m_pParam->pRemoteAddr) {
 		m_pOutStream->Write(MNT_OK); //OK
 
 		if (m_pParam->nVersion == 1) {
-			m_pOutStream->Write(GetFileHandle(path), FHSIZE);  //fhandle
+			m_pOutStream->Write(handle, FHSIZE);  //fhandle
 		} else {
 			m_pOutStream->Write(NFS3_FHSIZE);  //length
-			m_pOutStream->Write(GetFileHandle(path), NFS3_FHSIZE);  //fhandle
+			m_pOutStream->Write(handle, NFS3_FHSIZE);  //fhandle
 			m_pOutStream->Write(0);  //flavor
 		}
-
-		++m_nMountNum;
 
 		for (i = 0; i < MOUNT_NUM_MAX; i++) {
 			if (m_pClientAddr[i] == NULL) { //search an empty space
 				m_pClientAddr[i] = new char[strlen(m_pParam->pRemoteAddr) + 1];
 				strcpy_s(m_pClientAddr[i], (strlen(m_pParam->pRemoteAddr) + 1), m_pParam->pRemoteAddr);  //remember the client address
+				++m_nMountNum;
 				break;
 			}
 		}
@@ -194,11 +227,12 @@ void CMountProg::ProcedureMNT(void)
 
 void CMountProg::ProcedureUMNT(void)
 {
-	char *path = new char[MAXPATHLEN + 1];
+	char *path = NULL;
     int i;
 
     PrintLog("UMNT");
     GetPath(&path);
+    if (!m_pParam->pRemoteAddr) return;
     PrintLog(" from %s", m_pParam->pRemoteAddr);
 
     for (i = 0; i < MOUNT_NUM_MAX; i++) {
@@ -255,96 +289,48 @@ void CMountProg::ProcedureNOIMP(void)
 
 bool CMountProg::GetPath(char **returnPath)
 {
-	unsigned long i, nSize;
-	static char path[MAXPATHLEN + 1];
-	static char finalPath[MAXPATHLEN + 1];
-	bool foundPath = false;
-
-	m_pInStream->Read(&nSize);
-
-	if (nSize > MAXPATHLEN) {
-		nSize = MAXPATHLEN;
-	}
-
-	typedef std::map<std::string, std::string>::iterator it_type;
-	m_pInStream->Read(path, nSize);
-	path[nSize] = '\0';
-
-	// TODO: this whole method is quite ugly and ripe for refactoring
-	// strip slashes
-	std::string pathTemp(path);
-	pathTemp.erase(pathTemp.find_last_not_of("/\\") + 1);
-	std::copy(pathTemp.begin(), pathTemp.end(), path);
-	path[pathTemp.size()] = '\0';
-
-	for (it_type iterator = m_PathMap.begin(); iterator != m_PathMap.end(); iterator++) {
-
-		// strip slashes
-		std::string pathAliasTemp(iterator->first.c_str());
-		pathAliasTemp.erase(pathAliasTemp.find_last_not_of("/\\") + 1);
-		char* pathAlias = const_cast<char*>(pathAliasTemp.c_str());
-
-		// strip slashes
-		std::string windowsPathTemp(iterator->second.c_str());
-		// if it is a drive letter, e.g. D:\ keep the slash
-		if (windowsPathTemp.substr(windowsPathTemp.size() - 2) != ":\\") {
-			windowsPathTemp.erase(windowsPathTemp.find_last_not_of("/\\") + 1);
-		}
-		char* windowsPath = const_cast<char*>(windowsPathTemp.c_str());
-
-		size_t aliasPathSize = strlen(pathAlias);
-		size_t windowsPathSize = strlen(windowsPath);
-		size_t requestedPathSize = pathTemp.size();
-
-		if ((requestedPathSize > aliasPathSize) && (strncmp(path, pathAlias, aliasPathSize) == 0)) {
-			foundPath = true;
-			//The requested path starts with the alias. Let's replace the alias with the real path
-			strncpy_s(finalPath, MAXPATHLEN, windowsPath, windowsPathSize);
-			strncpy_s(finalPath + windowsPathSize, MAXPATHLEN - windowsPathSize, (path + aliasPathSize), requestedPathSize - aliasPathSize);
-			finalPath[windowsPathSize + requestedPathSize - aliasPathSize] = '\0';
-
-			for (i = 0; i < requestedPathSize - aliasPathSize; i++) {
-				//transform path to Windows format
-				if (finalPath[windowsPathSize + i] == '/') {
-					finalPath[windowsPathSize + i] = '\\';
-				}
-			}
-		} else if ((requestedPathSize == aliasPathSize) && (strncmp(path, pathAlias, aliasPathSize) == 0)) {
-			foundPath = true;
-			//The requested path IS the alias
-			strncpy_s(finalPath, MAXPATHLEN, windowsPath, windowsPathSize);
-			finalPath[windowsPathSize] = '\0';
-		}
-
-		if (foundPath == true) {
-			break;
-		}
-	}
-
-	if (foundPath != true) {
-		//The requested path does not start with the alias, let's treat it normally.
-		strncpy_s(finalPath, MAXPATHLEN, path, nSize);
-		//transform mount path to Windows format. /d/work => d:\work
-		finalPath[0] = finalPath[1];
-		finalPath[1] = ':';
-
-		for (i = 2; i < nSize; i++) {
-			if (finalPath[i] == '/') {
-				finalPath[i] = '\\';
-			}
-		}
-
-		finalPath[nSize] = '\0';
-	}
-
-	PrintLog("Final local requested path: %s\n", finalPath);
-
-	if ((nSize & 3) != 0) {
-		m_pInStream->Read(&i, 4 - (nSize & 3));  //skip opaque bytes
-	}
-
-	*returnPath = finalPath;
-	return foundPath;
+    unsigned long size;
+    if (!returnPath || m_pInStream->Read(&size) != sizeof(size) || size > MAXPATHLEN) return false;
+    unsigned int padding = (4 - (size & 3)) & 3;
+    if (size > m_pInStream->GetSize() || padding > m_pInStream->GetSize() - size ||
+        m_pInStream->Read(m_pathBuffer, size) != size || m_pInStream->Skip(padding) != padding) return false;
+    if (memchr(m_pathBuffer, '\0', size)) return false;
+    std::string requested(m_pathBuffer, size);
+    std::replace(requested.begin(), requested.end(), '\\', '/');
+    while (requested.size() > 1 && requested.back() == '/') requested.pop_back();
+    if (requested.empty() || requested[0] != '/') return false;
+    for (size_t start = 1; start < requested.size();) {
+        size_t end = requested.find('/', start);
+        std::string component = requested.substr(start, end - start);
+        if (component == "." || component == ".." || component.find(':') != std::string::npos) return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    const std::string *selectedRoot = NULL;
+    std::string selectedAlias;
+    for (const auto &entry : m_PathMap) {
+        std::string alias = entry.first;
+        std::replace(alias.begin(), alias.end(), '\\', '/');
+        while (alias.size() > 1 && alias.back() == '/') alias.pop_back();
+        if (requested.compare(0, alias.size(), alias) != 0 ||
+            (alias != "/" && requested.size() > alias.size() && requested[alias.size()] != '/')) continue;
+        if (!selectedRoot || alias.size() > selectedAlias.size()) {
+            selectedRoot = &entry.second;
+            selectedAlias = alias;
+        }
+    }
+    if (!selectedRoot) return false;
+    std::string suffix = requested.substr(selectedAlias == "/" ? 0 : selectedAlias.size());
+    std::replace(suffix.begin(), suffix.end(), '/', '\\');
+    std::string root, target;
+    if (!FinalDirectoryPath(*selectedRoot, root) || !FinalDirectoryPath(JoinNfsPath(*selectedRoot, suffix), target)) return false;
+    if (_strnicmp(root.c_str(), target.c_str(), root.size()) != 0 ||
+        (target.size() > root.size() && root.back() != '\\' && target[root.size()] != '\\') ||
+        target.size() >= sizeof(m_finalPath)) return false;
+    RegisterNfsExportRoot(root.c_str());
+    memcpy(m_finalPath, target.c_str(), target.size() + 1);
+    *returnPath = m_finalPath;
+    return true;
 }
 
 
@@ -375,18 +361,11 @@ bool CMountProg::ReadPathsFromFile(const char* sFileName)
 
 			// clean path, trim spaces and slashes (except drive letter)
 			paths[0].erase(paths[0].find_last_not_of(" ") + 1);
-			if (paths[0].substr(paths[0].size() - 2) != ":\\") {
+			if (paths[0].size() < 2 || (paths[0].substr(paths[0].size() - 2) != ":\\" && paths[0].substr(paths[0].size() - 2) != ":/")) {
 				paths[0].erase(paths[0].find_last_not_of("/\\ ") + 1);
 			}
 
-			char *pCurPath = (char*)malloc(paths[0].size() + 1);
-			pCurPath = (char*)paths[0].c_str();
-			
-			if (pCurPath != NULL) {
-				char *pCurPathAlias = (char*)malloc(paths[1].size() + 1);
-				pCurPathAlias = (char*)paths[1].c_str();
-				Export(pCurPath, pCurPathAlias);
-			}
+			Export(paths[0].c_str(), paths[1].c_str());
 		}
 	} else {
 		printf("Can't open file %s.\n", sFileName);
@@ -398,6 +377,7 @@ bool CMountProg::ReadPathsFromFile(const char* sFileName)
 
 char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 {
+    if (!pPath) return NULL;
     size_t len = strlen(pPath);
 
 	//Remove head spaces
@@ -412,12 +392,12 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 	}
 
 	//Remove windows tail slashes (except when its only a drive letter)
-	while (len > 0 && *(pPath + len - 2) != ':' && *(pPath + len - 1) == '\\') {
+	while (len > 1 && *(pPath + len - 2) != ':' && *(pPath + len - 1) == '\\') {
 		len--;
 	}
 
 	//Remove unix tail slashes
-	while (len > 1 && *(pPath + len - 1) == '/') {
+	while (len > 1 && *(pPath + len - 2) != ':' && *(pPath + len - 1) == '/') {
 		len--;
 	}
 
@@ -442,22 +422,28 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 	}
 
 	char *result = (char *)malloc(len + 1);
+	if (!result) return NULL;
 	strncpy_s(result, len + 1, pPath, len);
 
 	//Check for right path format
 	if (format == FORMAT_PATH) {
+		for (size_t i = 0; i < len; ++i) if (result[i] == '/') result[i] = '\\';
 		if (result[0] == '.') {
 			static char path1[MAXPATHLEN];
-			_getcwd(path1, MAXPATHLEN);
+			if (!_getcwd(path1, MAXPATHLEN)) { free(result); return NULL; }
 
 			if (result[1] == '\0') {
 				len = strlen(path1);
-				result = (char *)realloc(result, len + 1);
+				char *resized = (char *)realloc(result, len + 1);
+				if (!resized) { free(result); return NULL; }
+				result = resized;
 				strcpy_s(result, len + 1, path1);
 			} else if (result[1] == '\\') {
 				strcat_s(path1, result + 1);
 				len = strlen(path1);
-				result = (char *)realloc(result, len + 1);
+				char *resized = (char *)realloc(result, len + 1);
+				if (!resized) { free(result); return NULL; }
+				result = resized;
 				strcpy_s(result, len + 1, path1);
 			}
 
@@ -466,22 +452,29 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 			char tempPath[MAXPATHLEN] = "\\\\?\\";
 			strcat_s(tempPath, result);
 			len = strlen(tempPath);
-			result = (char *)realloc(result, len + 1);
+			char *resized = (char *)realloc(result, len + 1);
+			if (!resized) { free(result); return NULL; }
+			result = resized;
 			strcpy_s(result, len + 1, tempPath);
 		}
 
-		if (len < 6 || result[5] != ':' || !((result[4] >= 'A' && result[4] <= 'Z') || (result[4] >= 'a' && result[4] <= 'z'))) { //check path format
+		bool drivePath = len >= 7 && strncmp(result, "\\\\?\\", 4) == 0 && result[5] == ':' && result[6] == '\\' &&
+			((result[4] >= 'A' && result[4] <= 'Z') || (result[4] >= 'a' && result[4] <= 'z'));
+		bool uncPath = len > 2 && result[0] == '\\' && result[1] == '\\' &&
+			strncmp(result, "\\\\?\\", 4) != 0 && strncmp(result, "\\\\.\\", 4) != 0;
+		bool extendedUnc = len > 8 && _strnicmp(result, "\\\\?\\UNC\\", 8) == 0;
+		if (uncPath || extendedUnc) {
+			const char *server = result + (extendedUnc ? 8 : 2);
+			const char *separator = strchr(server, '\\');
+			if (!separator || separator == server || !separator[1]) uncPath = extendedUnc = false;
+		}
+		if (!drivePath && !uncPath && !extendedUnc) {
 			printf("Path %s format is incorrect.\n", pPath);
 			printf("Please use a full path such as C:\\work or \\\\?\\C:\\work\n");
 			free(result);
 			return NULL;
 		}
 
-		for (size_t i = 0; i < len; i++) {
-			if (result[i] == '/') {
-				result[i] = '\\';
-			}
-		}
 	} else if (format == FORMAT_PATHALIAS) {
 		if (pPath[1] == ':' && ((pPath[0] >= 'A' && pPath[0] <= 'Z') || (pPath[0] >= 'a' && pPath[0] <= 'z'))) {
             strncpy_s(result, len + 1, pPath, len);
