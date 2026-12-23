@@ -20,7 +20,7 @@ static CNFS3Prog program;
 static std::string root;
 static Bytes directory;
 static unsigned flushes;
-enum Fault { None, ShortWrite, FullDisk, FlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup };
+enum Fault { None, ShortWrite, FullDisk, FlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
 static Fault fault;
 
 bool NfsTestFailCreateLookup()
@@ -32,6 +32,17 @@ BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPO
 {
     if (fault == StopBeforeWrite) _exit(80);
     if (fault == FullDisk) { SetLastError(ERROR_DISK_FULL); return FALSE; }
+    if (fault == OpenHostWriter) {
+        // The NFS writer already holds its handle. Open a second writer in
+        // the opposite order and write beyond the pending NFS range.
+        HANDLE host = CreateFileA((root + "\\shared").c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(host != INVALID_HANDLE_VALUE);
+        DWORD n = 0;
+        CHECK(SetFilePointer(host, 8, NULL, FILE_BEGIN) == 8);
+        CHECK(WriteFile(host, "TAIL", 4, &n, NULL) && n == 4);
+        CHECK(CloseHandle(host));
+    }
     return WriteFile(file, data, fault == ShortWrite ? size - 1 : size, written, NULL);
 }
 
@@ -200,6 +211,44 @@ static Bytes lookup(const char *name)
     const auto reply = request(3, entry(name), 0);
     CHECK(get(reply, 4) == NFS3_FHSIZE && reply.size() >= 8 + NFS3_FHSIZE);
     return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
+}
+
+static void checkSharedWrites()
+{
+    const std::string path = root + "\\shared";
+    save(path, "----HOST", 8);
+    const Bytes file = lookup("shared");
+    HANDLE host = CreateFileA(path.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(host != INVALID_HANDLE_VALUE);
+    const unsigned before = flushes;
+    const auto verifier = writeData(file, 2, 0);
+    CHECK(flushes == before + 1 && commit(file, 0) == verifier);
+    request(1, file, 0); // GETATTR while Windows still has the file open
+    Bytes read = file;
+    word(read, 0); word(read, 0); word(read, 8);
+    const auto reply = request(6, read, 0);
+    const size_t pos = 8 + (get(reply, 4) ? 84 : 0);
+    CHECK(get(reply, pos) == 8 && get(reply, pos + 8) == 8);
+    CHECK(reply.size() == pos + 20 && !memcmp(reply.data() + pos + 12, "DATAHOST", 8));
+    CHECK(CloseHandle(host));
+
+    fault = OpenHostWriter;
+    CHECK(writeData(file, 0, 0) == verifier);
+    fault = None;
+    CHECK(contents(path) == "DATAHOSTTAIL");
+
+    // A real sharing denial must still reach the client without changing data.
+    save(path, "KEEP", 4);
+    host = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(host != INVALID_HANDLE_VALUE);
+    const unsigned completed = flushes;
+    writeData(file, 2, 13);
+    CHECK(flushes == completed && CloseHandle(host));
+    CHECK(contents(path) == "KEEP");
+    CHECK(writeData(file, 2, 0) == verifier && contents(path) == "DATA");
+    request(12, entry("shared"), 0);
+    puts("PASS shared WRITE in both open orders, READ, GETATTR and explicit write denial");
 }
 
 static void checkLink(const Bytes &link, const std::string &name)
@@ -401,6 +450,7 @@ int main(int argc, char **argv)
         request(12, entry("optional"), 0);
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
+    checkSharedWrites();
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
     CHECK(RemoveDirectoryA(root.c_str()));

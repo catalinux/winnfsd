@@ -661,7 +661,7 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(cStr, 6);
 #endif
-        pFile = _fsopen(cStr, "rb", _SH_DENYWR);
+        pFile = _fsopen(cStr, "rb", _SH_DENYNO);
 
         if (pFile != NULL) {
             if (!IsExpectedOpenFile(requestHandle.contents, _get_osfhandle(_fileno(pFile)))) {
@@ -762,8 +762,10 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(name, 7);
 #endif
-        HANDLE file = CreateFileA(name, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        // Each request seeks on its own handle. Allow cooperating host writers
+        // while keeping the file pinned against rename/delete through flush.
+        HANDLE file = CreateFileA(name, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) stat = FileError(GetLastError());
         else {
             if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(file)))
@@ -1857,7 +1859,8 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
 		dwFlagsAndAttributes = FILE_ATTRIBUTE_REPARSE_POINT | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
     }
 
-	hFile = CreateFile(path, FILE_READ_EA, FILE_SHARE_READ, NULL, OPEN_EXISTING, dwFlagsAndAttributes, NULL);
+    hFile = CreateFile(path, FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, dwFlagsAndAttributes, NULL);
 
     if (hFile == INVALID_HANDLE_VALUE) {
         return false;
