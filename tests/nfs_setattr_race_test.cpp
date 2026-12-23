@@ -96,7 +96,7 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
             put32(input + 76, stable); // CREATE mode, followed by empty attrs or verifier
             stream.SetInputSize(stable == 2 ? 88 : 104);
         } else stream.SetInputSize(76);
-    } else if (procedure == 6) {
+    } else if (procedure == 6 || procedure == 21) {
         put32(input + 68 + 8, 1);
         stream.SetInputSize(80);
     } else {
@@ -125,7 +125,7 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     bool rejected = stream.GetOutputSize() >= 4 && output[0] == 0 && output[1] == 0 &&
         output[2] == 0 && output[3] == expected;
     // Neither the replacement's attributes nor the old WCC may be sent on STALE.
-    if (procedure == 2 || procedure == 6 || procedure == 7) {
+    if (procedure == 2 || procedure == 6 || procedure == 7 || procedure == 21) {
         const unsigned int replySize = procedure == 6 ? 8 : 12;
         const unsigned char absent[8] = {};
         rejected = rejected && stream.GetOutputSize() == replySize &&
@@ -160,10 +160,10 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
 
 int main()
 {
-    if (runRace(3) || runRace(2) || runRace(6) || runRace(7, 0) || runRace(7, 2)) return 1;
+    if (runRace(3) || runRace(2) || runRace(6) || runRace(7, 0) || runRace(7, 2) || runRace(21)) return 1;
     if (runRace(8, 0) || runRace(8, 1) || runRace(8, 2)) return 1;
     if (runRace(2, 0, true)) return 1;
     puts("PASS SETATTR: file replaced with junction returns STALE before size validation");
-    puts("PASS LOOKUP, CREATE in all modes, SETATTR, READ and WRITE replacement races and stale XDR");
+    puts("PASS LOOKUP, CREATE in all modes, SETATTR, READ, WRITE and COMMIT replacement races and stale XDR");
     return 0;
 }

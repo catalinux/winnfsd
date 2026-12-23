@@ -3,6 +3,7 @@ const portmapPort = 111 + portOffset, mountPort = 1058 + portOffset, nfsPort = 2
 const net = require('net');
 const dgram = require('dgram');
 const { spawn, execFileSync } = require('child_process');
+const { once } = require('events');
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
@@ -20,10 +21,18 @@ async function tcp(parts, reject=false, expectedXids=[0x12345678]) {
     s.on('end',()=>reject ? resolve(buf) : rejectPromise(new Error('closed early')));
     s.on('error',e=>reject ? resolve(buf) : rejectPromise(e));
   });
-  await new Promise((resolve,rejectPromise)=>{s.once('connect',resolve); s.once('error',rejectPromise)});
-  for (const part of parts) {s.write(part); await delay(20)}
-  const out=await result; s.destroy();
-  if (!reject) {
+  const send=once(s,'connect').then(async ()=>{
+    for (const part of parts) {
+      if (s.destroyed) break;
+      s.write(part);
+      await delay(20);
+    }
+  });
+  let out;
+  try { [out]=await Promise.all([result,send]); }
+  finally { s.destroy(); }
+  if (reject) assert.equal(out.length,0,'unexpected response to rejected TCP record');
+  else {
     assert.equal(out.length, expectedXids.length * replySize);
     expectedXids.forEach((xid, index) => {
       const offset = index * replySize;
@@ -35,21 +44,55 @@ async function tcp(parts, reject=false, expectedXids=[0x12345678]) {
 }
 async function udp() {
  const s=dgram.createSocket('udp4');
- const result=new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(new Error('UDP timeout')),3000);s.on('message',m=>{clearTimeout(t);resolve(m)});s.on('error',reject)});
- s.send(call,portmapPort,'127.0.0.1'); const msg=await result;s.close();assert.equal(msg.readUInt32BE(0),0x12345678);assert.equal(msg.readUInt32BE(20),0);
+ let deadline;
+ try {
+  const result=new Promise((resolve,reject)=>{
+   deadline=setTimeout(()=>reject(new Error('UDP timeout')),3000);
+   s.once('message',resolve);
+   s.once('error',reject);
+  });
+  s.send(call,portmapPort,'127.0.0.1');
+  const msg=await result;
+  assert.equal(msg.readUInt32BE(0),0x12345678);
+  assert.equal(msg.readUInt32BE(20),0);
+ } finally {
+  clearTimeout(deadline);
+  s.close();
+ }
 }
 const words = (...values) => {const b=Buffer.alloc(values.length*4);values.forEach((v,i)=>b.writeUInt32BE(v>>>0,i*4));return b};
 const opaque = data => Buffer.concat([words(data.length),data,Buffer.alloc((4-data.length%4)%4)]);
 async function rpc(port,prog,vers,proc,args,expectedAccept=0) {
  const body=Buffer.concat([words(0x12345678,0,2,prog,vers,proc,0,0,0,0),args]);
  const s=net.createConnection(port,'127.0.0.1');
- const reply=new Promise((resolve,reject)=>{
-  let buf=Buffer.alloc(0);s.setTimeout(3000,()=>reject(new Error('RPC timeout')));s.on('error',reject);s.on('end',()=>reject(new Error('RPC closed early')));
-  s.on('data',data=>{buf=Buffer.concat([buf,data]);if(buf.length>=4 && buf.length>=4+(buf.readUInt32BE(0)&0x7fffffff))resolve(buf.subarray(4))});
- });
- await new Promise((resolve,reject)=>{s.once('connect',resolve);s.once('error',reject)});
- s.write(Buffer.concat([marker(body.length),body]));const result=await reply;s.destroy();
- assert.equal(result.readUInt32BE(0),0x12345678);assert.equal(result.readUInt32BE(20),expectedAccept);return result.subarray(24);
+ const deadline=setTimeout(()=>s.destroy(new Error('RPC timeout')),3000);
+ try {
+  s.write(Buffer.concat([marker(body.length),body]));
+  const fragments=[];
+  let pending=Buffer.alloc(0), size=0;
+  for await (const chunk of s) {
+   pending=Buffer.concat([pending,chunk]);
+   while (pending.length >= 4) {
+    const header=pending.readUInt32BE(0), length=header&0x7fffffff;
+    assert(length <= 1024*1024-size,'oversized RPC reply');
+    if (pending.length < 4+length) break;
+    fragments.push(pending.subarray(4,4+length));
+    pending=pending.subarray(4+length);
+    size+=length;
+    if (header >>> 31) {
+     assert.equal(pending.length,0,'unexpected bytes after RPC reply');
+     const result=Buffer.concat(fragments,size);
+     assert.equal(result.readUInt32BE(0),0x12345678);
+     assert.equal(result.readUInt32BE(20),expectedAccept);
+     return result.subarray(24);
+    }
+   }
+  }
+  throw new Error('RPC closed before the last fragment');
+ } finally {
+  clearTimeout(deadline);
+  s.destroy();
+ }
 }
 async function staleDirectoryReplies(stale, rootHandle, fileHandle) {
  const name = opaque(Buffer.from('missing'));
@@ -71,28 +114,110 @@ async function staleDirectoryReplies(stale, rootHandle, fileHandle) {
  await rpc(nfsPort,100003,3,3,opaque(stale),4);
 }
 
-async function listNames(handle, plus) {
- let cookie = Buffer.alloc(8), verifier = Buffer.alloc(8);
- const names = [];
- for (;;) {
-  const args = Buffer.concat([opaque(handle),cookie,verifier,plus ? words(4096,8192) : words(4096)]);
-  const reply = await rpc(nfsPort,100003,3,plus ? 17 : 16,args);
-  let pos = 0;
-  function word() { const n = reply.readUInt32BE(pos); pos += 4; return n; }
-  function skipAttributes() { if (word()) pos += 84; }
-  function bytes() { const length = word(), start = pos; pos += (length+3) & ~3; return reply.subarray(start,start+length); }
-  assert.equal(word(),0);
-  skipAttributes();
-  verifier = reply.subarray(pos,pos+8); pos += 8;
-  const previous = cookie;
-  while (word()) {
-   pos += 8; // fileid
-   names.push(bytes().toString());
-   cookie = reply.subarray(pos,pos+8); pos += 8;
-   if (plus) { skipAttributes(); if (word()) bytes(); }
+async function directoryPage(handle, plus, {cookie=0n, verifier=Buffer.alloc(8),
+                                            count=4096, maxcount=8192, status=0}={}) {
+ const token=Buffer.alloc(8);
+ token.writeBigUInt64BE(cookie);
+ const budgets=plus ? words(count,maxcount) : words(count);
+ const args=Buffer.concat([opaque(handle),token,verifier,budgets]);
+ const reply=await rpc(nfsPort,100003,3,plus ? 17 : 16,args);
+ let pos=0, directoryBytes=0;
+ function word() { const n=reply.readUInt32BE(pos); pos+=4; return n; }
+ function skipAttributes() { if (word()) pos+=84; }
+ function bytes() { const length=word(), start=pos; pos+=(length+3)&~3; return reply.subarray(start,start+length); }
+ assert.equal(word(),status);
+ const hasDirectoryAttrs=word();
+ if (hasDirectoryAttrs) pos+=84;
+ if (status) { assert.equal(pos,reply.length,'error reply contains a success body'); return; }
+ assert(reply.length-4 <= (plus ? maxcount : count),'XDR result exceeds reply budget');
+ verifier=reply.subarray(pos,pos+8);
+ pos+=8;
+ const names=[];
+ let hasHandle=false;
+ while (word()) {
+  const start=pos-4;
+  pos+=8; // fileid
+  names.push(bytes().toString());
+  const next=reply.readBigUInt64BE(pos);
+  pos+=8;
+  assert(next > cookie,'directory cookie did not advance');
+  cookie=next;
+  directoryBytes+=pos-start;
+  if (plus) {
+   skipAttributes();
+   if (word()) { assert.equal(bytes().length,64); hasHandle=true; }
   }
-  if (word()) return names.filter(name => name !== '.' && name !== '..').sort();
-  assert(!cookie.equals(previous), 'directory cookie did not advance');
+ }
+ const eof=!!word();
+ assert.equal(pos,reply.length);
+ if (plus) assert(directoryBytes <= count,'directory data exceeds dircount');
+ assert(eof || names.length > 0,'successful non-final page must make progress');
+ return {names,cookie,verifier,eof,hasHandle,hasDirectoryAttrs,bytes:reply.length-4};
+}
+
+async function listNames(handle, plus, budgets={}) {
+ let page={};
+ const names=[];
+ for (let pages=0;pages<100;pages++) {
+  page=await directoryPage(handle,plus,{...budgets,cookie:page.cookie,verifier:page.verifier});
+  names.push(...page.names);
+  if (page.eof) return names.filter(name => name !== '.' && name !== '..').sort();
+ }
+ throw new Error('fixture listing did not reach EOF within 100 pages');
+}
+
+async function checkDirectoryPages(handle, regularFile, directory) {
+ for (const plus of [false,true]) {
+  const first=await directoryPage(handle,plus);
+  assert(!first.eof,'fixture should span multiple pages');
+  if (plus) assert(first.hasHandle,'normal READDIRPLUS budget should include handles');
+  const continuation={cookie:first.cookie,verifier:first.verifier};
+  const invalidVerifier=Buffer.from(first.verifier);
+  invalidVerifier[0]^=1;
+  await directoryPage(handle,plus,{...continuation,verifier:invalidVerifier,status:10003});
+  await directoryPage(handle,plus,{...continuation,cookie:0xffffffffffffffffn,status:10003});
+  await directoryPage(handle,plus,{count:0,maxcount:8192,status:10005});
+  await directoryPage(regularFile,plus,{status:20});
+
+  const firstNameBytes=24+((Buffer.byteLength(first.names[0])+3)&~3);
+  const minimum=(4+8+4+4)+firstNameBytes+(plus ? 8 : 0);
+  const exact=minimum+84;
+  const one=await directoryPage(handle,plus,{count:plus ? firstNameBytes : exact,maxcount:exact});
+  assert.equal(one.bytes,exact);
+  assert(one.hasDirectoryAttrs);
+  assert.deepEqual(one.names,[first.names[0]]);
+  if (plus) assert(!one.hasHandle,'optional file handle should be omitted at the boundary');
+  const slim=await directoryPage(handle,plus,{count:plus ? firstNameBytes : minimum,maxcount:minimum});
+  assert.equal(slim.bytes,minimum);
+  assert(!slim.hasDirectoryAttrs && !slim.hasHandle);
+  assert.deepEqual(slim.names,one.names);
+  await directoryPage(handle,plus,{count:plus ? firstNameBytes : minimum-1,maxcount:minimum-1,status:10005});
+
+  let tail=first;
+  for (let pages=0;!tail.eof && pages<100;pages++) {
+   tail=await directoryPage(handle,plus,{cookie:tail.cookie,verifier:tail.verifier});
+  }
+  assert(tail.eof,'fixture listing did not reach EOF within 100 pages');
+  const atEof=await directoryPage(handle,plus,{cookie:tail.cookie,verifier:tail.verifier,count:plus ? 0 : 20,maxcount:20});
+  assert(atEof.eof && !atEof.hasDirectoryAttrs);
+  assert.equal(atEof.bytes,20);
+  assert.deepEqual(atEof.names,[]);
+
+  const changed=path.join(directory,'changed-between-pages');
+  const renamed=changed+'-renamed';
+  fs.writeFileSync(changed,'new',{flag:'wx'});
+  try {
+   await directoryPage(handle,plus,{...continuation,status:10003});
+   const beforeRename=await directoryPage(handle,plus);
+   fs.renameSync(changed,renamed);
+   await directoryPage(handle,plus,{cookie:beforeRename.cookie,verifier:beforeRename.verifier,status:10003});
+   const beforeRemove=await directoryPage(handle,plus);
+   fs.unlinkSync(renamed);
+   await directoryPage(handle,plus,{cookie:beforeRemove.cookie,verifier:beforeRemove.verifier,status:10003});
+  } finally {
+   if (fs.existsSync(changed)) fs.unlinkSync(changed);
+   if (fs.existsSync(renamed)) fs.unlinkSync(renamed);
+  }
  }
 }
 
@@ -116,14 +241,17 @@ async function longDirectory(parentHandle, parentPath) {
    fs.writeFileSync(file,'x',{flag:'wx'});
    files.push(file);
   }
-  for (const plus of [false,true]) assert.deepStrictEqual(await listNames(handle,plus),names.slice().sort());
+  for (const plus of [false,true]) {
+   assert.deepStrictEqual(await listNames(handle,plus,{count:plus ? 240 : 336,maxcount:336}),names.slice().sort());
+  }
  } finally {
   for (const file of files) fs.unlinkSync(file);
   for (const dir of dirs.reverse()) fs.rmdirSync(dir);
  }
 }
 
-async function nfsRead(filename,expected,listingName) {
+async function nfsRead(fixture,expected,listingName) {
+ const filename=path.basename(fixture);
  const port=await rpc(portmapPort,100000,2,3,words(100005,3,6,0));assert.equal(port.readUInt32BE(0),mountPort);
  const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from('/test')));assert.equal(mount.readUInt32BE(0),0);
  const rootHandle=mount.subarray(8,8+mount.readUInt32BE(4));
@@ -136,7 +264,6 @@ async function nfsRead(filename,expected,listingName) {
  assert.equal(read.readUInt32BE(0),0);let pos=4;const hasAttributes=read.readUInt32BE(pos);pos+=4;if(hasAttributes)pos+=84;
  const count=read.readUInt32BE(pos);const length=read.readUInt32BE(pos+8);assert.equal(count,expected.length);assert.equal(length,expected.length);
  assert.deepEqual(read.subarray(pos+12,pos+12+length),expected);
- const fixture=path.join(path.resolve(__dirname,'..'),'build-codex',filename);
  const moved=fixture+'.old';
  fs.renameSync(fixture,moved);
  try {
@@ -150,25 +277,36 @@ async function nfsRead(filename,expected,listingName) {
   assert(!fileHandle.equals(replacementHandle),'replacement reused the old file handle');
   const staleRead=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(fileHandle),words(0,0,4096)]));
   assert.equal(staleRead.readUInt32BE(0),70);
+  const staleCommit=await rpc(nfsPort,100003,3,21,Buffer.concat([opaque(fileHandle),words(0,0,0)]));
+  assert.deepEqual(staleCommit,words(70,0,0));
   const replacementRead=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(replacementHandle),words(0,0,4096)]));
   assert.equal(replacementRead.readUInt32BE(0),0);
   fileHandle=replacementHandle;
  } finally { fs.unlinkSync(moved); }
  const invalidOffset=await rpc(nfsPort,100003,3,7,Buffer.concat([opaque(fileHandle),words(0xffffffff,0xffffffff,1,2),opaque(Buffer.from('!'))]));
  assert.equal(invalidOffset.readUInt32BE(0),22);
+ let verifier;
  for(const stable of [2,0]) {
   const write=await rpc(nfsPort,100003,3,7,Buffer.concat([opaque(fileHandle),words(0,0,1,stable),opaque(expected.subarray(0,1))]));
   assert.equal(write.readUInt32BE(0),0);
+  verifier=write.subarray(-8);
  }
  const commit=await rpc(nfsPort,100003,3,21,Buffer.concat([opaque(fileHandle),words(0,0,0)]));
  assert.equal(commit.readUInt32BE(0),0);
+ assert.equal(commit.length,128);
+ assert.equal(commit.readUInt32BE(4),1); // before attributes follow
+ assert.equal(commit.readUInt32BE(32),1); // after attributes follow
+ assert.equal(commit.readBigUInt64BE(8),BigInt(expected.length));
+ assert.deepEqual(commit.subarray(8,16),commit.subarray(56,64)); // size
+ assert.deepEqual(commit.subarray(16,32),commit.subarray(104,120)); // mtime and ctime
+ assert.deepEqual(commit.subarray(120),verifier);
  const setattr=await rpc(nfsPort,100003,3,2,Buffer.concat([opaque(fileHandle),words(0,0,0,1,0,expected.length-1,0,0,0)]));
  assert.equal(setattr.readUInt32BE(0),0);
  assert.deepEqual(fs.readFileSync(fixture),expected.subarray(0,expected.length-1));
  fs.writeFileSync(fixture,expected);
  const largeSetattr=await rpc(nfsPort,100003,3,2,Buffer.concat([opaque(fileHandle),words(0,0,0,1,0xffffffff,0xffffffff,0,0,0)]));
  assert.equal(largeSetattr.readUInt32BE(0),22);
- assert.deepEqual(fs.readFileSync(path.join(path.resolve(__dirname,'..'),'build-codex',filename)),expected);
+ assert.deepEqual(fs.readFileSync(fixture),expected);
  const forged=Buffer.from(fileHandle);forged[4]=1;
  await rpc(nfsPort,100003,3,21,Buffer.concat([opaque(forged),words(0,0,0)]),4);
  for(const length of [0,1,63,65]) await rpc(nfsPort,100003,3,1,opaque(Buffer.alloc(length)),4);
@@ -187,7 +325,9 @@ async function nfsRead(filename,expected,listingName) {
  }
  const child=await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(rootHandle),opaque(Buffer.from(listingName))]));
  assert.equal(child.readUInt32BE(0),0);const dirHandle=child.subarray(8,8+child.readUInt32BE(4));
- await longDirectory(dirHandle,path.join(path.dirname(fixture),listingName));
+ const directory=path.join(path.dirname(fixture),listingName);
+ await checkDirectoryPages(dirHandle,fileHandle,directory);
+ await longDirectory(dirHandle,directory);
  const created=await rpc(nfsPort,100003,3,8,Buffer.concat([opaque(dirHandle),opaque(Buffer.from('created-file')),words(0,0,0,0,0,0,0)]));
  assert.equal(created.readUInt32BE(0),0);
  const listing=Buffer.concat([opaque(dirHandle),words(0,0,0,0,4096)]);
@@ -200,19 +340,41 @@ async function nfsRead(filename,expected,listingName) {
  for(const result of [dir,plus,rename,remove]) assert.equal(result.readUInt32BE(0),0);
  const repeat=await rpc(nfsPort,100003,3,17,listingPlus);assert.equal(repeat.readUInt32BE(0),0);
 }
+async function checkLoopbackPorts() {
+ for (const port of [portmapPort,mountPort,nfsPort]) {
+  const tcpProbe=net.createServer();
+  const listening=once(tcpProbe,'listening');
+  tcpProbe.listen({port,host:'127.0.0.1'});
+  await listening;
+  await new Promise(resolve=>tcpProbe.close(resolve));
+
+  const udpProbe=dgram.createSocket('udp4');
+  try {
+   const bound=once(udpProbe,'listening');
+   udpProbe.bind(port,'127.0.0.1');
+   await bound;
+  } finally { udpProbe.close(); }
+ }
+}
+
 async function main() {
  const root=path.resolve(__dirname,'..');
- const inUse=await new Promise(resolve=>{const s=net.createConnection(portmapPort,'127.0.0.1');s.once('connect',()=>{s.destroy();resolve(true)});s.once('error',()=>resolve(false))});
- if(inUse) throw new Error(`TCP port ${portmapPort} is already in use`);
+ await checkLoopbackPorts();
  const filename=`nfs-smoke-${process.pid}.txt`, expected=Buffer.from('NFSv3 read smoke test\n');
- const fixture=path.join(root,'build-codex',filename);fs.writeFileSync(fixture,expected,{flag:'wx'});
- const listing=fs.mkdtempSync(path.join(root,'build-codex','listing-'));
- const entries=['rename-me','remove-me','renamed','created-file','a'.repeat(200),...Array.from({length:16},(_,i)=>`file-${i}`)];
- for(const entry of entries.filter(n=>n!=='renamed'&&n!=='created-file')) fs.writeFileSync(path.join(listing,entry),'x',{flag:'wx'});
  const executable=process.env.CODEX_TEST_SERVER_EXE || path.join(root,'build-codex/out/WinNFSd.exe');
- const exportPath=process.env.CODEX_TEST_EXPORT_PATH || path.join(root,'build-codex');
- const child=spawn(executable,['-addr','127.0.0.1',exportPath,'/test'],{stdio:['pipe','ignore','ignore']});
+ const exportParent=path.resolve(process.env.CODEX_TEST_EXPORT_PATH || path.join(root,'build-codex'));
+ const exportPath=fs.mkdtempSync(path.join(exportParent,'rpc-export-'));
+ let child;
  try {
+  const fixture=path.join(exportPath,filename);
+  fs.writeFileSync(fixture,expected,{flag:'wx'});
+  const listing=path.join(exportPath,'listing');
+  fs.mkdirSync(listing);
+  const entries=['rename-me','remove-me','a'.repeat(200),...Array.from({length:16},(_,i)=>`file-${i}`)];
+  for (const entry of entries) fs.writeFileSync(path.join(listing,entry),'x',{flag:'wx'});
+
+  child=spawn(executable,['-addr','127.0.0.1',exportPath,'/test'],{stdio:['pipe','ignore','ignore']});
+  await once(child,'spawn');
   let ready=false; for(let i=0;i<50;i++){if(child.exitCode!==null) throw new Error('server exited '+child.exitCode);try{const s=net.createConnection(portmapPort,'127.0.0.1');await new Promise((r,j)=>{s.once('connect',r);s.once('error',j)});s.destroy();ready=true;break}catch(e){await delay(100)}}
   assert(ready,'server did not listen');
   await tcp([record]); await tcp([record.subarray(0,2),record.subarray(2)]);
@@ -236,8 +398,15 @@ async function main() {
   const before=cpu(); await delay(2000); const elapsed=cpu()-before;
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
   await udp();
-  await nfsRead(filename,expected,path.basename(listing));
+  await nfsRead(fixture,expected,path.basename(listing));
   console.log(`RPC TCP/UDP, MOUNT, NFSv3 LOOKUP/READ/READDIR/READDIRPLUS, long paths, stale directories, invalid handles and reconnects passed; CPU after RST: ${elapsed.toFixed(3)}s over 2s`);
- } finally {child.kill();fs.unlinkSync(fixture);for(const entry of entries){const file=path.join(listing,entry);if(fs.existsSync(file))fs.unlinkSync(file)}fs.rmdirSync(listing);}
+ } finally {
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+   const exited=once(child,'exit');
+   child.kill();
+   await exited;
+  }
+  fs.rmSync(exportPath,{recursive:true,force:true});
+ }
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

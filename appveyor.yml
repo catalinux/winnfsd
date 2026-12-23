@@ -53,7 +53,7 @@ before_test:
   - ps: start-process "$env:APPVEYOR_BUILD_FOLDER\src\Release\WinNFSd.exe" "-log off C:\connectathon-winnfsd"
 
 test_script:
-  - vagrant ssh -c "sudo mkdir /winnfsd && sudo mount -o 'vers=3,udp,nolock' 192.168.56.1:/C/connectathon-winnfsd /winnfsd"
+  - vagrant ssh -c "sudo mkdir /winnfsd && sudo mount -o 'vers=3,proto=tcp,mountproto=tcp,hard,nolock' 192.168.56.1:/C/connectathon-winnfsd /winnfsd"
   - vagrant ssh -c "sudo -E /winnfsd/tests/bash/tests.sh"
 
 matrix:
