@@ -4,6 +4,7 @@
 #include "../src/FileTable.h"
 #include "../src/SocketStream.h"
 #include "../src/conv.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,12 +21,18 @@ static CNFS3Prog program;
 static std::string root;
 static Bytes directory;
 static unsigned flushes;
-enum Fault { None, ShortWrite, FullDisk, FlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
+static unsigned directoryScans;
+enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
 static Fault fault;
 
 bool NfsTestFailCreateLookup()
 {
     return fault == FailCreateLookup;
+}
+
+void NfsTestDirectoryScan()
+{
+    ++directoryScans;
 }
 
 BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPOVERLAPPED)
@@ -43,13 +50,14 @@ BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPO
         CHECK(WriteFile(host, "TAIL", 4, &n, NULL) && n == 4);
         CHECK(CloseHandle(host));
     }
-    return WriteFile(file, data, fault == ShortWrite ? size - 1 : size, written, NULL);
+    const bool shortWrite = fault == ShortWrite || fault == ShortWriteFlushError;
+    return WriteFile(file, data, shortWrite ? size - 1 : size, written, NULL);
 }
 
 BOOL NfsTestFlush(HANDLE file)
 {
     ++flushes;
-    if (fault == FlushError) { SetLastError(ERROR_WRITE_FAULT); return FALSE; }
+    if (fault == FlushError || fault == ShortWriteFlushError) { SetLastError(ERROR_WRITE_FAULT); return FALSE; }
     if (!FlushFileBuffers(file)) return FALSE;
     if (flushes == 2 && fault == StopBeforePublish) _exit(81);
     if (flushes == 2 && fault == CompetingCreate) {
@@ -123,13 +131,14 @@ static Bytes create(const char *name, unsigned mode, unsigned status, unsigned v
 }
 
 static Bytes writeData(Bytes b, unsigned stable, unsigned status, unsigned count = 4,
-                       unsigned offset = 0, const char (&payload)[5] = "DATA")
+                       unsigned offset = 0, const char (&payload)[5] = "DATA",
+                       unsigned payloadLength = 4, unsigned expectedWritten = 4)
 {
     word(b, 0); word(b, offset); word(b, count); word(b, stable);
-    blob(b, payload, 4);
+    blob(b, payload, payloadLength);
     Bytes reply = request(7, b, status);
     if (status) return {};
-    CHECK(reply.size() >= 16 && get(reply, reply.size()-16) == 4);
+    CHECK(reply.size() >= 16 && get(reply, reply.size()-16) == expectedWritten);
     CHECK(get(reply, reply.size()-12) == 2); // FILE_SYNC, including UNSTABLE requests
     return Bytes(reply.end()-8, reply.end());
 }
@@ -288,6 +297,127 @@ static void checkLockedRead()
     CHECK(get(read(9, 4, 0), 4) == 1);
     request(12, entry("locked"), 0);
     puts("PASS READ: locked range, adjacent prefix, short read, zero count and EOF");
+}
+
+static void checkGuardedSetattr()
+{
+    const std::string path = root + "\\guarded-times";
+    save(path, "DATAHOST", 8);
+    const Bytes file = lookup("guarded-times");
+    const auto original = request(1, file, 0);
+    const unsigned ctime = get(original, 80), ctimeNs = get(original, 84);
+    const unsigned when = 1700000000;
+    auto setattr = [&](unsigned status, unsigned guardNs, unsigned mtimeNs) {
+        Bytes args = file;
+        word(args, 0); word(args, 0); word(args, 0); // mode, uid, gid unchanged
+        word(args, 1); word(args, 0); word(args, 4); // truncate
+        word(args, 2); word(args, when); word(args, 123456700);
+        word(args, 2); word(args, when); word(args, mtimeNs);
+        word(args, 1); word(args, ctime); word(args, guardNs);
+        return request(2, args, status);
+    };
+    const auto mismatch = setattr(10002, ctimeNs ^ 1, 876543200);
+    CHECK(get(mismatch, 4) == 1 && get(mismatch, 24) == ctime && get(mismatch, 28) == ctimeNs);
+    CHECK(contents(path) == "DATAHOST");
+    CHECK(get(request(1, file, 0), 72) == get(original, 72));
+    setattr(22, ctimeNs, 1000000000);
+    CHECK(contents(path) == "DATAHOST");
+    setattr(0, ctimeNs, 876543200);
+    const auto changed = request(1, file, 0);
+    CHECK(get(changed, 28) == 4);
+    CHECK(get(changed, 64) == when && get(changed, 68) == 123456700);
+    CHECK(get(changed, 72) == when && get(changed, 76) == 876543200);
+    CHECK(contents(path) == "DATA");
+
+    // Guarded metadata-only SETATTR must exclude cooperating Windows data writers as well.
+    HANDLE writer = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(writer != INVALID_HANDLE_VALUE);
+    const auto held = request(1, file, 0);
+    auto setMtime = [&](const Bytes &attrs, unsigned status) {
+        Bytes args = file;
+        for (int i = 0; i < 5; ++i) word(args, 0); // mode, uid, gid, size and atime unchanged
+        word(args, 2); word(args, when + 1); word(args, 200);
+        word(args, 1); word(args, get(attrs, 80)); word(args, get(attrs, 84));
+        request(2, args, status);
+    };
+    setMtime(held, 13);
+    CHECK(get(request(1, file, 0), 72) == when);
+    CHECK(CloseHandle(writer));
+    setMtime(request(1, file, 0), 0);
+    const auto updated = request(1, file, 0);
+    CHECK(get(updated, 72) == when + 1 && get(updated, 76) == 200);
+    request(12, entry("guarded-times"), 0);
+    puts("PASS SETATTR: ctime guards, invalid nanoseconds, client times with truncate, and host writer exclusion");
+}
+
+static void checkDirectoryWindows()
+{
+    const std::string path = root + "\\window-pages";
+    CHECK(CreateDirectoryA(path.c_str(), NULL));
+    std::vector<std::string> expected;
+    for (unsigned i = 0; i < 1100; ++i) {
+        expected.push_back("entry-" + std::to_string(i));
+        save(path + "\\" + expected.back(), "", 0);
+    }
+
+    const auto dir = lookup("window-pages");
+    auto page = [&](unsigned cookie, unsigned high, unsigned low, unsigned status = 0) {
+        Bytes args = dir;
+        word(args, 0); word(args, cookie); word(args, high); word(args, low); word(args, 4096);
+        return request(16, args, status);
+    };
+    directoryScans = 0;
+    unsigned cookie = 0, high = 0, low = 0;
+    bool eof = false;
+    std::vector<std::string> actual;
+    for (unsigned pages = 0; !eof && pages < 120; ++pages) {
+        const auto reply = page(cookie, high, low);
+        size_t pos = 8 + (get(reply, 4) ? 84 : 0);
+        high = get(reply, pos);
+        low = get(reply, pos + 4);
+        pos += 8;
+        const unsigned before = cookie;
+        while (get(reply, pos)) {
+            pos += 12; // presence and fileid
+            const unsigned length = get(reply, pos);
+            pos += 4;
+            CHECK(length <= reply.size() - pos);
+            const std::string name(reply.begin() + pos, reply.begin() + pos + length);
+            if (name != "." && name != "..") actual.push_back(name);
+            pos += (length + 3) & ~3u;
+            CHECK(get(reply, pos) == 0 && get(reply, pos + 4) == cookie + 1);
+            cookie = get(reply, pos + 4);
+            pos += 8;
+        }
+        eof = get(reply, pos + 4) != 0;
+        CHECK(eof || cookie > before);
+    }
+    CHECK(eof);
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    CHECK(actual == expected);
+    const unsigned work = directoryScans;
+    CHECK(work >= expected.size() && work <= 2200);
+    page(5, high, low); // Previous windows remain usable for a retried request.
+    CHECK(directoryScans == work);
+    const auto restart = page(0, 0, 0);
+    const unsigned restartWork = directoryScans;
+    CHECK(restartWork > work);
+    const size_t verifier = 8 + (get(restart, 4) ? 84 : 0);
+    high = get(restart, verifier);
+    low = get(restart, verifier + 4);
+    page(cookie, high, low);
+    const unsigned tailWork = directoryScans;
+    CHECK(tailWork > restartWork); // A later window from the old scan was discarded.
+    page(cookie + 1024, high, low, 10003); // Known EOF also covers requests in a noncached window.
+    CHECK(directoryScans == tailWork);
+    save(path + "\\new", "", 0);
+    page(5, high, low, 10003);
+    CHECK(DeleteFileA((path + "\\new").c_str()));
+    for (const auto &name : expected) CHECK(DeleteFileA((path + "\\" + name).c_str()));
+    CHECK(RemoveDirectoryA(path.c_str()));
+    printf("PASS READDIR: %u native entries scanned for 1100 files across windows\n", work);
 }
 
 static void checkSharedWrites()
@@ -453,7 +583,18 @@ int main(int argc, char **argv)
     CHECK(commit(original, 0) == verifier);
     writeData(original, 2, 22, 3);
     writeData(original, 3, 22);
-    fault = ShortWrite; writeData(original, 2, 5);
+    fault = ShortWrite;
+    const unsigned beforeShort = flushes;
+    CHECK(writeData(original, 2, 0, 4, 0, "NEXT", 4, 3) == verifier);
+    CHECK(flushes == beforeShort + 1 && contents(first) == "NEXA");
+    writeData(original, 2, 5, 1, 3, "T---", 1); // No progress.
+    CHECK(flushes == beforeShort + 1 && contents(first) == "NEXA");
+    fault = None;
+    CHECK(writeData(original, 2, 0, 1, 3, "T---", 1, 1) == verifier);
+    CHECK(contents(first) == "NEXT");
+    fault = ShortWriteFlushError;
+    writeData(original, 2, 5);
+    CHECK(flushes == beforeShort + 3);
     fault = FullDisk; writeData(original, 0, 28);
     fault = FlushError; writeData(original, 2, 5); writeData(original, 0, 5);
     fault = None;
@@ -465,6 +606,9 @@ int main(int argc, char **argv)
     create("first", 2, 0);
     create("first", 2, 17, 43);
     CHECK(contents(first) == "DATA");
+    fault = ShortWrite;
+    create("other", 2, 5);
+    CHECK(GetFileAttributesA(other.c_str()) == INVALID_FILE_ATTRIBUTES);
     fault = FlushError;
     create("other", 2, 5);
     fault = None;
@@ -535,6 +679,8 @@ int main(int argc, char **argv)
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
     checkLockedRead();
     checkTimestampPrecision();
+    checkGuardedSetattr();
+    checkDirectoryWindows();
     checkSharedWrites();
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));

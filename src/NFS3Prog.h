@@ -2,7 +2,9 @@
 #define _NFS3PROG_H_
 
 #include "RPCProg.h"
+#include <list>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 typedef unsigned __int64 uint64;
@@ -53,7 +55,7 @@ class filename3 : public opaque
     filename3();
     ~filename3();
     void SetSize(uint32 len);
-    void Set(char *str);
+    void Set(const char *str);
 };
 
 class nfspath3 : public opaque
@@ -288,6 +290,16 @@ class CNFS3Prog : public CRPCProg
 
     private:
     int m_nResult;
+
+    struct DirectoryWindow {
+        fileid3 directory;
+        cookieverf3 verifier;
+        cookie3 start;
+        std::vector<std::string> names;
+        bool eof;
+    };
+    // RPC processing serializes access. Cache names only, never native search handles.
+    std::list<DirectoryWindow> m_directoryWindows;
 
     bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath);

@@ -6,8 +6,10 @@
 #include <io.h>
 #include <direct.h>
 #include <assert.h>
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
@@ -177,7 +179,7 @@ void filename3::SetSize(uint32 len)
     name = (char *)contents;
 }
 
-void filename3::Set(char *str)
+void filename3::Set(const char *str)
 {
     SetSize(strlen(str));
     strcpy_s(name, (strlen(str) + 1), str);
@@ -408,17 +410,63 @@ nfsstat3 CNFS3Prog::ProcedureGETATTR(void)
     return stat;
 }
 
+static nfsstat3 FileError(DWORD error);
+static bool QueryFileAttributes(HANDLE file, BY_HANDLE_FILE_INFORMATION &info, wcc_attr &attrs);
+
+static bool ValidSetTime(time_how how, const nfstime3 &time)
+{
+    return how <= SET_TO_CLIENT_TIME && (how != SET_TO_CLIENT_TIME || time.nseconds < 1000000000);
+}
+
+static constexpr ULONGLONG kUnixEpoch = 116444736000000000ULL;
+static constexpr ULONGLONG kFileTimeTicksPerSecond = 10000000;
+
+static FILETIME NfsTimeToFileTime(const nfstime3 &time)
+{
+    const ULONGLONG ticks = kUnixEpoch + time.seconds * kFileTimeTicksPerSecond + time.nseconds / 100;
+    return {static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+}
+
+static nfsstat3 ChangeFileAttributes(HANDLE file, const sattr3 &attrs, DWORD fileFlags)
+{
+    const auto &atime = attrs.atime;
+    const auto &mtime = attrs.mtime;
+    if (!ValidSetTime(atime.set_it, atime.atime) || !ValidSetTime(mtime.set_it, mtime.mtime) ||
+        (attrs.size.set_it && ((fileFlags & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                              attrs.size.size > 0x7fffffffffffffffULL))) return NFS3ERR_INVAL;
+
+    if (attrs.mode.set_it) {
+        // Preserve the server's permissive mode policy without rewriting file times.
+        FILE_BASIC_INFO info = {};
+        info.FileAttributes = fileFlags & ~FILE_ATTRIBUTE_READONLY;
+        if (!info.FileAttributes) info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        if (!SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info))) return NFS3ERR_IO;
+    }
+    if (attrs.size.set_it) {
+        FILE_END_OF_FILE_INFO info;
+        info.EndOfFile.QuadPart = static_cast<LONGLONG>(attrs.size.size);
+        if (!SetFileInformationByHandle(file, FileEndOfFileInfo, &info, sizeof(info))) return NFS3ERR_IO;
+    }
+    if (atime.set_it == DONT_CHANGE && mtime.set_it == DONT_CHANGE) return NFS3_OK;
+
+    // Apply requested times after resizing so the resize cannot overwrite mtime.
+    FILETIME now = {};
+    if (atime.set_it == SET_TO_SERVER_TIME || mtime.set_it == SET_TO_SERVER_TIME) GetSystemTimeAsFileTime(&now);
+    const FILETIME access = atime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(atime.atime) : now;
+    const FILETIME modified = mtime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(mtime.mtime) : now;
+    if (!SetFileTime(file, NULL, atime.set_it == DONT_CHANGE ? NULL : &access,
+                     mtime.set_it == DONT_CHANGE ? NULL : &modified)) return NFS3ERR_IO;
+    return NFS3_OK;
+}
+
 nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
 {
     std::string path;
-    sattr3 new_attributes;
-    sattrguard3 guard;
+    sattr3 new_attributes = {};
+    sattrguard3 guard = {};
     wcc_data obj_wcc = {};
     nfsstat3 stat;
     nfs_fh3 requestHandle;
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    FILETIME fileTime;
-    SYSTEMTIME systemTime;
 
     PrintLog("SETATTR");
     bool validHandle = GetPath(path, &requestHandle);
@@ -429,49 +477,35 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
 #ifdef WINNFSD_RACE_TEST
     if (stat == NFS3_OK) NfsTestBeforeFileOpen(cStr, NFSPROC3_SETATTR);
 #endif
-    obj_wcc.before.attributes_follow = GetFileAttributesForNFS(cStr, &obj_wcc.before.attributes, &requestHandle);
-
-    if (stat == NFS3_OK && (new_attributes.mode.set_it || new_attributes.size.set_it ||
-        new_attributes.mtime.set_it == SET_TO_SERVER_TIME || new_attributes.atime.set_it == SET_TO_SERVER_TIME)) {
+    if (stat == NFS3_OK) {
         DWORD access = FILE_READ_ATTRIBUTES;
-        if (new_attributes.mode.set_it || new_attributes.mtime.set_it == SET_TO_SERVER_TIME ||
-            new_attributes.atime.set_it == SET_TO_SERVER_TIME) access |= FILE_WRITE_ATTRIBUTES;
+        const bool changesMetadata = new_attributes.mode.set_it || new_attributes.mtime.set_it != DONT_CHANGE ||
+                                     new_attributes.atime.set_it != DONT_CHANGE;
+        if (changesMetadata) access |= FILE_WRITE_ATTRIBUTES;
         if (new_attributes.size.set_it) access |= FILE_WRITE_DATA;
-        hFile = CreateFileA(cStr, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        const bool guardedUpdate = guard.check && (changesMetadata || new_attributes.size.set_it);
+        // An attributes-only handle does not impose Windows data sharing restrictions.
+        if (guardedUpdate && !new_attributes.size.set_it) access |= FILE_READ_DATA;
+        const DWORD share = guardedUpdate ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE;
+        HANDLE file = CreateFileA(cStr, access, share,
             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (hFile == INVALID_HANDLE_VALUE) stat = NFS3ERR_IO;
-        else if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(hFile))) stat = NFS3ERR_STALE;
+        if (file == INVALID_HANDLE_VALUE) {
+            stat = FileError(GetLastError());
+            if (stat == NFS3ERR_NOENT) stat = NFS3ERR_STALE;
+        }
         else {
-            if (new_attributes.size.set_it || new_attributes.mode.set_it) {
-                FILE_BASIC_INFO info;
-                if (!GetFileInformationByHandleEx(hFile, FileBasicInfo, &info, sizeof(info))) stat = NFS3ERR_IO;
-                else if (new_attributes.size.set_it && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                    stat = NFS3ERR_INVAL;
-                else if (new_attributes.mode.set_it) {
-                    // This server deliberately grants write permission for SETATTR modes.
-                    info.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
-                    if (!info.FileAttributes) info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-                    if (!SetFileInformationByHandle(hFile, FileBasicInfo, &info, sizeof(info))) stat = NFS3ERR_IO;
-                }
-            }
-            if (stat == NFS3_OK && (new_attributes.mtime.set_it == SET_TO_SERVER_TIME ||
-                new_attributes.atime.set_it == SET_TO_SERVER_TIME)) {
-                GetSystemTime(&systemTime);
-                SystemTimeToFileTime(&systemTime, &fileTime);
-                if (!SetFileTime(hFile, NULL,
-                    new_attributes.atime.set_it == SET_TO_SERVER_TIME ? &fileTime : NULL,
-                    new_attributes.mtime.set_it == SET_TO_SERVER_TIME ? &fileTime : NULL)) stat = NFS3ERR_IO;
-            }
-            if (stat == NFS3_OK && new_attributes.size.set_it) {
-                if (new_attributes.size.size > 0x7fffffffffffffffULL) stat = NFS3ERR_INVAL;
-                else {
-                    FILE_END_OF_FILE_INFO info;
-                    info.EndOfFile.QuadPart = (__int64)new_attributes.size.size;
-                    if (!SetFileInformationByHandle(hFile, FileEndOfFileInfo, &info, sizeof(info))) stat = NFS3ERR_IO;
-                }
+            std::unique_ptr<void, decltype(&CloseHandle)> closeFile(file, CloseHandle);
+            BY_HANDLE_FILE_INFORMATION info;
+            auto &before = obj_wcc.before.attributes;
+            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(file))) stat = NFS3ERR_STALE;
+            else if (!QueryFileAttributes(file, info, before)) stat = NFS3ERR_IO;
+            else {
+                obj_wcc.before.attributes_follow = true;
+                if (guard.check && (guard.obj_ctime.seconds != before.ctime.seconds ||
+                                    guard.obj_ctime.nseconds != before.ctime.nseconds)) stat = NFS3ERR_NOT_SYNC;
+                else stat = ChangeFileAttributes(file, new_attributes, info.dwFileAttributes);
             }
         }
-        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
     }
 
     if (stat == NFS3ERR_STALE) obj_wcc = {};
@@ -632,8 +666,6 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
     return stat;
 }
 
-static nfsstat3 FileError(DWORD error);
-
 nfsstat3 CNFS3Prog::ProcedureREAD(void)
 {
     std::string path;
@@ -722,12 +754,14 @@ static const auto WriteBytes = WriteFile;
 static const auto FlushBytes = FlushFileBuffers;
 #endif
 
-static nfsstat3 WriteAndFlush(HANDLE file, const void *data, DWORD size)
+static nfsstat3 WriteAndFlush(HANDLE file, const void *data, DWORD size, DWORD *completed = nullptr)
 {
     DWORD written = 0;
     if (!WriteBytes(file, data, size, &written, NULL)) return FileError(GetLastError());
-    if (written != size) return NFS3ERR_IO;
+    // A data WRITE can report a durable prefix. An EXCLUSIVE verifier needs every byte.
+    if (!written || (!completed && written != size)) return NFS3ERR_IO;
     if (!FlushBytes(file)) return FileError(GetLastError());
+    if (completed) *completed = written;
     return NFS3_OK;
 }
 
@@ -769,7 +803,11 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
                 LARGE_INTEGER position;
                 position.QuadPart = static_cast<LONGLONG>(offset);
                 if (!SetFilePointerEx(file, position, NULL, FILE_BEGIN)) stat = FileError(GetLastError());
-                else stat = WriteAndFlush(file, data.contents, count);
+                else {
+                    DWORD completed = 0;
+                    stat = WriteAndFlush(file, data.contents, count, &completed);
+                    if (stat == NFS3_OK) count = completed;
+                }
             }
             if (!CloseHandle(file) && stat == NFS3_OK) stat = NFS3ERR_IO;
         }
@@ -1235,6 +1273,35 @@ static cookieverf3 DirectoryVerifier(const fattr3 &attrs)
     return version;
 }
 
+static constexpr cookie3 kDirectoryWindowEntries = 1024;
+static constexpr size_t kDirectoryWindowLimit = 8;
+
+static nfsstat3 ReadDirectoryWindow(const std::string &path, cookie3 start,
+                                    std::vector<std::string> &names, bool &eof)
+{
+#ifdef WINNFSD_STORAGE_TEST
+    extern void NfsTestDirectoryScan();
+#endif
+    WIN32_FIND_DATAA fileinfo;
+    HANDLE search = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &fileinfo);
+    bool found = search != INVALID_HANDLE_VALUE;
+    if (!found && GetLastError() != ERROR_FILE_NOT_FOUND) return NFS3ERR_IO;
+    std::unique_ptr<void, decltype(&FindClose)> closeSearch(found ? search : nullptr, FindClose);
+
+    cookie3 index = 0;
+    while (found && names.size() < kDirectoryWindowEntries) {
+#ifdef WINNFSD_STORAGE_TEST
+        NfsTestDirectoryScan();
+#endif
+        if (index >= start) names.emplace_back(fileinfo.cFileName);
+        ++index;
+        found = FindNextFileA(search, &fileinfo) != FALSE;
+        if (!found && GetLastError() != ERROR_NO_MORE_FILES) return NFS3ERR_IO;
+    }
+    eof = !found;
+    return index < start ? NFS3ERR_BAD_COOKIE : NFS3_OK;
+}
+
 nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
 {
     PrintLog(plus ? "READDIRPLUS" : "READDIR");
@@ -1281,44 +1348,52 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     };
     Entry entries[10];
     unsigned int emitted = 0;
-    WIN32_FIND_DATAA fileinfo;
-    HANDLE search = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &fileinfo);
-    bool found = search != INVALID_HANDLE_VALUE;
-    if (!found && GetLastError() != ERROR_FILE_NOT_FOUND) return failure(NFS3ERR_IO);
-    std::unique_ptr<void, decltype(&FindClose)> closeSearch(found ? search : nullptr, FindClose);
-    auto advance = [&]() {
-        found = FindNextFileA(search, &fileinfo) != FALSE;
-        if (!found && GetLastError() != ERROR_NO_MORE_FILES) status = NFS3ERR_IO;
+    const cookie3 start = cookie - cookie % kDirectoryWindowEntries;
+    const fileid3 id = dir_attributes.attributes.fileid;
+    const bool restart = cookie == 0;
+    auto sameVersion = [&](const DirectoryWindow &window) {
+        return window.directory == id && window.verifier == verifier;
     };
-
-    cookie3 skipped = 0;
-    while (found && skipped < cookie) {
-        ++skipped;
-        advance();
+    auto cached = m_directoryWindows.end();
+    if (!restart) {
+        for (auto it = m_directoryWindows.begin(); it != m_directoryWindows.end(); ++it) {
+            if (!sameVersion(*it)) continue;
+            if (it->eof && cookie > it->start + it->names.size()) return failure(NFS3ERR_BAD_COOKIE);
+            if (it->start == start) cached = it;
+        }
     }
-    if (status != NFS3_OK) return failure(status);
-    if (skipped != cookie) return failure(NFS3ERR_BAD_COOKIE);
+    DirectoryWindow loaded = {id, verifier, start, {}, false};
+    const bool miss = cached == m_directoryWindows.end();
+    if (miss) {
+        status = ReadDirectoryWindow(path, start, loaded.names, loaded.eof);
+        if (status != NFS3_OK) return failure(status);
+    }
+    const auto &window = miss ? loaded : *cached;
+    auto index = static_cast<size_t>(cookie - start);
+    if (index > window.names.size()) return failure(NFS3ERR_BAD_COOKIE);
 
-    auto encodedEntrySize = [](const char *name) {
-        const auto length = static_cast<count3>(strlen(name));
+    auto encodedEntrySize = [](const std::string &name) {
+        const auto length = static_cast<count3>(name.size());
         return 4 + 8 + 4 + ((length + 3) & ~3u) + 8; // presence, fileid, name, cookie
     };
     const count3 plusFlags = plus ? 8 : 0;
-    const count3 firstEntryBytes = found ? encodedEntrySize(fileinfo.cFileName) + plusFlags : 0;
+    const count3 firstEntryBytes = index < window.names.size()
+        ? encodedEntrySize(window.names[index]) + plusFlags : 0;
     // Leave room for progress before reserving space for optional directory attributes.
     const bool includeDirectoryAttributes = remaining >= fattrBytes + firstEntryBytes;
     if (includeDirectoryAttributes) remaining -= fattrBytes;
-    while (found && emitted < 10) {
-        const count3 entryBytes = encodedEntrySize(fileinfo.cFileName);
+    while (index < window.names.size() && emitted < 10) {
+        const auto &name = window.names[index];
+        const count3 entryBytes = encodedEntrySize(name);
         const count3 required = entryBytes + plusFlags;
         if (required > remaining || (plus && entryBytes > directoryBytes)) break;
         remaining -= required;
         if (plus) directoryBytes -= entryBytes;
 
         auto &entry = entries[emitted++];
-        entry.name.Set(fileinfo.cFileName);
+        entry.name.Set(name.c_str());
         entry.cookie = ++cookie;
-        const std::string child = JoinNfsPath(path, fileinfo.cFileName);
+        const std::string child = JoinNfsPath(path, name);
         if (plus) {
             entry.object.handle_follows = false;
             constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
@@ -1338,16 +1413,24 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
             entry.fileid = id;
         } else entry.fileid = GetFileID(child.c_str());
 
-        advance();
+        ++index;
     }
-    closeSearch.reset();
-    if (status != NFS3_OK) return failure(status);
-    if (found && emitted == 0) return failure(NFS3ERR_TOOSMALL);
+    bool eof = index == window.names.size() && window.eof;
+    if (!eof && emitted == 0) return failure(NFS3ERR_TOOSMALL);
 
     // Windows writers can change a directory while a page is being assembled.
     dir_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &dir_attributes.attributes, &directory, &status);
     if (!dir_attributes.attributes_follow) return failure(status);
     if (DirectoryVerifier(dir_attributes.attributes) != verifier) return failure(NFS3ERR_BAD_COOKIE);
+
+    if (miss) {
+        // A fresh listing must observe the directory again, even if its reported times match.
+        if (restart) m_directoryWindows.remove_if([id](const DirectoryWindow &old) { return old.directory == id; });
+        m_directoryWindows.push_front(std::move(loaded));
+        if (m_directoryWindows.size() > kDirectoryWindowLimit) m_directoryWindows.pop_back();
+    } else {
+        m_directoryWindows.splice(m_directoryWindows.begin(), m_directoryWindows, cached);
+    }
 
     dir_attributes.attributes_follow = includeDirectoryAttributes;
     Write(&status);
@@ -1366,7 +1449,6 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         }
     }
     follows = false;
-    bool eof = !found;
     Write(&follows);
     Write(&eof);
     return status;
@@ -1873,13 +1955,11 @@ bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCh
 
 static nfstime3 FileTimeToNfsTime(ULONGLONG ticks)
 {
-    constexpr ULONGLONG unixEpoch = 116444736000000000ULL;
-    constexpr ULONGLONG ticksPerSecond = 10000000;
-    if (ticks < unixEpoch) return {};
-    ticks -= unixEpoch;
-    if (ticks / ticksPerSecond > MAXDWORD) return {MAXDWORD, 999999999};
-    return {static_cast<uint32>(ticks / ticksPerSecond),
-            static_cast<uint32>((ticks % ticksPerSecond) * 100)};
+    if (ticks < kUnixEpoch) return {};
+    ticks -= kUnixEpoch;
+    if (ticks / kFileTimeTicksPerSecond > MAXDWORD) return {MAXDWORD, 999999999};
+    return {static_cast<uint32>(ticks / kFileTimeTicksPerSecond),
+            static_cast<uint32>((ticks % kFileTimeTicksPerSecond) * 100)};
 }
 
 static nfstime3 FileTimeToNfsTime(const FILETIME &time)
@@ -1887,8 +1967,22 @@ static nfstime3 FileTimeToNfsTime(const FILETIME &time)
     return FileTimeToNfsTime((static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime);
 }
 
+static bool QueryFileAttributes(HANDLE file, BY_HANDLE_FILE_INFORMATION &info, wcc_attr &attrs)
+{
+    if (!GetFileInformationByHandle(file, &info)) return false;
+    FILE_BASIC_INFO basic;
+    const bool hasBasicInfo = GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+    attrs.size = (static_cast<ULONGLONG>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    attrs.mtime = hasBasicInfo ? FileTimeToNfsTime(static_cast<ULONGLONG>(basic.LastWriteTime.QuadPart))
+                              : FileTimeToNfsTime(info.ftLastWriteTime);
+    // Some file systems do not expose a separate metadata change time.
+    attrs.ctime = hasBasicInfo && basic.ChangeTime.QuadPart > 0
+        ? FileTimeToNfsTime(static_cast<ULONGLONG>(basic.ChangeTime.QuadPart)) : attrs.mtime;
+    return true;
+}
+
 static nfsstat3 ReadFileAttributes(const char *path, const nfs_fh3 *expected,
-                                   BY_HANDLE_FILE_INFORMATION &info, wcc_attr &attrs)
+                                  BY_HANDLE_FILE_INFORMATION &info, wcc_attr &attrs)
 {
     if (!path) return NFS3ERR_STALE;
     HANDLE file = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1901,21 +1995,9 @@ static nfsstat3 ReadFileAttributes(const char *path, const nfs_fh3 *expected,
         CloseHandle(file);
         return NFS3ERR_STALE;
     }
-    if (!GetFileInformationByHandle(file, &info)) {
-        CloseHandle(file);
-        return NFS3ERR_IO;
-    }
-    FILE_BASIC_INFO basic;
-    const bool hasBasicInfo = GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+    const bool queried = QueryFileAttributes(file, info, attrs);
     CloseHandle(file);
-
-    attrs.size = (static_cast<ULONGLONG>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-    attrs.mtime = hasBasicInfo ? FileTimeToNfsTime(static_cast<ULONGLONG>(basic.LastWriteTime.QuadPart))
-                              : FileTimeToNfsTime(info.ftLastWriteTime);
-    // Some file systems do not expose a separate metadata change time.
-    attrs.ctime = hasBasicInfo && basic.ChangeTime.QuadPart > 0
-        ? FileTimeToNfsTime(static_cast<ULONGLONG>(basic.ChangeTime.QuadPart)) : attrs.mtime;
-    return NFS3_OK;
+    return queried ? NFS3_OK : NFS3ERR_IO;
 }
 
 bool CNFS3Prog::GetFileAttributesForNFS(const char *path, wcc_attr *pAttr, const nfs_fh3 *expected)
