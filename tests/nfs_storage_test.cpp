@@ -214,6 +214,46 @@ static Bytes lookup(const char *name)
     return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
 }
 
+static void setModificationTime(const std::string &path, unsigned seconds, unsigned nanoseconds)
+{
+    const ULONGLONG ticks = 116444736000000000ULL + seconds * 10000000ULL + nanoseconds / 100;
+    const FILETIME time = {static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    HANDLE file = CreateFileA(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    CHECK(SetFileTime(file, NULL, NULL, &time) && CloseHandle(file));
+}
+
+static void checkTimestampPrecision()
+{
+    constexpr unsigned second = 1700000000;
+    const std::string path = root + "\\timestamp";
+    save(path, "AAAA", 4);
+    setModificationTime(path, second, 123456700);
+    const Bytes file = lookup("timestamp");
+    const auto before = request(1, file, 0);
+    CHECK(get(before, 72) == second && get(before, 76) == 123456700);
+
+    save(path, "BBBB", 4);
+    setModificationTime(path, second, 876543200);
+    const auto after = request(1, file, 0);
+    CHECK(get(after, 28) == 4 && get(after, 72) == second && get(after, 76) == 876543200);
+    CHECK(get(after, 80) != second); // NTFS change time reflects the recent update, not the backdated mtime.
+
+    // A no-op SETATTR returns file WCC. Its before/after timestamps must agree with GETATTR.
+    Bytes args = file;
+    for (int i = 0; i < 7; ++i) word(args, 0);
+    const auto wcc = request(2, args, 0);
+    CHECK(get(wcc, 4) == 1 && get(wcc, 32) == 1);
+    CHECK(!memcmp(wcc.data() + 16, after.data() + 72, 16));
+    CHECK(!memcmp(wcc.data() + 104, after.data() + 72, 16));
+
+    setModificationTime(root, second, 654321000);
+    const auto removed = request(12, entry("timestamp"), 0);
+    CHECK(get(removed, 4) == 1 && get(removed, 16) == second && get(removed, 20) == 654321000);
+    puts("PASS GETATTR and WCC preserve subsecond timestamps for files and directories");
+}
+
 static void checkLockedRead()
 {
     const std::string path = root + "\\locked";
@@ -494,6 +534,7 @@ int main(int argc, char **argv)
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
     checkLockedRead();
+    checkTimestampPrecision();
     checkSharedWrites();
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));

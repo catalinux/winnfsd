@@ -5,7 +5,6 @@
 #include <string.h>
 #include <io.h>
 #include <direct.h>
-#include <sys/stat.h>
 #include <assert.h>
 #include <string>
 #include <windows.h>
@@ -1787,86 +1786,61 @@ bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCh
     return true;
 }
 
+static nfstime3 FileTimeToNfsTime(ULONGLONG ticks)
+{
+    constexpr ULONGLONG unixEpoch = 116444736000000000ULL;
+    constexpr ULONGLONG ticksPerSecond = 10000000;
+    if (ticks < unixEpoch) return {};
+    ticks -= unixEpoch;
+    if (ticks / ticksPerSecond > MAXDWORD) return {MAXDWORD, 999999999};
+    return {static_cast<uint32>(ticks / ticksPerSecond),
+            static_cast<uint32>((ticks % ticksPerSecond) * 100)};
+}
+
+static nfstime3 FileTimeToNfsTime(const FILETIME &time)
+{
+    return FileTimeToNfsTime((static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime);
+}
+
+static bool ReadFileAttributes(const char *path, const nfs_fh3 *expected,
+                               BY_HANDLE_FILE_INFORMATION &info, wcc_attr &attrs)
+{
+    if (!path) return false;
+    HANDLE file = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    const bool valid = (!expected || IsExpectedOpenFile(expected->contents, reinterpret_cast<intptr_t>(file))) &&
+                       GetFileInformationByHandle(file, &info);
+    FILE_BASIC_INFO basic;
+    const bool hasChangeTime = valid && GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) &&
+                               basic.ChangeTime.QuadPart > 0;
+    CloseHandle(file);
+    if (!valid) return false;
+
+    attrs.size = (static_cast<ULONGLONG>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    attrs.mtime = FileTimeToNfsTime(info.ftLastWriteTime);
+    // Some file systems do not expose a separate metadata change time.
+    attrs.ctime = hasChangeTime ? FileTimeToNfsTime(static_cast<ULONGLONG>(basic.ChangeTime.QuadPart)) : attrs.mtime;
+    return true;
+}
+
 bool CNFS3Prog::GetFileAttributesForNFS(const char *path, wcc_attr *pAttr, const nfs_fh3 *expected)
 {
-    if (expected) {
-        fattr3 attrs = {};
-        if (!GetFileAttributesForNFS(path, &attrs, expected)) return false;
-        pAttr->size = attrs.size;
-        pAttr->mtime = attrs.mtime;
-        pAttr->ctime = attrs.ctime;
-        return true;
-    }
-    struct stat data;
-
-    if (path == NULL) {
-        return false;
-    }
-
-    if (stat(path, &data) != 0) {
-        return false;
-    }
-
-    pAttr->size = data.st_size;
-    pAttr->mtime.seconds = (unsigned int)data.st_mtime;
-    pAttr->mtime.nseconds = 0;
-	// TODO: This needs to be tested (not called on my setup)
-	// This seems to be the changed time, not creation time.
-    //pAttr->ctime.seconds = data.st_ctime;
-    pAttr->ctime.seconds = (unsigned int)data.st_mtime;
-    pAttr->ctime.nseconds = 0;
-
-    return true;
+    BY_HANDLE_FILE_INFORMATION info;
+    return ReadFileAttributes(path, expected, info, *pAttr);
 }
 
 bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const nfs_fh3 *expected)
 {
-    DWORD fileAttr;
-    BY_HANDLE_FILE_INFORMATION lpFileInformation;
-    HANDLE hFile;
-    DWORD dwFlagsAndAttributes;
+    BY_HANDLE_FILE_INFORMATION info;
+    wcc_attr attrs;
+    if (!ReadFileAttributes(path, expected, info, attrs)) return false;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) pAttr->type = NF3LNK;
+    else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) pAttr->type = NF3DIR;
+    else if (info.dwFileAttributes & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL)) pAttr->type = NF3REG;
+    else pAttr->type = 0;
 
-    if (!path) return false;
-    fileAttr = GetFileAttributes(path);
-
-    if (fileAttr == INVALID_FILE_ATTRIBUTES)
-    {
-        return false;
-    }
-
-    dwFlagsAndAttributes = 0;
-    if (fileAttr & FILE_ATTRIBUTE_DIRECTORY) {
-        pAttr->type = NF3DIR;
-        dwFlagsAndAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_FLAG_BACKUP_SEMANTICS;
-    }
-    else if (fileAttr & FILE_ATTRIBUTE_ARCHIVE) {
-        pAttr->type = NF3REG;
-        dwFlagsAndAttributes = FILE_ATTRIBUTE_ARCHIVE | FILE_FLAG_OVERLAPPED;
-    }
-    else if (fileAttr & FILE_ATTRIBUTE_NORMAL) {
-        pAttr->type = NF3REG;
-        dwFlagsAndAttributes = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
-    }
-    else {
-        pAttr->type = 0;
-    }
-
-    if (fileAttr & FILE_ATTRIBUTE_REPARSE_POINT) {
-        pAttr->type = NF3LNK;
-		dwFlagsAndAttributes = FILE_ATTRIBUTE_REPARSE_POINT | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
-    }
-
-    hFile = CreateFile(path, FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                       NULL, OPEN_EXISTING, dwFlagsAndAttributes, NULL);
-
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    bool valid = (!expected || IsExpectedOpenFile(expected->contents, reinterpret_cast<intptr_t>(hFile))) &&
-                 GetFileInformationByHandle(hFile, &lpFileInformation);
-	CloseHandle(hFile);
-    if (!valid) return false;
     pAttr->mode = 0;
 
 	// Set execution right for all
@@ -1875,18 +1849,14 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
     // Set read right for all
     pAttr->mode |= 0x124;
 
-    //if ((lpFileInformation.dwFileAttributes & FILE_ATTRIBUTE_READONLY) == 0) {
+    //if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) == 0) {
         pAttr->mode |= 0x92;
     //}
 
-    ULONGLONG fileSize = lpFileInformation.nFileSizeHigh;
-    fileSize <<= sizeof(lpFileInformation.nFileSizeHigh) * 8;
-    fileSize |= lpFileInformation.nFileSizeLow;
-
-    pAttr->nlink = lpFileInformation.nNumberOfLinks;
+    pAttr->nlink = info.nNumberOfLinks;
     pAttr->uid = m_nUID;
     pAttr->gid = m_nGID;
-    pAttr->size = fileSize;
+    pAttr->size = attrs.size;
     pAttr->used = pAttr->size;
     pAttr->rdev.specdata1 = 0;
     pAttr->rdev.specdata2 = 0;
@@ -1896,30 +1866,9 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
         memcpy(&id, expected->contents, sizeof(id));
         pAttr->fileid = id;
     } else pAttr->fileid = GetFileID(path);
-    pAttr->atime.seconds = FileTimeToPOSIX(lpFileInformation.ftLastAccessTime);
-    pAttr->atime.nseconds = 0;
-    pAttr->mtime.seconds = FileTimeToPOSIX(lpFileInformation.ftLastWriteTime);
-    pAttr->mtime.nseconds = 0;
-	// This seems to be the changed time, not creation time
-	pAttr->ctime.seconds = FileTimeToPOSIX(lpFileInformation.ftLastWriteTime);
-    pAttr->ctime.nseconds = 0;
+    pAttr->atime = FileTimeToNfsTime(info.ftLastAccessTime);
+    pAttr->mtime = attrs.mtime;
+    pAttr->ctime = attrs.ctime;
 
     return true;
-}
-
-UINT32 CNFS3Prog::FileTimeToPOSIX(FILETIME ft)
-{
-    // takes the last modified date
-    LARGE_INTEGER date, adjust;
-    date.HighPart = ft.dwHighDateTime;
-    date.LowPart = ft.dwLowDateTime;
-
-    // 100-nanoseconds = milliseconds * 10000
-    adjust.QuadPart = 11644473600000 * 10000;
-
-    // removes the diff between 1970 and 1601
-    date.QuadPart -= adjust.QuadPart;
-
-    // converts back from 100-nanoseconds to seconds
-    return (unsigned int)(date.QuadPart / 10000000);
 }
