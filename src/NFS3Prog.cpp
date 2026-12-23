@@ -12,9 +12,7 @@
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #include <time.h>
-#include <share.h>
 #include "shlwapi.h"
-#define BUFFER_SIZE 1000
 
 enum
 {
@@ -634,6 +632,8 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
     return stat;
 }
 
+static nfsstat3 FileError(DWORD error);
+
 nfsstat3 CNFS3Prog::ProcedureREAD(void)
 {
     std::string path;
@@ -643,7 +643,6 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
     bool eof;
     opaque data;
     nfsstat3 stat;
-    FILE *pFile;
 
     PrintLog("READ");
     nfs_fh3 requestHandle;
@@ -661,30 +660,26 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(cStr, 6);
 #endif
-        pFile = _fsopen(cStr, "rb", _SH_DENYNO);
-
-        if (pFile != NULL) {
-            if (!IsExpectedOpenFile(requestHandle.contents, _get_osfhandle(_fileno(pFile)))) {
+        HANDLE file = CreateFileA(cStr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) stat = FileError(GetLastError());
+        else {
+            LARGE_INTEGER position, size;
+            position.QuadPart = static_cast<LONGLONG>(offset);
+            DWORD bytes = 0;
+            // Read only the requested range. A host writer may lock the very next byte.
+            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(file))) {
                 stat = NFS3ERR_STALE;
-            } else if (_fseeki64(pFile, (__int64)offset, SEEK_SET) != 0) {
+            } else if (!SetFilePointerEx(file, position, NULL, FILE_BEGIN) ||
+                       !ReadFile(file, data.contents, count, &bytes, NULL) ||
+                       !GetFileSizeEx(file, &size)) {
                 stat = NFS3ERR_IO;
             } else {
-                count = (count3)fread(data.contents, sizeof(char), count, pFile);
+                count = bytes;
                 data.SetActualLength(count);
-                eof = fgetc(pFile) == EOF;
+                eof = offset + count >= static_cast<offset3>(size.QuadPart);
             }
-            fclose(pFile);
-        } else {
-            char buffer[BUFFER_SIZE];
-            errno_t errorNumber = errno;
-            strerror_s(buffer, BUFFER_SIZE, errorNumber);
-            PrintLog(buffer);
-
-            if (errorNumber == 13) {
-                stat = NFS3ERR_ACCES;
-            } else {
-                stat = NFS3ERR_IO;
-            }
+            CloseHandle(file);
         }
     }
 
@@ -867,7 +862,9 @@ static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how
 
     const auto &size = how.obj_attributes.size;
     if (size.set_it && size.size > 0x7fffffffffffffffULL) return NFS3ERR_INVAL;
-    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL,
+    DWORD share = FILE_SHARE_READ;
+    if (how.mode == UNCHECKED && !size.set_it) share |= FILE_SHARE_WRITE;
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, share, NULL,
         how.mode == GUARDED ? CREATE_NEW : OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (file == INVALID_HANDLE_VALUE) return FileError(GetLastError());
 

@@ -122,10 +122,11 @@ static Bytes create(const char *name, unsigned mode, unsigned status, unsigned v
     return request(8, b, status);
 }
 
-static Bytes writeData(Bytes b, unsigned stable, unsigned status, unsigned count = 4)
+static Bytes writeData(Bytes b, unsigned stable, unsigned status, unsigned count = 4,
+                       unsigned offset = 0, const char (&payload)[5] = "DATA")
 {
-    word(b, 0); word(b, 0); word(b, count); word(b, stable);
-    blob(b, "DATA", 4);
+    word(b, 0); word(b, offset); word(b, count); word(b, stable);
+    blob(b, payload, 4);
     Bytes reply = request(7, b, status);
     if (status) return {};
     CHECK(reply.size() >= 16 && get(reply, reply.size()-16) == 4);
@@ -213,6 +214,42 @@ static Bytes lookup(const char *name)
     return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
 }
 
+static void checkLockedRead()
+{
+    const std::string path = root + "\\locked";
+    save(path, "DATAHOST", 8);
+    const Bytes file = lookup("locked");
+    HANDLE host = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(host != INVALID_HANDLE_VALUE);
+    OVERLAPPED range = {};
+    range.Offset = 4;
+    CHECK(LockFileEx(host, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 4, 0, &range));
+
+    auto read = [&](unsigned offset, unsigned count, unsigned status) {
+        Bytes args = file;
+        word(args, 0); word(args, offset); word(args, count);
+        const auto reply = request(6, args, status);
+        const size_t pos = 8 + (get(reply, 4) ? 84 : 0);
+        CHECK(reply.size() >= pos);
+        return Bytes(reply.begin() + pos, reply.end());
+    };
+    CHECK(read(4, 4, 5).empty()); // NFS3ERR_IO, no success body
+    CHECK(read(0, 8, 5).empty());
+    // Reading the unlocked prefix must not probe the next, locked byte for EOF.
+    const auto prefix = read(0, 4, 0);
+    CHECK(prefix.size() == 16 && get(prefix, 0) == 4 && get(prefix, 4) == 0 &&
+          get(prefix, 8) == 4 && !memcmp(prefix.data() + 12, "DATA", 4));
+    CHECK(UnlockFileEx(host, 0, 4, 0, &range) && CloseHandle(host));
+    const auto tail = read(4, 8, 0);
+    CHECK(tail.size() == 16 && get(tail, 0) == 4 && get(tail, 4) == 1 &&
+          get(tail, 8) == 4 && !memcmp(tail.data() + 12, "HOST", 4));
+    CHECK(get(read(0, 0, 0), 4) == 0 && get(read(8, 0, 0), 4) == 1);
+    CHECK(get(read(9, 4, 0), 4) == 1);
+    request(12, entry("locked"), 0);
+    puts("PASS READ: locked range, adjacent prefix, short read, zero count and EOF");
+}
+
 static void checkSharedWrites()
 {
     const std::string path = root + "\\shared";
@@ -221,6 +258,11 @@ static void checkSharedWrites()
     HANDLE host = CreateFileA(path.c_str(), GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(host != INVALID_HANDLE_VALUE);
+    const auto opened = create("shared", 0, 0);
+    CHECK(get(opened, 4) == 1 && opened.size() >= 8 + file.size() &&
+          !memcmp(opened.data() + 8, file.data(), file.size()));
+    create("shared", 0, 13, 0, true); // explicit truncation still requires exclusive write access
+    CHECK(contents(path) == "----HOST");
     const unsigned before = flushes;
     const auto verifier = writeData(file, 2, 0);
     CHECK(flushes == before + 1 && commit(file, 0) == verifier);
@@ -234,21 +276,22 @@ static void checkSharedWrites()
     CHECK(CloseHandle(host));
 
     fault = OpenHostWriter;
-    CHECK(writeData(file, 0, 0) == verifier);
+    CHECK(writeData(file, 0, 0, 4, 2, "NEXT") == verifier);
     fault = None;
-    CHECK(contents(path) == "DATAHOSTTAIL");
+    CHECK(contents(path) == "DANEXTSTTAIL");
 
     // A real sharing denial must still reach the client without changing data.
     save(path, "KEEP", 4);
     host = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(host != INVALID_HANDLE_VALUE);
     const unsigned completed = flushes;
+    create("shared", 0, 13);
     writeData(file, 2, 13);
     CHECK(flushes == completed && CloseHandle(host));
     CHECK(contents(path) == "KEEP");
     CHECK(writeData(file, 2, 0) == verifier && contents(path) == "DATA");
     request(12, entry("shared"), 0);
-    puts("PASS shared WRITE in both open orders, READ, GETATTR and explicit write denial");
+    puts("PASS shared WRITE in both open orders, UNCHECKED CREATE, READ, GETATTR and explicit write denial");
 }
 
 static void checkLink(const Bytes &link, const std::string &name)
@@ -450,6 +493,7 @@ int main(int argc, char **argv)
         request(12, entry("optional"), 0);
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
+    checkLockedRead();
     checkSharedWrites();
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
