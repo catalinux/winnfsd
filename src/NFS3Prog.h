@@ -227,6 +227,7 @@ typedef struct _REPARSE_DATA_BUFFER {
 } REPARSE_DATA_BUFFER, *PREPARSE_DATA_BUFFER;
 
 struct FileIdentityCheck;
+struct NfsMetadata;
 
 class CNFS3Prog : public CRPCProg
 {
@@ -303,6 +304,12 @@ class CNFS3Prog : public CRPCProg
 
     bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath);
+    nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath,
+                           diropargs3 &request, NfsMetadata &directory);
+    nfsstat3 RequestAttributes(const nfs_fh3 &object, fattr3 &attrs);
+    void FillOpenAttributes(NfsMetadata &entry, const nfs_fh3 &object, fattr3 &attrs);
+    void FillAttributes(fattr3 *dest, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs,
+                        const char *path, const nfs_fh3 *expected);
     nfsstat3 WriteDirectoryFailure(nfsstat3 status);
     nfsstat3 ReadDirectoryEntries(bool plus);
     nfsstat3 CheckFile(const char *fullPath);

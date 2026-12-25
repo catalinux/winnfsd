@@ -34,9 +34,13 @@ static CFileTree g_FileTree;
 static std::mutex g_exportRootsMutex;
 static std::vector<std::string> g_exportRoots;
 
-bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
+void CloseNfsFile::operator()(void *file) const
 {
-    BY_HANDLE_FILE_INFORMATION info;
+    CloseHandle(file);
+}
+
+static bool ReadIdentity(HANDLE handle, FileIdentity &item, BY_HANDLE_FILE_INFORMATION &info)
+{
     if (!GetFileInformationByHandle(handle, &info)) return false;
     item.volumeSerial = info.dwVolumeSerialNumber;
     item.fileIndexHigh = info.nFileIndexHigh;
@@ -46,15 +50,27 @@ bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
     return true;
 }
 
-static bool ReadFileIdentity(const char *path, FileIdentity &item)
+bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    return ReadIdentity(handle, item, info);
+}
+
+static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE_INFORMATION &info)
 {
     HANDLE handle = CreateFileA(path, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return false;
-    bool ok = ReadHandleIdentity(handle, item);
-    CloseHandle(handle);
-    return ok;
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    NfsFile file(handle);
+    if (!ReadIdentity(handle, item, info)) return {};
+    return file;
+}
+
+static bool ReadFileIdentity(const char *path, FileIdentity &item)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    return static_cast<bool>(OpenIdentity(path, item, info));
 }
 
 static bool SameFileIdentity(const FileIdentity &a, const FileIdentity &b)
@@ -78,6 +94,17 @@ static bool IsPathUnder(const std::string &root, const std::string &path)
         (path.size() == root.size() || EndsInPathSeparator(root) || path[root.size()] == '\\');
 }
 
+static bool ResolveOpenPath(HANDLE handle, std::string &resolved, DWORD &error)
+{
+    static thread_local char buffer[32768];
+    DWORD length = GetFinalPathNameByHandleA(handle, buffer, sizeof(buffer), FILE_NAME_NORMALIZED);
+    error = length ? ERROR_SUCCESS : GetLastError();
+    if (!length || length >= sizeof(buffer)) return false;
+    resolved.assign(buffer, length);
+    while (resolved.size() > 7 && EndsInPathSeparator(resolved)) resolved.pop_back();
+    return true;
+}
+
 static bool ResolveExistingPath(const std::string &path, std::string &resolved, DWORD &error,
                                 DWORD flags = 0)
 {
@@ -85,14 +112,32 @@ static bool ResolveExistingPath(const std::string &path, std::string &resolved, 
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | flags, NULL);
     if (handle == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
-    std::vector<char> buffer(32768);
-    DWORD length = GetFinalPathNameByHandleA(handle, &buffer[0], (DWORD)buffer.size(), FILE_NAME_NORMALIZED);
-    error = length ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(handle);
-    if (!length || length >= buffer.size()) return false;
-    resolved.assign(&buffer[0], length);
-    while (resolved.size() > 7 && EndsInPathSeparator(resolved)) resolved.pop_back();
-    return true;
+    NfsFile file(handle);
+    return ResolveOpenPath(handle, resolved, error);
+}
+
+static std::string ExportRootFor(const std::string &requested)
+{
+    std::string root;
+    std::lock_guard<std::mutex> lock(g_exportRootsMutex);
+    for (const auto &candidate : g_exportRoots)
+        if (IsPathUnder(candidate, requested) && candidate.size() > root.size()) root = candidate;
+    return root;
+}
+
+static bool IsOpenPathAllowed(HANDLE file, const std::string &requested)
+{
+    const auto root = ExportRootFor(requested);
+    std::string resolved;
+    DWORD error;
+    return !root.empty() && ResolveOpenPath(file, resolved, error) && IsPathUnder(root, resolved);
+}
+
+static bool IsEntryAllowed(HANDLE file, const std::string &path, DWORD attributes)
+{
+    // The metadata handle names the link itself. Also check its target.
+    return IsOpenPathAllowed(file, path) &&
+        (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT) || IsNfsPathAllowed(path.c_str()));
 }
 
 void RegisterNfsExportRoot(const char *path)
@@ -106,12 +151,8 @@ void RegisterNfsExportRoot(const char *path)
 bool IsNfsPathAllowed(const char *path, bool allowMissing)
 {
     if (!path || !*path) return false;
-    std::string requested(path), root;
-    {
-        std::lock_guard<std::mutex> lock(g_exportRootsMutex);
-        for (const auto &candidate : g_exportRoots)
-            if (IsPathUnder(candidate, requested) && candidate.size() > root.size()) root = candidate;
-    }
+    std::string requested(path);
+    const auto root = ExportRootFor(requested);
     if (root.empty()) return false;
     DWORD error = ERROR_SUCCESS;
     std::string resolved;
@@ -150,7 +191,7 @@ unsigned long CFileTable::GetIDByPath(const char *path)
     return id;
 }
 
-unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *check)
+unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *check, NfsMetadata *opened)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	if (!path) return NULL;
@@ -160,7 +201,9 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
     extern bool NfsTestFailCreateLookup();
     if (check && NfsTestFailCreateLookup()) return NULL;
 #endif
-	if (!ReadFileIdentity(path, identity)) return NULL;
+    NfsMetadata entry;
+    entry.file = OpenIdentity(path, identity, entry.info);
+    if (!entry || (opened && !IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes))) return NULL;
     if (check && !SameFileIdentity(check->expected, identity)) {
         check->changed = true;
         return NULL;
@@ -178,34 +221,32 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
         node->data.identity = identity;
     }
 
+    if (opened) *opened = std::move(entry);
 	static thread_local unsigned char snapshot[NFS3_FHSIZE];
 	memcpy(snapshot, node->data.handle, sizeof(snapshot));
 	return snapshot;
 }
 
-bool CFileTable::GetPathByHandle(unsigned char *handle, std::string &path)
+NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, bool checkExport)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
-	if (!handle) return false;
-	unsigned int id;
-	tree_node_<FILE_ITEM>* node;
-
-	memcpy(&id, handle, sizeof(id));
-
-	node = GetItemByID(id);
-	if (node && memcmp(handle, node->data.handle, NFS3_FHSIZE) == 0) {
-		path.clear();
-		g_FileTree.GetNodeFullPath(node, path);
-		FileIdentity identity = {};
-		if (!ReadFileIdentity(path.c_str(), identity)) return false;
-		if (!SameFileIdentity(node->data.identity, identity)) {
-			RemoveItem(path.c_str());
-			return false;
-		}
-        return true;
-	} else {
-		return false;
-	}
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!handle) return {};
+    unsigned int id;
+    memcpy(&id, handle, sizeof(id));
+    auto *node = GetItemByID(id);
+    if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0) return {};
+    path.clear();
+    g_FileTree.GetNodeFullPath(node, path);
+    FileIdentity identity;
+    NfsMetadata entry;
+    entry.file = OpenIdentity(path.c_str(), identity, entry.info);
+    if (!entry) return {};
+    if (!SameFileIdentity(node->data.identity, identity)) {
+        RemoveItem(path.c_str());
+        return {};
+    }
+    if (checkExport && !IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes)) return {};
+    return entry;
 }
 
 bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle)
@@ -219,18 +260,9 @@ bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle)
     if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0 ||
         !ReadHandleIdentity(reinterpret_cast<HANDLE>(nativeHandle), identity) ||
         !SameFileIdentity(node->data.identity, identity)) return false;
-    std::vector<char> buffer(32768);
-    DWORD length = GetFinalPathNameByHandleA(reinterpret_cast<HANDLE>(nativeHandle),
-        &buffer[0], (DWORD)buffer.size(), FILE_NAME_NORMALIZED);
-    if (!length || length >= buffer.size()) return false;
-    std::string resolved(&buffer[0], length);
     std::string requested;
     g_FileTree.GetNodeFullPath(node, requested);
-    std::string selectedRoot;
-    std::lock_guard<std::mutex> rootsLock(g_exportRootsMutex);
-    for (const auto &root : g_exportRoots)
-        if (IsPathUnder(root, requested) && root.size() > selectedRoot.size()) selectedRoot = root;
-    return !selectedRoot.empty() && IsPathUnder(selectedRoot, resolved);
+    return IsOpenPathAllowed(reinterpret_cast<HANDLE>(nativeHandle), requested);
 }
 
 tree_node_<FILE_ITEM>* CFileTable::AddItem(const char *path)
@@ -306,7 +338,21 @@ unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check)
 
 bool GetFilePath(unsigned char *handle, std::string &filePath)
 {
-    return g_FileTable.GetPathByHandle(handle, filePath);
+    return static_cast<bool>(g_FileTable.OpenByHandle(handle, filePath, false));
+}
+
+NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path)
+{
+    return g_FileTable.OpenByHandle(handle, path, true);
+}
+
+NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle)
+{
+    NfsMetadata entry;
+    auto *snapshot = g_FileTable.GetHandleByPath(path, nullptr, &entry);
+    if (!snapshot) return {};
+    memcpy(handle, snapshot, NFS3_FHSIZE);
+    return entry;
 }
 
 bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle)

@@ -109,10 +109,21 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     checked = CreateEvent(NULL, TRUE, FALSE, NULL);
     replaced = CreateEvent(NULL, TRUE, FALSE, NULL);
     bool replacedOk = false;
+    constexpr unsigned lookupTime = 1700000000;
     std::thread worker([&]() {
         if (WaitForSingleObject(checked, 5000) == WAIT_OBJECT_0)
             replacedOk = MoveFileA(file.c_str(), old.c_str()) &&
                 (procedure == 3 || (junction ? MoveFileA(prepared.c_str(), file.c_str()) : writeFile(file, "replacement")));
+        if (procedure == 3 && replacedOk) {
+            // Make the directory change observable even on a coarse clock.
+            HANDLE parent = CreateFileA(root.c_str(), FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            const ULONGLONG ticks = 116444736000000000ULL + lookupTime * 10000000ULL;
+            const FILETIME stamp = {static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+            replacedOk = parent != INVALID_HANDLE_VALUE && SetFileTime(parent, NULL, NULL, &stamp);
+            if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);
+        }
         SetEvent(replaced);
     });
     CNFS3Prog program;
@@ -124,6 +135,12 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     const unsigned int expected = procedure == 3 ? 5 : 70; // IO for missing LOOKUP result, STALE for existing handles
     bool rejected = stream.GetOutputSize() >= 4 && output[0] == 0 && output[1] == 0 &&
         output[2] == 0 && output[3] == expected;
+    if (procedure == 3) {
+        unsigned char expectedTime[4];
+        put32(expectedTime, lookupTime);
+        rejected = rejected && stream.GetOutputSize() == 92 && output[7] == 1 &&
+                   memcmp(output + 76, expectedTime, sizeof(expectedTime)) == 0;
+    }
     // Neither the replacement's attributes nor the old WCC may be sent on STALE.
     if (procedure == 2 || procedure == 6 || procedure == 7 || procedure == 21) {
         const unsigned int replySize = procedure == 6 ? 8 : 12;

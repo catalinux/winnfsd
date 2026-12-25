@@ -5,8 +5,10 @@
 #include <vector>
 
 #include "tree.hh"
+#include <memory>
 #include <mutex>
 #include <stdint.h>
+#include <windows.h>
 
 struct FileIdentity
 {
@@ -29,12 +31,24 @@ typedef struct
     FileIdentity identity;
 } FILE_ITEM;
 
+struct CloseNfsFile {
+    void operator()(void *file) const;
+};
+using NfsFile = std::unique_ptr<void, CloseNfsFile>;
+
+// Keep the identity check and the attributes it read together for one request.
+struct NfsMetadata {
+    NfsFile file;
+    BY_HANDLE_FILE_INFORMATION info = {};
+    explicit operator bool() const { return static_cast<bool>(file); }
+};
+
 class CFileTable
 {
     public:
     unsigned long GetIDByPath(const char *path);
-    unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr);
-    bool GetPathByHandle(unsigned char *handle, std::string &path);
+    unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr, NfsMetadata *opened = nullptr);
+    NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, bool checkExport);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
 	void RenameFile(const char *pathFrom, const char *pathTo);
@@ -57,6 +71,8 @@ extern unsigned long GetFileID(const char *path);
 bool ReadHandleIdentity(void *handle, FileIdentity &identity);
 extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check = nullptr);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
+NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path);
+NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle);
 extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
 extern void RegisterNfsExportRoot(const char *path);
 extern bool IsNfsPathAllowed(const char *path, bool allowMissing = false);

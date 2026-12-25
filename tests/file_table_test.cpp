@@ -57,6 +57,19 @@ int main() {
     CloseHandle(file);
     unsigned char oldHandle[64], newHandle[64];
     if (!copyHandle(original.c_str(), oldHandle)) return 11;
+
+    // A cross-directory move preserves the handle and frees the old name.
+    const std::string nested = child + "\\original";
+    if (!copyHandle(child.c_str(), b) || RenameDirectory(original.c_str(), nested.c_str()) != ERROR_SUCCESS ||
+        !copyHandle(nested.c_str(), newHandle) || memcmp(oldHandle, newHandle, sizeof(oldHandle))) return 24;
+    file = CreateFileA(original.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 25;
+    CloseHandle(file);
+    if (!copyHandle(original.c_str(), newHandle) || !memcmp(oldHandle, newHandle, sizeof(oldHandle)) ||
+        !GetFilePath(oldHandle, path) || path != nested) return 26;
+    if (RenameDirectory(nested.c_str(), original.c_str()) != ERROR_SUCCESS || GetFilePath(newHandle, path) ||
+        !GetFilePath(oldHandle, path) || path != original) return 27;
+
     HANDLE opened = CreateFileA(original.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (opened == INVALID_HANDLE_VALUE || !IsExpectedOpenFile(oldHandle, (intptr_t)opened)) return 20;

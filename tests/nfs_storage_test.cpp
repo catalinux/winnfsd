@@ -233,6 +233,67 @@ static void setModificationTime(const std::string &path, unsigned seconds, unsig
     CHECK(SetFileTime(file, NULL, NULL, &time) && CloseHandle(file));
 }
 
+static bool resizeDuringRequest;
+
+void NfsTestBeforeAttributes()
+{
+    if (!resizeDuringRequest) return;
+    resizeDuringRequest = false;
+    const auto path = root + "\\metadata";
+    save(path, "RESIZED", 7);
+    setModificationTime(path, 1700000000, 876543200);
+    setModificationTime(root, 1700000001, 123456700);
+}
+
+static void checkMetadata()
+{
+    const auto path = root + "\\metadata";
+    save(path, "DATA", 4);
+    const auto file = lookup("metadata");
+    unsigned id;
+    memcpy(&id, file.data() + 4, sizeof(id)); // The opaque handle stores a native slot.
+    Bytes access = file;
+    word(access, 1);
+    const auto attrs = request(1, file, 0);
+    CHECK(get(attrs, 28) == 4 && get(attrs, 60) == id);
+    save(path, "CHANGED", 7);
+    const auto updated = request(1, file, 0);
+    CHECK(get(updated, 28) == 7 && get(updated, 60) == id);
+    const auto result = request(3, entry("metadata"), 0);
+    const size_t object = 4 + file.size();
+    CHECK(get(result, object) == 1 && get(result, object + 28) == 7 && get(result, object + 60) == id);
+    CHECK(get(result, object + 88) == 1 && get(result, object + 92) == 2); // Parent directory.
+    const auto reply = request(4, access, 0);
+    CHECK(get(reply, 4) == 1 && get(reply, 32) == 7 && get(reply, 64) == id);
+    CHECK(get(reply, 92) == 1);
+
+    // Resize after opening the file, with both mtimes in the same second.
+    for (unsigned procedure : {1u, 4u, 3u}) {
+        save(path, "DATA", 4);
+        setModificationTime(path, 1700000000, 123456700);
+        setModificationTime(root, 1700000001, 0);
+        resizeDuringRequest = true;
+        const auto raced = request(procedure, procedure == 1 ? file : procedure == 4 ? access : entry("metadata"), 0);
+        const size_t offset = procedure == 1 ? 0 : procedure == 4 ? 4 : object;
+        CHECK(!resizeDuringRequest && get(raced, offset + 28) == 7);
+        CHECK(get(raced, offset + 72) == 1700000000 && get(raced, offset + 76) == 876543200);
+        CHECK(get(raced, offset + 80) != 1700000000);
+        if (procedure == 3) {
+            const size_t parent = object + 88;
+            CHECK(get(raced, parent) == 1 && get(raced, parent + 76) == 123456700);
+        }
+    }
+
+    const auto moved = path + "-old";
+    CHECK(MoveFileA(path.c_str(), moved.c_str()));
+    save(path, "NEW", 3);
+    CHECK(request(1, file, 70).size() == 4);
+    CHECK(get(request(4, access, 70), 4) == 0);
+    CHECK(lookup("metadata") != file);
+    CHECK(DeleteFileA(path.c_str()) && DeleteFileA(moved.c_str()));
+    puts("PASS GETATTR and ACCESS: live size, consistent fileid and stale replacement");
+}
+
 static void checkTimestampPrecision()
 {
     constexpr unsigned second = 1700000000;
@@ -678,6 +739,7 @@ int main(int argc, char **argv)
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
     checkLockedRead();
+    checkMetadata();
     checkTimestampPrecision();
     checkGuardedSetattr();
     checkDirectoryWindows();
