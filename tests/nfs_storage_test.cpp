@@ -11,6 +11,10 @@
 #include <process.h>
 #include <string>
 #include <vector>
+#ifdef WINNFSD_RPC_TEST
+#include "../src/RPCServer.h"
+#include <thread>
+#endif
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "storage test line %d failed: %s (Windows %lu)\n", __LINE__, #expr, GetLastError()); \
@@ -25,12 +29,21 @@ static unsigned directoryScans;
 enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
 static Fault fault;
 
-enum class MoveFault { None, DenyOnce, ReplaceTarget };
+enum class MoveFault { None, DenyOnce, ReplaceTarget, ChangeCreationTime };
 static MoveFault moveFault;
 
 BOOL NfsTestMoveFileEx(const char *from, const char *to, DWORD flags)
 {
     if (moveFault == MoveFault::None) return MoveFileExA(from, to, flags);
+    if (moveFault == MoveFault::ChangeCreationTime) {
+        moveFault = MoveFault::None;
+        if (!MoveFileExA(from, to, flags)) return FALSE;
+        HANDLE file = CreateFileA(to, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, 0, NULL);
+        const FILETIME creation = {12345678, 31000000};
+        CHECK(file != INVALID_HANDLE_VALUE && SetFileTime(file, &creation, NULL, NULL) && CloseHandle(file));
+        return TRUE;
+    }
     if (moveFault == MoveFault::ReplaceTarget) {
         CHECK(MoveFileA(to, (root + "\\saved").c_str()));
         CHECK(CopyFileA((root + "\\saved").c_str(), to, TRUE));
@@ -193,6 +206,15 @@ static std::string contents(const std::string &path)
 
 static void checkCaseRename(const Bytes &original)
 {
+    // UNCHECKED opens an existing entry even when its spelling differs.
+    const auto reopened = create("FIRST", 0, 0);
+    CHECK(get(reopened, 4) == 1 && reopened.size() >= 8 + original.size());
+    const Bytes reopenedHandle(reopened.begin() + 8, reopened.begin() + 8 + original.size());
+    moveFault = MoveFault::ChangeCreationTime;
+    renameEntry("FIRST", "temporary", 0);
+    request(1, reopenedHandle, 0);
+    CHECK(reopenedHandle == original);
+    renameEntry("temporary", "first", 0);
     renameEntry("first", "First", 0);
     Bytes lookup = directory;
     blob(lookup, "First", 5);
@@ -252,6 +274,74 @@ static Bytes lookup(const char *name)
     CHECK(get(reply, 4) == NFS3_FHSIZE && reply.size() >= 8 + NFS3_FHSIZE);
     return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
 }
+
+#ifdef WINNFSD_RPC_TEST
+static HANDLE retryStarted, otherFinished;
+static bool overlapped;
+
+void NfsTestRetryDelay(unsigned delay)
+{
+    CHECK(delay == 1 && SetEvent(retryStarted));
+    overlapped = WaitForSingleObject(otherFinished, 5000) == WAIT_OBJECT_0;
+}
+
+class TestServer : public CRPCServer {
+public:
+    void call(unsigned procedure, const Bytes &args, unsigned status) {
+        Bytes input;
+        const unsigned xid = 100 + procedure;
+        for (unsigned value : {xid, 0u, 2u, 100003u, 3u, procedure, 0u, 0u, 0u, 0u})
+            word(input, value);
+        input.insert(input.end(), args.begin(), args.end());
+        CSocketStream stream;
+        memcpy(stream.GetInput(), input.data(), input.size());
+        stream.SetInputSize((unsigned)input.size());
+        char host[] = "127.0.0.1";
+        CHECK(Process(SOCK_DGRAM, &stream, &stream, host) == PRC_OK);
+        const Bytes reply(stream.GetOutput(), stream.GetOutput() + stream.GetOutputSize());
+        CHECK(get(reply, 0) == xid && get(reply, 20) == 0 && get(reply, 24) == status);
+        if (procedure == 1) CHECK(reply.size() == 112 && get(reply, 28) == 2);
+    }
+};
+
+static void checkRenameRetry(bool invalidateParent)
+{
+    TestServer server;
+    server.Set(100003, &program);
+    auto parent = root + "\\retry";
+    CHECK(CreateDirectoryA(parent.c_str(), NULL));
+    const auto parentHandle = handle(parent);
+    const auto src = parent + "\\retry-from", dst = parent + "\\retry-to";
+    save(src, "A", 1);
+    save(dst, "B", 1);
+    Bytes args;
+    for (auto name : {"retry-from", "retry-to"}) {
+        args.insert(args.end(), parentHandle.begin(), parentHandle.end());
+        blob(args, name, (unsigned)strlen(name));
+    }
+    retryStarted = CreateEvent(NULL, TRUE, FALSE, NULL);
+    otherFinished = CreateEvent(NULL, TRUE, FALSE, NULL);
+    CHECK(retryStarted && otherFinished);
+    moveFault = MoveFault::DenyOnce;
+    overlapped = false;
+    std::thread rename([&] { server.call(14, args, invalidateParent ? 13 : 0); });
+    const bool waiting = WaitForSingleObject(retryStarted, 5000) == WAIT_OBJECT_0;
+    if (waiting) server.call(1, directory, 0);
+    if (waiting && invalidateParent) {
+        // The names and file indexes still match, but the original parent
+        // handle no longer authorizes resuming this operation.
+        extern void RemovePathFromFileTable(char *);
+        RemovePathFromFileTable(&parent[0]);
+    }
+    SetEvent(otherFinished);
+    rename.join();
+    CloseHandle(retryStarted);
+    CloseHandle(otherFinished);
+    CHECK(waiting && overlapped && contents(dst) == (invalidateParent ? "B" : "A"));
+    if (invalidateParent) CHECK(contents(src) == "A" && DeleteFileA(src.c_str()));
+    CHECK(DeleteFileA(dst.c_str()) && RemoveFolder(parent.c_str()) == 0);
+}
+#endif
 
 static void checkCrossExportRename()
 {
@@ -804,6 +894,11 @@ int main(int argc, char **argv)
     puts("PASS EXCLUSIVE: process exits before write/publication, retry and competing creator");
 
     checkCrossExportRename();
+#ifdef WINNFSD_RPC_TEST
+    checkRenameRetry(false);
+    checkRenameRetry(true);
+    puts("PASS RPC GETATTR during RENAME retry, independent replies and stale parent rejection");
+#endif
     checkCaseRename(original);
     renameEntry("first", "first", 0);
     CHECK(CreateHardLinkA(link.c_str(), first.c_str(), NULL));

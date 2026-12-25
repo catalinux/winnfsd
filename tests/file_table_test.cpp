@@ -51,7 +51,11 @@ int main() {
         !GetFilePath(deepHandle, path) || path != deep) return 28;
     const auto dest = root + "\\uncached", sub = dest + "\\sub", renamed = sub + "\\renamed";
     if (!CreateDirectoryA(dest.c_str(), NULL) || !CreateDirectoryA(sub.c_str(), NULL)) return 30;
-    if (RenameDirectory(leaf.c_str(), renamed.c_str()) != ERROR_SUCCESS) return 31;
+    const auto moveError = RenameDirectory(leaf.c_str(), renamed.c_str());
+    if (moveError != ERROR_SUCCESS) {
+        fprintf(stderr, "Move to uncached parent failed with Windows error %lu\n", moveError);
+        return 31;
+    }
     if (!GetFilePath(deepHandle, path) || path != renamed + "\\deep") return 32;
     if (!copyHandle(renamed.c_str(), repeated) || memcmp(c, repeated, sizeof(c))) return 33;
     if (RenameDirectory(renamed.c_str(), leaf.c_str()) != ERROR_SUCCESS) return 34;

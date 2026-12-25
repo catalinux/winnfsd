@@ -2,6 +2,7 @@
 #define _FILETABLE_H_
 
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "tree.hh"
@@ -50,8 +51,9 @@ class CFileTable
     NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, bool checkExport);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
-    bool EnsureRenameParent(const char *path);
-	void RenameFile(const char *pathFrom, const char *pathTo);
+    unsigned char *Mount(const char *path);
+    bool EnsureParents(const char *path);
+    void RenameFile(const char *pathFrom, const char *pathTo, const FileIdentity &source);
 
     private:
     // The slot index belongs to the opaque handle, not the NFS fileid. Deleted slots must never be reused.
@@ -72,13 +74,15 @@ uint64_t GetFileID(const BY_HANDLE_FILE_INFORMATION &info);
 uint64_t GetFileID(const char *path);
 bool ReadHandleIdentity(void *handle, FileIdentity &identity);
 extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check = nullptr);
+unsigned char *GetMountHandle(const char *path);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
 NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path);
 NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle);
 extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
 extern void RegisterNfsExportRoot(const char *path);
 extern bool IsNfsPathAllowed(const char *path, bool allowMissing = false);
-extern unsigned long RenameDirectory(const char *pathFrom, const char *pathTo);
+unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
+                              const std::function<bool(unsigned)> &wait = {});
 extern int RemoveFolder(const char *path);
 extern bool RemoveFile(const char *path);
 #endif

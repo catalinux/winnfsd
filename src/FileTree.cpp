@@ -107,9 +107,16 @@ void CFileTree::RemoveItem(const char *absolutePath)
 	DisplayTree(topNode.node, 0);
 }
 
-void CFileTree::RenameItem(const char *absolutePathFrom, const char *absolutePathTo)
+std::vector<FileNode*> CFileTree::RootsUnder(const std::string &parent)
 {
-	tree_node_<FILE_ITEM>* node = findNodeFromRootWithPath(absolutePathFrom);
+	std::vector<FileNode*> roots;
+	for (tree<FILE_ITEM>::sibling_iterator it = filesTree.begin(); it != filesTree.end(); ++it)
+		if (IsChildPath(it->path, parent)) roots.push_back(it.node);
+	return roots;
+}
+
+void CFileTree::RenameItem(FileNode* node, const char *absolutePathTo)
+{
 	tree_node_<FILE_ITEM>* parentNode = findParentNodeFromRootForPath(absolutePathTo);
 
 	if (parentNode != NULL && node != NULL) {

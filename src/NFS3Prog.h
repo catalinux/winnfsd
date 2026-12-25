@@ -290,6 +290,7 @@ class CNFS3Prog : public CRPCProg
     void Write(wcc_attr *pAttr);
 
     private:
+    int ProcessRequest(IInputStream *input, IOutputStream *output, ProcessParam *param);
     int m_nResult;
 
     struct DirectoryWindow {

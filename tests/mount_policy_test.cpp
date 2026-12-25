@@ -6,7 +6,8 @@
 #include <string>
 #include <stdlib.h>
 
-static bool mountPath(CMountProg &program, const char *path, bool expected, std::string *resolved = NULL)
+static bool mountPath(CMountProg &program, const char *path, bool expected, std::string *resolved = NULL,
+                      unsigned char *handle = NULL)
 {
     CSocketStream stream;
     unsigned int length = (unsigned int)strlen(path);
@@ -27,13 +28,47 @@ static bool mountPath(CMountProg &program, const char *path, bool expected, std:
             (unsigned long)((output[0] << 24) | (output[1] << 16) | (output[2] << 8) | output[3]));
         return false;
     }
-    if (ok && resolved) {
+    if (ok && (resolved || handle)) {
         if (stream.GetOutputSize() < 8 + NFS3_FHSIZE) return false;
+        if (handle) memcpy(handle, output + 8, NFS3_FHSIZE);
+        if (!resolved) return true;
         bool found = GetFilePath(const_cast<unsigned char *>(output + 8), *resolved);
         if (!found) printf("mount %s: returned handle did not resolve\n", path);
         return found;
     }
     return true;
+}
+
+static bool checkMountOrder(CMountProg &program, const std::string &root, const char *alias,
+                            bool parentFirst, bool separateExport = false)
+{
+    const std::string name = parentFirst ? "early" : "late";
+    const auto child = root + "\\" + name;
+    const auto leaf = child + "\\leaf";
+    const auto mount = std::string(alias) + "/" + name;
+    if (!CreateDirectoryA(child.c_str(), NULL) || !CreateDirectoryA(leaf.c_str(), NULL)) return false;
+    unsigned char before[NFS3_FHSIZE], after[NFS3_FHSIZE], descendant[NFS3_FHSIZE];
+    std::string parent, path;
+    if (parentFirst && !mountPath(program, alias, true, &parent)) return false;
+    if (separateExport) program.Export(child.c_str(), "/standalone");
+    const auto initialMount = separateExport ? std::string("/standalone") : mount;
+    if (!mountPath(program, initialMount.c_str(), true, nullptr, before) ||
+        !mountPath(program, (initialMount + "/leaf").c_str(), true, nullptr, descendant) ||
+        !mountPath(program, alias, true, &parent) ||
+        !mountPath(program, mount.c_str(), true, nullptr, after)) return false;
+    if (memcmp(before, after, sizeof(before))) {
+        fprintf(stderr, "MOUNT returned a second handle for %s\n", mount.c_str());
+        return false;
+    }
+    const auto moved = parent + "\\moved";
+    const DWORD error = RenameDirectory((parent + "\\" + name).c_str(), moved.c_str());
+    if (error) {
+        fprintf(stderr, "MOUNT subtree rename failed with Windows error %lu\n", error);
+        return false;
+    }
+    if (!GetFilePath(before, path) || path != moved ||
+        !GetFilePath(descendant, path) || path != moved + "\\leaf") return false;
+    return RemoveFolder((moved + "\\leaf").c_str()) == 0 && RemoveFolder(moved.c_str()) == 0;
 }
 
 int main()
@@ -53,7 +88,10 @@ int main()
     free(driveRoot); free(unc); free(extendedUnc);
     if (!formatsOk) return 4;
     program.Export(first.c_str(), "/alpha");
+    if (!checkMountOrder(program, first, "/alpha", false)) return 6;
+    if (!checkMountOrder(program, first, "/alpha", true)) return 7;
     program.Export(second.c_str(), "/alpha/nested");
+    if (!checkMountOrder(program, second, "/alpha/nested", false, true)) return 8;
     std::string localRoot(cwd, 2);
     localRoot += "/";
     program.Export(localRoot.c_str(), "/drive-root");

@@ -74,11 +74,16 @@ static bool ReadFileIdentity(const char *path, FileIdentity &item)
     return static_cast<bool>(OpenIdentity(path, item, info));
 }
 
-static bool SameFileIdentity(const FileIdentity &a, const FileIdentity &b)
+static bool SameFileIndex(const FileIdentity &a, const FileIdentity &b)
 {
     return a.volumeSerial == b.volumeSerial && a.fileIndexHigh == b.fileIndexHigh &&
-        a.fileIndexLow == b.fileIndexLow && a.creationTimeHigh == b.creationTimeHigh &&
-        a.creationTimeLow == b.creationTimeLow;
+        a.fileIndexLow == b.fileIndexLow;
+}
+
+static bool SameFileIdentity(const FileIdentity &a, const FileIdentity &b)
+{
+    return SameFileIndex(a, b) && a.creationTimeHigh == b.creationTimeHigh &&
+           a.creationTimeLow == b.creationTimeLow;
 }
 
 std::string JoinNfsPath(const std::string &directory, const std::string &child)
@@ -117,12 +122,17 @@ static bool ResolveExistingPath(const std::string &path, std::string &resolved, 
     return ResolveOpenPath(handle, resolved, error);
 }
 
-static std::string ExportRootFor(const std::string &requested)
+enum class RootSelection { Innermost, Outermost };
+
+static std::string ExportRootFor(const std::string &requested, RootSelection selection = RootSelection::Innermost)
 {
     std::string root;
     std::lock_guard<std::mutex> lock(g_exportRootsMutex);
-    for (const auto &candidate : g_exportRoots)
-        if (IsPathUnder(candidate, requested) && candidate.size() > root.size()) root = candidate;
+    for (const auto &candidate : g_exportRoots) {
+        if (!IsPathUnder(candidate, requested)) continue;
+        if (root.empty() || (selection == RootSelection::Innermost
+            ? candidate.size() > root.size() : candidate.size() < root.size())) root = candidate;
+    }
     return root;
 }
 
@@ -291,11 +301,32 @@ bool CFileTable::RemoveItem(const char *path)
     return true;
 }
 
-bool CFileTable::EnsureRenameParent(const char *path)
+unsigned char *CFileTable::Mount(const char *path)
 {
-    // RPC callers normally supplied a cached directory handle. Direct callers
-    // may move into a directory that has never been looked up.
-    const auto root = ExportRootFor(path);
+    if (!path) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    // Separate aliases can expose a subtree before a wider root is mounted.
+    // Reattach the existing nodes, retaining their slots and descendants.
+    const auto root = ExportRootFor(path, RootSelection::Outermost);
+    if (root.empty()) return nullptr;
+    auto *rootHandle = GetHandleByPath(root.c_str());
+    if (!rootHandle) return nullptr;
+    const auto nestedRoots = g_FileTree.RootsUnder(root);
+    if (nestedRoots.empty() && root == path) return rootHandle;
+    for (auto *node : nestedRoots) {
+        const std::string nested(node->data.path);
+        if (!EnsureParents(nested.c_str())) continue;
+        g_FileTree.RenameItem(node, nested.c_str());
+    }
+    if (!EnsureParents(path)) return nullptr;
+    return GetHandleByPath(path);
+}
+
+bool CFileTable::EnsureParents(const char *path)
+{
+    // A subdirectory MOUNT or a direct rename may precede the parent's
+    // first LOOKUP. Build the chain from the export root down.
+    const auto root = ExportRootFor(path, RootSelection::Outermost);
     if (root.empty()) return true;
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     std::vector<std::string> missing;
@@ -312,11 +343,21 @@ bool CFileTable::EnsureRenameParent(const char *path)
     return true;
 }
 
-void CFileTable::RenameFile(const char *pathFrom, const char* pathTo)
+void CFileTable::RenameFile(const char *pathFrom, const char *pathTo, const FileIdentity &source)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
-	if (!pathFrom || !pathTo) return;
-	g_FileTree.RenameItem(pathFrom, pathTo);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto *node = g_FileTree.FindFileItemForPath(pathFrom);
+    if (!node) return;
+    if (!SameFileIdentity(node->data.identity, source)) {
+        RemoveItem(pathFrom);
+        return;
+    }
+    // NTFS can transfer the destination's creation time on replacement.
+    // Refresh only the object that we just moved, never an unrelated file.
+    FileIdentity moved;
+    if (ReadFileIdentity(pathTo, moved) && SameFileIndex(source, moved))
+        node->data.identity = moved;
+    g_FileTree.RenameItem(node, pathTo);
 }
 
 // Keep the stored spelling as the tree key. A rename destination still
@@ -366,6 +407,11 @@ unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check)
     return g_FileTable.GetHandleByPath(path, check);
 }
 
+unsigned char *GetMountHandle(const char *path)
+{
+    return g_FileTable.Mount(path);
+}
+
 bool GetFilePath(unsigned char *handle, std::string &filePath)
 {
     return static_cast<bool>(g_FileTable.OpenByHandle(handle, filePath, false));
@@ -390,7 +436,8 @@ bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle)
     return g_FileTable.MatchesOpenHandle(handle, nativeHandle);
 }
 
-unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
+unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
+                              const std::function<bool(unsigned)> &wait)
 {
     FileIdentity from = {}, to = {};
     // Compare the directory entries themselves, not their symlink targets.
@@ -408,7 +455,7 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
         flags = MOVEFILE_WRITE_THROUGH;
     }
 
-    if (!g_FileTable.EnsureRenameParent(pathTo)) return ERROR_PATH_NOT_FOUND;
+    if (!g_FileTable.EnsureParents(pathTo)) return ERROR_PATH_NOT_FOUND;
 
     // Windows can briefly deny replacement after the destination was closed.
     // Retry only while both names still refer to the original objects.
@@ -422,7 +469,9 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
         const DWORD error = GetLastError();
         if (error != ERROR_ACCESS_DENIED || !replacing || !(flags & MOVEFILE_REPLACE_EXISTING) || delay > 16)
             return error;
-        Sleep(delay);
+        if (wait) {
+            if (!wait(delay)) return error;
+        } else Sleep(delay);
         FileIdentity current;
         if (!ReadFileIdentity(pathFrom, current) || !SameFileIdentity(from, current) ||
             !ReadFileIdentity(pathTo, current) || !SameFileIdentity(to, current))
@@ -430,7 +479,7 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
     }
 
     g_FileTable.RemoveItem(pathTo);
-    g_FileTable.RenameFile(pathFrom, pathTo);
+    g_FileTable.RenameFile(pathFrom, pathTo, from);
     return ERROR_SUCCESS;
 }
 

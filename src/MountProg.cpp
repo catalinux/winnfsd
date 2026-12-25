@@ -111,7 +111,7 @@ void CMountProg::Export(const char *path, const char *pathAlias)
 	if (formattedPath != NULL && formattedAlias != NULL) {
 		if (m_PathMap.count(formattedAlias) == 0) {
 			m_PathMap[formattedAlias] = formattedPath;
-			printf("Path #%i is: %s, path alias is: %s\n", m_PathMap.size(), path, pathAlias);
+			printf("Path #%zu is: %s, path alias is: %s\n", m_PathMap.size(), path, pathAlias);
 		} else {
 			printf("Path %s with path alias %s already known\n", path, pathAlias);
 		}
@@ -201,7 +201,7 @@ void CMountProg::ProcedureMNT(void)
 	PrintLog(" from %s\n", m_pParam->pRemoteAddr ? m_pParam->pRemoteAddr : "unknown");
 
 	bool found = GetPath(&path);
-	unsigned char *handle = found ? GetFileHandle(path) : NULL;
+	unsigned char *handle = found ? GetMountHandle(path) : NULL;
 	if (handle && m_pParam->pRemoteAddr) {
 		m_pOutStream->Write(MNT_OK); //OK
 

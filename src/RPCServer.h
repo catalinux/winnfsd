@@ -5,6 +5,7 @@
 #include "Socket.h"
 #include "RPCProg.h"
 #include <windows.h>
+#include <mutex>
 
 #define PROG_NUM 10
 
@@ -12,14 +13,14 @@ class CRPCServer : public ISocketListener
 {
     public:
     CRPCServer();
-    virtual ~CRPCServer();
+    virtual ~CRPCServer() = default;
     void Set(int nProg, CRPCProg *pRPCProg);
     void SetLogOn(bool bLogOn);
     void SocketReceived(CSocket *pSocket);
 
     protected:
     CRPCProg *m_pProgTable[PROG_NUM];
-    HANDLE m_hMutex;
+    std::mutex m_dispatch;
 
     int Process(int nType, IInputStream *pInStream, IOutputStream *pOutStream, char *pRemoteAddr);
 };

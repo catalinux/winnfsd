@@ -9,7 +9,8 @@ class CFileTree
 		bool static const debug = false;
 		FILE_ITEM AddItem(const char *absolutePath, unsigned char *handle);
 		void RemoveItem(const char *absolutePath);
-		void RenameItem(const char *absolutePathFrom, const char *absolutePathTo);
+		std::vector<tree_node_<FILE_ITEM>*> RootsUnder(const std::string &parent);
+		void RenameItem(tree_node_<FILE_ITEM>* node, const char *absolutePathTo);
 
 		tree_node_<FILE_ITEM>* FindFileItemForPath(const char *absolutePath);
 

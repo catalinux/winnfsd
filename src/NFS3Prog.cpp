@@ -226,6 +226,19 @@ void CNFS3Prog::SetUserID(unsigned int nUID, unsigned int nGID)
 
 int CNFS3Prog::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
+    // A rename may yield while waiting to retry. Keep its stream pointers
+    // and result separate from the next request and the directory cache.
+    if (pParam->nProc == NFSPROC3_RENAME && pParam->retryDelay) {
+        CNFS3Prog request;
+        request.SetUserID(m_nUID, m_nGID);
+        request.SetLogOn(m_bLogOn);
+        return request.ProcessRequest(pInStream, pOutStream, pParam);
+    }
+    return ProcessRequest(pInStream, pOutStream, pParam);
+}
+
+int CNFS3Prog::ProcessRequest(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
+{
     static PPROC pf[] = { 
         &CNFS3Prog::ProcedureNULL, &CNFS3Prog::ProcedureGETATTR, &CNFS3Prog::ProcedureSETATTR, 
         &CNFS3Prog::ProcedureLOOKUP, &CNFS3Prog::ProcedureACCESS, &CNFS3Prog::ProcedureREADLINK, 
@@ -938,7 +951,6 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
     stat = ReadDirectory(dirName, fullPath);
     Read(&how);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
-    const char *path = fullPath.c_str();
 
     dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
 
@@ -946,11 +958,15 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
     stat = CreateRegularFile(fullPath, how, created);
 
     if (stat == NFS3_OK) {
+        // UNCHECKED and an EXCLUSIVE replay may have opened an existing
+        // directory entry. Use the same spelling as LOOKUP and RENAME.
+        const bool named = how.mode == GUARDED || ResolveFileName(fullPath);
+        const char *path = fullPath.c_str();
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(path, NFSPROC3_CREATE);
 #endif
         FileIdentityCheck check = { created, false };
-        obj.handle_follows = GetFileHandle(path, &obj.handle, &check);
+        obj.handle_follows = named && GetFileHandle(path, &obj.handle, &check);
         if (check.changed) stat = NFS3ERR_STALE;
         // Both post-op fields are optional when the successful CREATE cannot be re-read.
         obj_attributes.attributes_follow = obj.handle_follows &&
@@ -1189,8 +1205,11 @@ nfsstat3 CNFS3Prog::ProcedureRENAME(void)
     wcc_data fromdir_wcc = {}, todir_wcc = {};
     PrintLog("RENAME");
     std::string dirFromName, from, dirToName, to;
-    nfsstat3 stat = ReadDirectory(dirFromName, from);
-    nfsstat3 toStatus = ReadDirectory(dirToName, to);
+    diropargs3 source, target;
+    NfsMetadata parent;
+    nfsstat3 stat = ReadDirectory(dirFromName, from, source, parent);
+    nfsstat3 toStatus = ReadDirectory(dirToName, to, target, parent);
+    parent = {};
     if (stat == NFS3_OK) stat = toStatus;
     if (stat != NFS3_OK) {
         Write(&stat);
@@ -1206,7 +1225,18 @@ nfsstat3 CNFS3Prog::ProcedureRENAME(void)
     todir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirToName.c_str(), &todir_wcc.before.attributes);
     
     if (stat == NFS3_OK) {
-        DWORD error = RenameDirectory(pathFrom, pathTo);
+        auto wait = [&](unsigned delay) {
+            if (!m_pParam->retryDelay) {
+                Sleep(delay);
+                return true;
+            }
+            m_pParam->retryDelay(delay);
+            // Another request could have moved either parent during the wait.
+            std::string path;
+            return OpenNfsAttributes(source.dir.contents, path) && path == dirFromName &&
+                   OpenNfsAttributes(target.dir.contents, path) && path == dirToName;
+        };
+        DWORD error = RenameDirectory(pathFrom, pathTo, wait);
         if (error != ERROR_SUCCESS) stat = FileError(error);
     }
 

@@ -3,6 +3,7 @@
 
 #include "InputStream.h"
 #include "OutputStream.h"
+#include <functional>
 
 /* The maximum number of bytes in a pathname argument. */
 #define MAXPATHLEN 1024
@@ -26,6 +27,8 @@ typedef struct
     unsigned int nVersion;
     unsigned int nProc;
     char *pRemoteAddr;
+    // Only handlers with request-local state may yield the dispatch lock.
+    std::function<void(unsigned)> retryDelay;
 } ProcessParam;
 
 class CRPCProg

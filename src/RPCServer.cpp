@@ -50,34 +50,25 @@ CRPCServer::CRPCServer()
     for (i = 0; i < PROG_NUM; i++) {
         m_pProgTable[i] = NULL;
     }
-        
-    m_hMutex = CreateMutex(NULL, false, NULL);
-}
-
-CRPCServer::~CRPCServer()
-{
-    CloseHandle(m_hMutex);
 }
 
 void CRPCServer::Set(int nProg, CRPCProg *pRPCProg)
 {
     if (nProg < MIN_PROG_NUM || nProg >= MIN_PROG_NUM + PROG_NUM) return;
-    WaitForSingleObject(m_hMutex, INFINITE);
+    std::lock_guard<std::mutex> lock(m_dispatch);
     m_pProgTable[nProg - MIN_PROG_NUM] = pRPCProg;  //set program handler
-    ReleaseMutex(m_hMutex);
 }
 
 void CRPCServer::SetLogOn(bool bLogOn)
 {
     int i;
 
-    WaitForSingleObject(m_hMutex, INFINITE);
+    std::lock_guard<std::mutex> lock(m_dispatch);
     for (i = 0; i < PROG_NUM; i++) {
         if (m_pProgTable[i] != NULL) {
             m_pProgTable[i]->SetLogOn(bLogOn);
         }
     }
-    ReleaseMutex(m_hMutex);
 }
 
 void CRPCServer::SocketReceived(CSocket *pSocket)
@@ -86,9 +77,7 @@ void CRPCServer::SocketReceived(CSocket *pSocket)
     if (pInStream->GetSize() == 0) return;
 
     // The receive loop delivers exactly one RPC record or datagram per callback.
-    WaitForSingleObject(m_hMutex, INFINITE);
     Process(pSocket->GetType(), pInStream, pSocket->GetOutputStream(), pSocket->GetRemoteAddress());
-    ReleaseMutex(m_hMutex);
 
     // The response buffer belongs to this socket. Sending can block on the peer.
     pSocket->Send();
@@ -96,6 +85,7 @@ void CRPCServer::SocketReceived(CSocket *pSocket)
 
 int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutStream, char *pRemoteAddr)
 {
+    std::unique_lock<std::mutex> lock(m_dispatch);
     RPC_HEADER header = {};
     int nPos, nSize;
     ProcessParam param;
@@ -148,6 +138,16 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
         param.nVersion = header.vers;
         param.nProc = header.proc;
         param.pRemoteAddr = pRemoteAddr;
+        param.retryDelay = [&lock](unsigned delay) {
+            lock.unlock();
+#ifdef WINNFSD_RPC_TEST
+            extern void NfsTestRetryDelay(unsigned);
+            NfsTestRetryDelay(delay);
+#else
+            Sleep(delay);
+#endif
+            lock.lock();
+        };
         nResult = m_pProgTable[header.prog - MIN_PROG_NUM]->Process(pInStream, pOutStream, &param);  //process rest input data by program
 
         if (nResult == PRC_NOTIMP) { //procedure is not implemented
