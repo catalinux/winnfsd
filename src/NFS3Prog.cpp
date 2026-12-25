@@ -1323,29 +1323,36 @@ static constexpr count3 kDirectoryReplyBytes = 8192;
 static constexpr cookie3 kDirectoryWindowEntries = 1024;
 static constexpr size_t kDirectoryWindowLimit = 8;
 
-static nfsstat3 ReadDirectoryWindow(const std::string &path, cookie3 start,
-                                    std::vector<std::string> &names, bool &eof)
+nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, DirectoryWindow *previous)
 {
 #ifdef WINNFSD_STORAGE_TEST
     extern void NfsTestDirectoryScan();
 #endif
-    WIN32_FIND_DATAA fileinfo;
-    HANDLE search = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &fileinfo);
-    bool found = search != INVALID_HANDLE_VALUE;
-    if (!found && GetLastError() != ERROR_FILE_NOT_FOUND) return NFS3ERR_IO;
-    std::unique_ptr<void, decltype(&FindClose)> closeSearch(found ? search : nullptr, FindClose);
-
     cookie3 index = 0;
-    while (found && names.size() < kDirectoryWindowEntries) {
+    if (previous && previous->search) {
+        // The last FindNextFile already read the first entry of this window.
+        search = std::move(previous->search);
+        next = previous->next;
+        index = start;
+    } else {
+        // Restart, random cookie or evicted predecessor: reconstruct the position.
+        HANDLE first = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &next);
+        if (first == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return NFS3ERR_IO;
+        } else search.reset(first);
+    }
+    while (search && names.size() < kDirectoryWindowEntries) {
 #ifdef WINNFSD_STORAGE_TEST
         NfsTestDirectoryScan();
 #endif
-        if (index >= start) names.emplace_back(fileinfo.cFileName);
+        if (index >= start) names.emplace_back(next.cFileName);
         ++index;
-        found = FindNextFileA(search, &fileinfo) != FALSE;
-        if (!found && GetLastError() != ERROR_NO_MORE_FILES) return NFS3ERR_IO;
+        if (!FindNextFileA(search.get(), &next)) {
+            if (GetLastError() != ERROR_NO_MORE_FILES) return NFS3ERR_IO;
+            search.reset();
+        }
     }
-    eof = !found;
+    eof = !search;
     return index < start ? NFS3ERR_BAD_COOKIE : NFS3_OK;
 }
 
@@ -1403,17 +1410,19 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         return window.directory == id && window.verifier == verifier;
     };
     auto cached = m_directoryWindows.end();
+    DirectoryWindow *previous = nullptr;
     if (!restart) {
         for (auto it = m_directoryWindows.begin(); it != m_directoryWindows.end(); ++it) {
             if (!sameVersion(*it)) continue;
             if (it->eof && cookie > it->start + it->names.size()) return failure(NFS3ERR_BAD_COOKIE);
             if (it->start == start) cached = it;
+            if (it->start + kDirectoryWindowEntries == start) previous = &*it;
         }
     }
     DirectoryWindow loaded = {id, verifier, start, {}, false};
     const bool miss = cached == m_directoryWindows.end();
     if (miss) {
-        status = ReadDirectoryWindow(path, start, loaded.names, loaded.eof);
+        status = loaded.Load(path, previous);
         if (status != NFS3_OK) return failure(status);
     }
     const auto &window = miss ? loaded : *cached;

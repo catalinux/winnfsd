@@ -668,7 +668,7 @@ static void checkDirectoryWindows()
     std::sort(actual.begin(), actual.end());
     CHECK(actual == expected);
     const unsigned work = directoryScans;
-    CHECK(work >= expected.size() && work <= 2200);
+    CHECK(work == cookie); // One native scan per returned name, including dot entries.
     page(5, high, low); // Previous windows remain usable for a retried request.
     CHECK(directoryScans == work);
     const auto restart = page(0, 0, 0);

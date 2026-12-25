@@ -3,6 +3,7 @@
 
 #include "RPCProg.h"
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -299,8 +300,13 @@ class CNFS3Prog : public CRPCProg
         cookie3 start;
         std::vector<std::string> names;
         bool eof;
+        // Keep one lookahead entry with the search that produced it.
+        std::unique_ptr<void, decltype(&FindClose)> search{nullptr, FindClose};
+        WIN32_FIND_DATAA next = {};
+
+        nfsstat3 Load(const std::string &path, DirectoryWindow *previous);
     };
-    // RPC processing serializes access. Cache names only, never native search handles.
+    // RPC dispatch serializes cursor transfers. Eviction closes abandoned searches.
     std::list<DirectoryWindow> m_directoryWindows;
 
     bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
