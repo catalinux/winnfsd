@@ -529,20 +529,26 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     std::string dirName, fullPath;
     diropargs3 request;
     NfsMetadata directory;
-    nfsstat3 stat = ReadDirectory(dirName, fullPath, request, directory);
-    if (stat == NFS3_OK) stat = CheckFile(dirName.c_str(), fullPath);
+    nfsstat3 stat = ReadParent(dirName, fullPath, request, directory);
+    if (stat == NFS3_OK && !ResolveFileName(fullPath)) stat = NFS3ERR_NOENT;
     const char *path = fullPath.c_str();
     if (stat == NFS3_OK) {
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(path, NFSPROC3_LOOKUP);
 #endif
+        // LookupNfsAttributes validates the opened child before caching its handle.
         auto file = LookupNfsAttributes(path, object.contents);
         if (!file) stat = NFS3ERR_IO;
         else {
+            PrintLog(" %s ", path);
             FillOpenAttributes(file, obj_attributes.attributes);
             obj_attributes.attributes_follow = true;
         }
     }
+
+    // On failure, distinguish a missing or vanished entry from a denied path.
+    if ((stat == NFS3ERR_NOENT || stat == NFS3ERR_IO) && !IsNfsPathAllowed(path, true))
+        stat = NFS3ERR_ACCES;
 
     // Both LOOKUP replies carry post-op attributes of the original directory.
     if (stat != NFS3ERR_STALE && directory) {
@@ -1924,8 +1930,8 @@ nfsstat3 CNFS3Prog::ReadDirectory(std::string &dirName, std::string &fullPath)
     return ReadDirectory(dirName, fullPath, request, directory);
 }
 
-nfsstat3 CNFS3Prog::ReadDirectory(std::string &dirName, std::string &fullPath,
-                                  diropargs3 &request, NfsMetadata &directory)
+nfsstat3 CNFS3Prog::ReadParent(std::string &dirName, std::string &fullPath,
+                               diropargs3 &request, NfsMetadata &directory)
 {
     Read(&request);
     std::string name(request.name.name, request.name.length);
@@ -1934,6 +1940,14 @@ nfsstat3 CNFS3Prog::ReadDirectory(std::string &dirName, std::string &fullPath,
     directory = OpenNfsAttributes(request.dir.contents, dirName);
     if (!directory) return NFS3ERR_STALE;
     fullPath = JoinNfsPath(dirName, name);
+    return NFS3_OK;
+}
+
+nfsstat3 CNFS3Prog::ReadDirectory(std::string &dirName, std::string &fullPath,
+                                  diropargs3 &request, NfsMetadata &directory)
+{
+    nfsstat3 stat = ReadParent(dirName, fullPath, request, directory);
+    if (stat != NFS3_OK) return stat;
     if (!IsNfsPathAllowed(fullPath.c_str(), true)) return NFS3ERR_ACCES;
     PrintLog(" %s ", fullPath.c_str());
     return NFS3_OK;

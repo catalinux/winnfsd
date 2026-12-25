@@ -304,6 +304,8 @@ class CNFS3Prog : public CRPCProg
     std::list<DirectoryWindow> m_directoryWindows;
 
     bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
+    nfsstat3 ReadParent(std::string &dirName, std::string &fullPath,
+                        diropargs3 &request, NfsMetadata &directory);
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath);
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath,
                            diropargs3 &request, NfsMetadata &directory);

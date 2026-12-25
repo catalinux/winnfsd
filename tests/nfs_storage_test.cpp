@@ -26,6 +26,13 @@ static std::string root;
 static Bytes directory;
 static unsigned flushes;
 static unsigned directoryScans;
+static thread_local unsigned pathResolutions;
+
+void NfsTestResolveOpenPath()
+{
+    ++pathResolutions;
+}
+
 enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
 static Fault fault;
 
@@ -451,13 +458,23 @@ static void checkMetadata()
     save(path, "CHANGED", 7);
     const auto updated = request(1, file, 0);
     CHECK(get(updated, 28) == 7 && get64(updated, 56) == id);
+    pathResolutions = 0;
     const auto result = request(3, entry("metadata"), 0);
+    CHECK(pathResolutions == 2); // Validate the parent and the opened child once each.
     const size_t object = 4 + file.size();
     CHECK(get(result, object) == 1 && get(result, object + 28) == 7 && get64(result, object + 56) == id);
     CHECK(get(result, object + 88) == 1 && get(result, object + 92) == 2); // Parent directory.
+    pathResolutions = 0;
     const auto reply = request(4, access, 0);
+    CHECK(pathResolutions == 1); // The same handle supplies identity and attributes.
     CHECK(get(reply, 4) == 1 && get(reply, 32) == 7 && get64(reply, 60) == id);
     CHECK(get(reply, 92) == 1);
+    const auto missing = request(3, entry("metadata-missing"), 2);
+    CHECK(missing.size() == 92 && get(missing, 4) == 1 && get(missing, 8) == 2);
+    Bytes noAccess = file;
+    word(noAccess, 0);
+    const auto none = request(4, noAccess, 0);
+    CHECK(none.size() == 96 && get64(none, 60) == id && get(none, 92) == 0);
 
     // Resize after opening the file, with both mtimes in the same second.
     for (unsigned procedure : {1u, 4u, 3u}) {

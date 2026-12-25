@@ -102,6 +102,10 @@ static bool IsPathUnder(const std::string &root, const std::string &path)
 
 static bool ResolveOpenPath(HANDLE handle, std::string &resolved, DWORD &error)
 {
+#ifdef WINNFSD_STORAGE_TEST
+    extern void NfsTestResolveOpenPath();
+    NfsTestResolveOpenPath();
+#endif
     static thread_local char buffer[32768];
     DWORD length = GetFinalPathNameByHandleA(handle, buffer, sizeof(buffer), FILE_NAME_NORMALIZED);
     error = length ? ERROR_SUCCESS : GetLastError();
