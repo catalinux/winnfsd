@@ -148,55 +148,28 @@ tree_node_<FILE_ITEM>* CFileTree::FindFileItemForPath(const char *absolutePath)
 	return node;
 }
 
-tree_node_<FILE_ITEM>* CFileTree::findNodeFromRootWithPath(const char *path)
+// Source and destination of a rename may belong to different exports.
+// The cached root is only a hint, including when resolving a parent.
+static bool SelectRoot(const std::string &path)
 {
-	// No topNode - bail out.
-	if (topNode.node == NULL){
-		return NULL;
-	}
-	std::string sPath(path);
-	std::string nPath(topNode->path);
-	// topNode path and requested path are the same? Use the node.
-	if (sPath == nPath) {
-		return topNode.node;
-	}
-	// printf("Did not find node for path : %s\n", path);
-
-	// If the topNode path is part of the requested path this is a subpath.
-	// Use the node.
-	if (IsChildPath(sPath, nPath)) {
-		// printf("Found %s is part of %s  \n", sPath.c_str(), topNode->path);
-		std::string splittedString = sPath.substr(ChildOffset(nPath));
-		return findNodeWithPathFromNode(splittedString.c_str(), topNode.node);
-	}
-	else {
-		// If the current topNode isn't related to the requested path
-		// iterate over all _top_ level elements in the tree to look for
-		// a matching item and register it as current top node.
-
-		// printf("NOT found %s is NOT part of %s  \n", sPath.c_str(), topNode->path);
-		tree<FILE_ITEM>::sibling_iterator it;
-		for (it = filesTree.begin(); it != filesTree.end(); it++)
-		{
-			std::string itPath(it.node->data.path);
-			// Current item path matches the requested path - use the item as topNode.
-			if (sPath == itPath) {
-				// printf("Found parent node %s \n", it.node->data.path);
-				topNode = it;
-				return it.node;
-			}
-			else if (IsChildPath(sPath, itPath)) {
-				// If the item path is part of the requested path this is a subpath.
-				// Use the the item as topNode and continue analyzing.
-				// printf("Found root node %s \n", it.node->data.path);
-				topNode = it;
-				std::string splittedString = sPath.substr(ChildOffset(itPath));
-				return findNodeWithPathFromNode(splittedString.c_str(), it.node);
-			}
+	if (!topNode.node) return false;
+	if (path == topNode->path || IsChildPath(path, topNode->path)) return true;
+	for (tree<FILE_ITEM>::sibling_iterator it = filesTree.begin(); it != filesTree.end(); ++it) {
+		if (path == it->path || IsChildPath(path, it->path)) {
+			topNode = it;
+			return true;
 		}
 	}
-	// Nothing found return NULL.
-	return NULL;
+	return false;
+}
+
+tree_node_<FILE_ITEM>* CFileTree::findNodeFromRootWithPath(const char *path)
+{
+	if (!path) return NULL;
+	const std::string requested(path);
+	if (!SelectRoot(requested)) return NULL;
+	if (requested == topNode->path) return topNode.node;
+	return findNodeWithPathFromNode(requested.c_str() + ChildOffset(topNode->path), topNode.node);
 }
 
 tree_node_<FILE_ITEM>* CFileTree::findNodeWithPathFromNode(const char *path, tree_node_<FILE_ITEM>* node)
@@ -212,18 +185,10 @@ tree_node_<FILE_ITEM>* CFileTree::findNodeWithPathFromNode(const char *path, tre
 }
 
 tree_node_<FILE_ITEM>* CFileTree::findParentNodeFromRootForPath(const char *path) {
-	if (!path || !topNode.node) return NULL;
-	std::string sPath(path);
-	std::string nPath(topNode->path);
-
-	// If the topNode path is not part of the requested path bail out.
-	// This avoids also issues with taking substrings of incompatible
-	// paths below.
-	if (!IsChildPath(sPath, nPath)) {
-		// printf("Path %s doesn't belong to current topNode %s Found %s is part of %s  \n", sPath.c_str(), topNode->path);
-		return NULL;
-	}
-	std::string currentPath = sPath.substr(ChildOffset(nPath));
+	if (!path) return NULL;
+	const std::string requested(path);
+	if (!SelectRoot(requested) || requested == topNode->path) return NULL;
+	const std::string currentPath = requested.substr(ChildOffset(topNode->path));
 	const size_t separator = PathSeparator(currentPath);
 	if (separator == std::string::npos) {
 		return topNode.node;

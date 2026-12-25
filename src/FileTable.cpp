@@ -1,6 +1,7 @@
 #include "FileTable.h"
 #include "FileTree.h"
 #include "conv.h"
+#include <algorithm>
 #include <string.h>
 #include <io.h>
 #include <stdio.h>
@@ -175,22 +176,6 @@ bool IsNfsPathAllowed(const char *path, bool allowMissing)
     return IsPathUnder(root, resolved);
 }
 
-unsigned long CFileTable::GetIDByPath(const char *path)
-{
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    unsigned char *handle;
-
-    handle = GetHandleByPath(path);
-	if (handle == NULL)
-	{
-		//printf("Can't find id for path %s\n", path);
-		return 0;
-	}
-    unsigned long id;
-    memcpy(&id, handle, sizeof(id));
-    return id;
-}
-
 unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *check, NfsMetadata *opened)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -306,6 +291,27 @@ bool CFileTable::RemoveItem(const char *path)
     return true;
 }
 
+bool CFileTable::EnsureRenameParent(const char *path)
+{
+    // RPC callers normally supplied a cached directory handle. Direct callers
+    // may move into a directory that has never been looked up.
+    const auto root = ExportRootFor(path);
+    if (root.empty()) return true;
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    std::vector<std::string> missing;
+    std::string parent(path);
+    while (parent.size() > root.size()) {
+        const auto separator = PathSeparator(parent);
+        if (separator == std::string::npos) return false;
+        parent.resize((std::max)(root.size(), separator));
+        if (g_FileTree.FindFileItemForPath(parent.c_str())) break;
+        missing.push_back(parent);
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+        if (!GetHandleByPath(it->c_str())) return false;
+    return true;
+}
+
 void CFileTable::RenameFile(const char *pathFrom, const char* pathTo)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -313,22 +319,46 @@ void CFileTable::RenameFile(const char *pathFrom, const char* pathTo)
 	g_FileTree.RenameItem(pathFrom, pathTo);
 }
 
-bool FileExists(const char *path)
+// Keep the stored spelling as the tree key. A rename destination still
+// needs an exact comparison to distinguish a case change from a hard link.
+static bool FindEntry(const char *path, std::string *canonical)
 {
     if (!path) return false;
-    intptr_t handle;
-    struct _finddata_t fileinfo;
-
-    handle = _findfirst(path, &fileinfo);
-    if (handle == -1) return false;
-    _findclose(handle);
-    const size_t separator = PathSeparator(path);
-    return strcmp(fileinfo.name, path + (separator + 1)) == 0;
+    const size_t start = PathSeparator(path) + 1;
+    const char *name = path + start;
+    if (strpbrk(name, "*?<>\"")) return false;
+    struct _finddata_t info;
+    intptr_t search = _findfirst(path, &info);
+    if (search == -1) return false;
+    _findclose(search);
+    if (strcmp(info.name, name) == 0) return true;
+    if (!canonical || CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, name, -1, info.name, -1) != CSTR_EQUAL)
+        return false;
+    canonical->replace(start, std::string::npos, info.name);
+    return true;
 }
 
-unsigned long GetFileID(const char *path)
+bool FileExists(const char *path)
 {
-    return g_FileTable.GetIDByPath(path);
+    return FindEntry(path, nullptr);
+}
+
+bool ResolveFileName(std::string &path)
+{
+    return FindEntry(path.c_str(), &path);
+}
+
+uint64_t GetFileID(const BY_HANDLE_FILE_INFORMATION &info)
+{
+    return (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+}
+
+uint64_t GetFileID(const char *path)
+{
+    FileIdentity identity;
+    BY_HANDLE_FILE_INFORMATION info;
+    auto file = OpenIdentity(path, identity, info);
+    return file ? GetFileID(info) : 0;
 }
 
 unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check)
@@ -367,7 +397,8 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
     if (!ReadFileIdentity(pathFrom, from))
         return ERROR_FILE_NOT_FOUND;
     DWORD flags = MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING;
-    if (ReadFileIdentity(pathTo, to) && SameFileIdentity(from, to)) {
+    const bool replacing = ReadFileIdentity(pathTo, to);
+    if (replacing && SameFileIdentity(from, to)) {
         // Two existing directory entries for the same object are a no-op.
         // If only the requested spelling is missing, Windows resolved the
         // destination through its case-insensitive lookup. Rename that entry.
@@ -377,9 +408,26 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo)
         flags = MOVEFILE_WRITE_THROUGH;
     }
 
-    // One same-volume rename. Never delete the destination or fall back to a copy.
-    if (!MoveFileExA(pathFrom, pathTo, flags))
-        return GetLastError();
+    if (!g_FileTable.EnsureRenameParent(pathTo)) return ERROR_PATH_NOT_FOUND;
+
+    // Windows can briefly deny replacement after the destination was closed.
+    // Retry only while both names still refer to the original objects.
+    for (DWORD delay = 1; ; delay *= 2) {
+#ifdef WINNFSD_STORAGE_TEST
+        extern BOOL NfsTestMoveFileEx(const char *, const char *, DWORD);
+        if (NfsTestMoveFileEx(pathFrom, pathTo, flags)) break;
+#else
+        if (MoveFileExA(pathFrom, pathTo, flags)) break;
+#endif
+        const DWORD error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED || !replacing || !(flags & MOVEFILE_REPLACE_EXISTING) || delay > 16)
+            return error;
+        Sleep(delay);
+        FileIdentity current;
+        if (!ReadFileIdentity(pathFrom, current) || !SameFileIdentity(from, current) ||
+            !ReadFileIdentity(pathTo, current) || !SameFileIdentity(to, current))
+            return error;
+    }
 
     g_FileTable.RemoveItem(pathTo);
     g_FileTable.RenameFile(pathFrom, pathTo);

@@ -25,6 +25,21 @@ static unsigned directoryScans;
 enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
 static Fault fault;
 
+enum class MoveFault { None, DenyOnce, ReplaceTarget };
+static MoveFault moveFault;
+
+BOOL NfsTestMoveFileEx(const char *from, const char *to, DWORD flags)
+{
+    if (moveFault == MoveFault::None) return MoveFileExA(from, to, flags);
+    if (moveFault == MoveFault::ReplaceTarget) {
+        CHECK(MoveFileA(to, (root + "\\saved").c_str()));
+        CHECK(CopyFileA((root + "\\saved").c_str(), to, TRUE));
+    }
+    moveFault = MoveFault::None;
+    SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
 bool NfsTestFailCreateLookup()
 {
     return fault == FailCreateLookup;
@@ -80,6 +95,11 @@ static unsigned get(const Bytes &b, size_t i)
 {
     CHECK(i + 4 <= b.size());
     return (unsigned(b[i]) << 24) | (b[i+1] << 16) | (b[i+2] << 8) | b[i+3];
+}
+
+static uint64_t get64(const Bytes &b, size_t i)
+{
+    return (uint64_t(get(b, i)) << 32) | get(b, i + 4);
 }
 
 static void blob(Bytes &b, const void *data, unsigned size)
@@ -180,6 +200,16 @@ static void checkCaseRename(const Bytes &original)
     CHECK(result.size() >= original.size() + 4);
     CHECK(memcmp(result.data() + 4, original.data(), original.size()) == 0);
     CHECK(contents(root + "\\First") == "DATA");
+    const auto config = request(20, directory, 0);
+    CHECK(get(config, config.size() - 8) && get(config, config.size() - 4));
+    lookup = directory;
+    blob(lookup, "fIrSt", 5);
+    const auto mixed = request(3, lookup, 0);
+    CHECK(mixed.size() >= original.size() + 4);
+    CHECK(memcmp(mixed.data() + 4, original.data(), original.size()) == 0);
+    lookup = directory;
+    blob(lookup, "F*", 2);
+    request(3, lookup, 13); // Windows rejects wildcard paths during export validation.
 
     Bytes args = directory;
     for (int i = 0; i < 4; ++i) word(args, 0);
@@ -223,6 +253,75 @@ static Bytes lookup(const char *name)
     return Bytes(reply.begin() + 4, reply.begin() + 8 + NFS3_FHSIZE);
 }
 
+static void checkCrossExportRename()
+{
+    const auto parent = directory;
+    const auto other = root + "-other";
+    CHECK(CreateDirectoryA(other.c_str(), NULL));
+    RegisterNfsExportRoot(other.c_str());
+    const auto dest = handle(other);
+    CHECK(CreateDirectoryA((root + "\\folder").c_str(), NULL));
+    save(root + "\\folder\\leaf", "ok", 2);
+    auto args = entry("folder");
+    const auto folder = lookup("folder");
+    directory = folder;
+    const auto leaf = lookup("leaf");
+    args.insert(args.end(), dest.begin(), dest.end());
+    blob(args, "new", 3);
+    request(14, args, 0);
+    request(1, folder, 0);
+    request(1, leaf, 0);
+    directory = dest;
+    CHECK(lookup("new") == folder);
+    directory = folder;
+    CHECK(lookup("leaf") == leaf && contents(other + "\\new\\leaf") == "ok");
+    request(12, entry("leaf"), 0);
+    directory = dest;
+    request(13, entry("new"), 0);
+    directory = parent;
+    request(3, entry("folder"), 2);
+    CHECK(RemoveDirectoryA(other.c_str()));
+    puts("PASS cross-export RENAME preserves folder and descendant handles");
+}
+
+static void checkLinkIds(const Bytes &file, const Bytes &alias)
+{
+    const auto a = request(1, file, 0), b = request(1, alias, 0);
+    CHECK(get(a, 12) == 2 && get(b, 12) == 2);
+    CHECK(get64(a, 48) == get64(b, 48) && get64(a, 56) == get64(b, 56));
+    for (unsigned proc : {16u, 17u}) {
+        Bytes args = directory;
+        for (int i = 0; i < 4; ++i) word(args, 0);
+        word(args, 4096);
+        if (proc == 17) word(args, 4096);
+        const auto page = request(proc, args, 0);
+        size_t pos = 8 + (get(page, 4) ? 84 : 0) + 8;
+        unsigned found = 0;
+        while (get(page, pos)) {
+            const auto id = get64(page, pos + 4);
+            const auto length = get(page, pos + 12);
+            pos += 16;
+            CHECK(length <= page.size() - pos);
+            const std::string name(page.begin() + pos, page.begin() + pos + length);
+            if (name == "first" || name == "alias") {
+                CHECK(id == get64(a, 56));
+                found |= name == "first" ? 1 : 2;
+            }
+            pos += ((length + 3) & ~3u) + 8;
+            if (proc == 17) {
+                if (get(page, pos)) {
+                    CHECK(get64(page, pos + 56) == id);
+                    pos += 84;
+                }
+                pos += 4;
+                if (get(page, pos)) pos += 4 + ((get(page, pos + 4) + 3) & ~3u);
+                pos += 4;
+            }
+        }
+        CHECK(found == 3);
+    }
+}
+
 static void setModificationTime(const std::string &path, unsigned seconds, unsigned nanoseconds)
 {
     const ULONGLONG ticks = 116444736000000000ULL + seconds * 10000000ULL + nanoseconds / 100;
@@ -250,21 +349,24 @@ static void checkMetadata()
     const auto path = root + "\\metadata";
     save(path, "DATA", 4);
     const auto file = lookup("metadata");
-    unsigned id;
-    memcpy(&id, file.data() + 4, sizeof(id)); // The opaque handle stores a native slot.
+    HANDLE native = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+    BY_HANDLE_FILE_INFORMATION info;
+    CHECK(native != INVALID_HANDLE_VALUE && GetFileInformationByHandle(native, &info) && CloseHandle(native));
+    const uint64_t id = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
     Bytes access = file;
     word(access, 1);
     const auto attrs = request(1, file, 0);
-    CHECK(get(attrs, 28) == 4 && get(attrs, 60) == id);
+    CHECK(get(attrs, 28) == 4 && get64(attrs, 56) == id && get64(attrs, 48) == info.dwVolumeSerialNumber);
     save(path, "CHANGED", 7);
     const auto updated = request(1, file, 0);
-    CHECK(get(updated, 28) == 7 && get(updated, 60) == id);
+    CHECK(get(updated, 28) == 7 && get64(updated, 56) == id);
     const auto result = request(3, entry("metadata"), 0);
     const size_t object = 4 + file.size();
-    CHECK(get(result, object) == 1 && get(result, object + 28) == 7 && get(result, object + 60) == id);
+    CHECK(get(result, object) == 1 && get(result, object + 28) == 7 && get64(result, object + 56) == id);
     CHECK(get(result, object + 88) == 1 && get(result, object + 92) == 2); // Parent directory.
     const auto reply = request(4, access, 0);
-    CHECK(get(reply, 4) == 1 && get(reply, 32) == 7 && get(reply, 64) == id);
+    CHECK(get(reply, 4) == 1 && get(reply, 32) == 7 && get64(reply, 60) == id);
     CHECK(get(reply, 92) == 1);
 
     // Resize after opening the file, with both mtimes in the same second.
@@ -701,19 +803,32 @@ int main(int argc, char **argv)
     CHECK(DeleteFileA((root + "\\race").c_str()));
     puts("PASS EXCLUSIVE: process exits before write/publication, retry and competing creator");
 
+    checkCrossExportRename();
     checkCaseRename(original);
     renameEntry("first", "first", 0);
     CHECK(CreateHardLinkA(link.c_str(), first.c_str(), NULL));
+    const auto alias = lookup("alias");
+    checkLinkIds(original, alias);
     renameEntry("first", "alias", 0);
     CHECK(contents(first) == "DATA" && contents(link) == "DATA");
+    request(12, entry("ALIAS"), 0);
+    CHECK(CreateHardLinkA(link.c_str(), first.c_str(), NULL));
+    request(1, alias, 70);
+    CHECK(lookup("alias") != alias && lookup("first") == original);
     CHECK(DeleteFileA(link.c_str()));
     HANDLE locked = CreateFileA(first.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(locked != INVALID_HANDLE_VALUE);
     renameEntry("first", "other", 13);
     CloseHandle(locked);
     CHECK(contents(first) == "DATA" && contents(other) == "KEEP");
+    moveFault = MoveFault::ReplaceTarget;
+    renameEntry("first", "other", 13);
+    CHECK(moveFault == MoveFault::None && contents(first) == "DATA" && contents(other) == "KEEP");
+    CHECK(DeleteFileA((root + "\\saved").c_str()));
     auto replaced = handle(other);
+    moveFault = MoveFault::DenyOnce;
     renameEntry("first", "other", 0);
+    CHECK(moveFault == MoveFault::None);
     CHECK(contents(other) == "DATA" && GetFileAttributesA(first.c_str()) == INVALID_FILE_ATTRIBUTES);
     CHECK(commit(original, 0) == verifier);
     commit(replaced, 70);

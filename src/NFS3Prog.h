@@ -307,13 +307,12 @@ class CNFS3Prog : public CRPCProg
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath,
                            diropargs3 &request, NfsMetadata &directory);
     nfsstat3 RequestAttributes(const nfs_fh3 &object, fattr3 &attrs);
-    void FillOpenAttributes(NfsMetadata &entry, const nfs_fh3 &object, fattr3 &attrs);
-    void FillAttributes(fattr3 *dest, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs,
-                        const char *path, const nfs_fh3 *expected);
+    void FillOpenAttributes(NfsMetadata &entry, fattr3 &attrs);
+    void FillAttributes(fattr3 *dest, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs);
     nfsstat3 WriteDirectoryFailure(nfsstat3 status);
     nfsstat3 ReadDirectoryEntries(bool plus);
     nfsstat3 CheckFile(const char *fullPath);
-    nfsstat3 CheckFile(const char *directory, const char *fullPath);
+    nfsstat3 CheckFile(const char *directory, std::string &fullPath);
     bool GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCheck *check = nullptr);
     bool GetFileAttributesForNFS(const char *path, wcc_attr *pAttr, const nfs_fh3 *expected = nullptr);
     bool GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const nfs_fh3 *expected = nullptr,

@@ -44,9 +44,22 @@ int main() {
     if (!copyHandle(root.c_str(), a) || !copyHandle(child.c_str(), b) || !copyHandle(leaf.c_str(), c)) return 3;
     std::string path;
     if (!GetFilePath(c, path) || path != leaf) return 4;
+    const auto deep = leaf + "\\deep";
+    unsigned char deepHandle[64], repeated[64];
+    if (!CreateDirectoryA(deep.c_str(), NULL) || !copyHandle(deep.c_str(), deepHandle) ||
+        !copyHandle(deep.c_str(), repeated) || memcmp(deepHandle, repeated, sizeof(repeated)) ||
+        !GetFilePath(deepHandle, path) || path != deep) return 28;
+    const auto dest = root + "\\uncached", sub = dest + "\\sub", renamed = sub + "\\renamed";
+    if (!CreateDirectoryA(dest.c_str(), NULL) || !CreateDirectoryA(sub.c_str(), NULL)) return 30;
+    if (RenameDirectory(leaf.c_str(), renamed.c_str()) != ERROR_SUCCESS) return 31;
+    if (!GetFilePath(deepHandle, path) || path != renamed + "\\deep") return 32;
+    if (!copyHandle(renamed.c_str(), repeated) || memcmp(c, repeated, sizeof(c))) return 33;
+    if (RenameDirectory(renamed.c_str(), leaf.c_str()) != ERROR_SUCCESS) return 34;
+    if (!RemoveDirectoryA(sub.c_str()) || !RemoveDirectoryA(dest.c_str())) return 35;
     RemovePathFromFileTable(&child[0]);
     path.clear();
-    if (GetFilePath(b, path) || GetFilePath(c, path)) return 5;
+    if (GetFilePath(b, path) || GetFilePath(c, path) || GetFilePath(deepHandle, path)) return 5;
+    if (!RemoveDirectoryA(deep.c_str())) return 29;
     RemovePathFromFileTable(&root[0]);
     if (GetFilePath(a, path) || !copyHandle(root.c_str(), a)) return 6;
 

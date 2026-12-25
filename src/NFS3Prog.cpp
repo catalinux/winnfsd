@@ -517,8 +517,8 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     diropargs3 request;
     NfsMetadata directory;
     nfsstat3 stat = ReadDirectory(dirName, fullPath, request, directory);
+    if (stat == NFS3_OK) stat = CheckFile(dirName.c_str(), fullPath);
     const char *path = fullPath.c_str();
-    if (stat == NFS3_OK) stat = CheckFile(dirName.c_str(), path);
     if (stat == NFS3_OK) {
 #ifdef WINNFSD_RACE_TEST
         NfsTestBeforeFileOpen(path, NFSPROC3_LOOKUP);
@@ -526,7 +526,7 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
         auto file = LookupNfsAttributes(path, object.contents);
         if (!file) stat = NFS3ERR_IO;
         else {
-            FillOpenAttributes(file, object, obj_attributes.attributes);
+            FillOpenAttributes(file, obj_attributes.attributes);
             obj_attributes.attributes_follow = true;
         }
     }
@@ -535,7 +535,7 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     if (stat != NFS3ERR_STALE && directory) {
         wcc_attr wcc;
         if (QueryFileAttributes(directory.file.get(), directory.info, wcc)) {
-            FillAttributes(&dir_attributes.attributes, directory.info, wcc, nullptr, &request.dir);
+            FillAttributes(&dir_attributes.attributes, directory.info, wcc);
             dir_attributes.attributes_follow = true;
         }
     }
@@ -707,7 +707,7 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
                 wcc_attr wcc;
                 file_attributes.attributes_follow = QueryFileAttributes(file, info, wcc);
                 if (file_attributes.attributes_follow) {
-                    FillAttributes(&file_attributes.attributes, info, wcc, cStr, &requestHandle);
+                    FillAttributes(&file_attributes.attributes, info, wcc);
                     eof = offset + count >= wcc.size;
                 } else {
                     LARGE_INTEGER size;
@@ -1118,8 +1118,8 @@ nfsstat3 CNFS3Prog::ProcedureREMOVE(void)
     std::string dirName, fullPath;
     stat = ReadDirectory(dirName, fullPath);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
+    stat = CheckFile(dirName.c_str(), fullPath);
     const char *path = fullPath.c_str();
-    stat = CheckFile((char*)dirName.c_str(), path);
 
     dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
 
@@ -1160,8 +1160,8 @@ nfsstat3 CNFS3Prog::ProcedureRMDIR(void)
     std::string dirName, fullPath;
     stat = ReadDirectory(dirName, fullPath);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
+    stat = CheckFile(dirName.c_str(), fullPath);
     const char *path = fullPath.c_str();
-    stat = CheckFile((char*)dirName.c_str(), path);
 
     dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
 
@@ -1198,10 +1198,9 @@ nfsstat3 CNFS3Prog::ProcedureRENAME(void)
         Write(&todir_wcc);
         return stat;
     }
+    stat = CheckFile(dirFromName.c_str(), from);
     const char *pathFrom = from.c_str();
     const char *pathTo = to.c_str();
-
-    stat = CheckFile((char*)dirFromName.c_str(), pathFrom);
 
     fromdir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirFromName.c_str(), &fromdir_wcc.before.attributes);
     todir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirToName.c_str(), &todir_wcc.before.attributes);
@@ -1273,7 +1272,7 @@ static cookieverf3 DirectoryVerifier(const fattr3 &attrs)
     const uint64 ctime = (static_cast<uint64>(attrs.ctime.seconds) << 32) | attrs.ctime.nseconds;
     constexpr uint64 multiplier = 1099511628211ULL;
     uint64 version = NfsServerEpoch();
-    for (uint64 value : {attrs.fileid, mtime, ctime}) version = (version ^ value) * multiplier;
+    for (uint64 value : {attrs.fsid, attrs.fileid, mtime, ctime}) version = (version ^ value) * multiplier;
     return version;
 }
 
@@ -1398,24 +1397,22 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         entry.name.Set(name.c_str());
         entry.cookie = ++cookie;
         const std::string child = JoinNfsPath(path, name);
-        if (plus) {
-            entry.object.handle_follows = false;
-            constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
-            if (remaining >= handleBytes && GetFileHandle(child.c_str(), &entry.object.handle)) {
+        constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
+        entry.object.handle_follows = false;
+        if (plus && remaining >= handleBytes) {
+            auto file = LookupNfsAttributes(child.c_str(), entry.object.handle.contents);
+            if (file) {
+                entry.fileid = GetFileID(file.info);
                 entry.object.handle_follows = true;
                 remaining -= handleBytes;
-                if (remaining >= fattrBytes &&
-                    GetFileAttributesForNFS(child.c_str(), &entry.attributes.attributes, &entry.object.handle)) {
+                if (remaining >= fattrBytes) {
+                    FillOpenAttributes(file, entry.attributes.attributes);
                     entry.attributes.attributes_follow = true;
                     remaining -= fattrBytes;
                 }
             }
         }
-        if (plus && entry.object.handle_follows) {
-            unsigned int id;
-            memcpy(&id, entry.object.handle.contents, sizeof(id));
-            entry.fileid = id;
-        } else entry.fileid = GetFileID(child.c_str());
+        if (!entry.object.handle_follows) entry.fileid = GetFileID(child.c_str());
 
         ++index;
     }
@@ -1934,14 +1931,14 @@ nfsstat3 CNFS3Prog::CheckFile(const char *fullPath)
     return NFS3_OK;
 }
 
-nfsstat3 CNFS3Prog::CheckFile(const char *directory, const char *fullPath)
+nfsstat3 CNFS3Prog::CheckFile(const char *directory, std::string &fullPath)
 {
     // FileExists will not work for the root of a drive, e.g. \\?\D:\, therefore check if it is a drive root with GetDriveType
-    if (directory == NULL || (!FileExists(directory) && GetDriveType(directory) < 2) || fullPath == NULL) {
+    if (directory == NULL || (!FileExists(directory) && GetDriveType(directory) < 2) || fullPath.empty()) {
         return NFS3ERR_STALE;
     }
         
-    if (!FileExists(fullPath)) {
+    if (!ResolveFileName(fullPath)) {
         return NFS3ERR_NOENT;
     }
         
@@ -2040,7 +2037,7 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
     const nfsstat3 result = ReadFileAttributes(path, expected, info, attrs);
     if (status) *status = result;
     if (result != NFS3_OK) return false;
-    FillAttributes(pAttr, info, attrs, path, expected);
+    FillAttributes(pAttr, info, attrs);
     return true;
 }
 
@@ -2050,11 +2047,11 @@ nfsstat3 CNFS3Prog::RequestAttributes(const nfs_fh3 &object, fattr3 &attrs)
     auto file = OpenNfsAttributes(object.contents, path);
     if (!file) return NFS3ERR_STALE;
     PrintLog(" %s ", path.c_str());
-    FillOpenAttributes(file, object, attrs);
+    FillOpenAttributes(file, attrs);
     return NFS3_OK;
 }
 
-void CNFS3Prog::FillOpenAttributes(NfsMetadata &entry, const nfs_fh3 &object, fattr3 &attrs)
+void CNFS3Prog::FillOpenAttributes(NfsMetadata &entry, fattr3 &attrs)
 {
 #ifdef WINNFSD_STORAGE_TEST
     extern void NfsTestBeforeAttributes();
@@ -2062,11 +2059,10 @@ void CNFS3Prog::FillOpenAttributes(NfsMetadata &entry, const nfs_fh3 &object, fa
 #endif
     wcc_attr wcc;
     FillWcc(entry.file.get(), entry.info, wcc);
-    FillAttributes(&attrs, entry.info, wcc, nullptr, &object);
+    FillAttributes(&attrs, entry.info, wcc);
 }
 
-void CNFS3Prog::FillAttributes(fattr3 *pAttr, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs,
-                               const char *path, const nfs_fh3 *expected)
+void CNFS3Prog::FillAttributes(fattr3 *pAttr, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs)
 {
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) pAttr->type = NF3LNK;
     else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) pAttr->type = NF3DIR;
@@ -2092,12 +2088,8 @@ void CNFS3Prog::FillAttributes(fattr3 *pAttr, const BY_HANDLE_FILE_INFORMATION &
     pAttr->used = pAttr->size;
     pAttr->rdev.specdata1 = 0;
     pAttr->rdev.specdata2 = 0;
-    pAttr->fsid = 7; //NTFS //4; 
-    if (expected) {
-        unsigned int id;
-        memcpy(&id, expected->contents, sizeof(id));
-        pAttr->fileid = id;
-    } else pAttr->fileid = GetFileID(path);
+    pAttr->fsid = info.dwVolumeSerialNumber;
+    pAttr->fileid = GetFileID(info);
     pAttr->atime = FileTimeToNfsTime(info.ftLastAccessTime);
     pAttr->mtime = attrs.mtime;
     pAttr->ctime = attrs.ctime;

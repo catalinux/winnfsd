@@ -46,15 +46,15 @@ struct NfsMetadata {
 class CFileTable
 {
     public:
-    unsigned long GetIDByPath(const char *path);
     unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr, NfsMetadata *opened = nullptr);
     NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, bool checkExport);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
+    bool EnsureRenameParent(const char *path);
 	void RenameFile(const char *pathFrom, const char *pathTo);
 
     private:
-    // The slot index is the wire ID. Deleted slots must never be reused.
+    // The slot index belongs to the opaque handle, not the NFS fileid. Deleted slots must never be reused.
     std::vector<tree_node_<FILE_ITEM>*> m_items;
     std::recursive_mutex m_mutex;
     tree_node_<FILE_ITEM>* AddItem(const char *path);
@@ -67,7 +67,9 @@ constexpr unsigned int NFS_EPOCH_OFFSET = 24;
 uint64_t NfsServerEpoch();
 std::string JoinNfsPath(const std::string &directory, const std::string &child);
 extern bool FileExists(const char *path);
-extern unsigned long GetFileID(const char *path);
+bool ResolveFileName(std::string &path);
+uint64_t GetFileID(const BY_HANDLE_FILE_INFORMATION &info);
+uint64_t GetFileID(const char *path);
 bool ReadHandleIdentity(void *handle, FileIdentity &identity);
 extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check = nullptr);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
