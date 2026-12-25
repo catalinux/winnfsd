@@ -1,0 +1,62 @@
+@echo off
+setlocal
+where cl.exe >nul 2>nul || call :setup_msvc
+if errorlevel 1 exit /b 1
+pushd "%~dp0.." || exit /b 1
+set "out=build-codex\race-tests"
+if not exist "%out%\" mkdir "%out%" || (popd & exit /b 1)
+
+set "files=src\FileTable.cpp src\FileTree.cpp src\conv.cpp"
+set "rpc=%files% src\RPCProg.cpp src\SocketStream.cpp"
+set "nfs=src\NFS3Prog.cpp %rpc%"
+set "libs=ws2_32.lib shlwapi.lib"
+set /a total=0, passed=0
+if /i "%~1"=="--race-only" goto race
+call :run file_table_test "%files%"
+call :run mount_policy_test "src\MountProg.cpp %rpc%"
+:race
+call :run nfs_setattr_race_test "/DWINNFSD_RACE_TEST %nfs%"
+call :run nfs_storage_test "/DWINNFSD_STORAGE_TEST %nfs%"
+call :run socket_callback_test "/DWINNFSD_RACE_TEST src\Socket.cpp src\SocketStream.cpp src\ServerSocket.cpp"
+
+echo.
+echo %passed%/%total% suites passed
+popd
+if not "%passed%"=="%total%" exit /b 1
+exit /b 0
+
+:run
+set /a total+=1
+echo.
+echo [BUILD] %1
+cl /nologo /EHsc /std:c++14 /MT /Fe:%out%\%1.exe /Fo:%out%\ %~2 tests\%1.cpp /link %libs%
+if not "%errorlevel%"=="0" goto failed
+echo [RUN] %1
+"%out%\%1.exe"
+if not "%errorlevel%"=="0" goto failed
+if not "%1"=="nfs_storage_test" goto passed
+
+rem Relink the same storage test with Japanese ANSI encoding for this process only.
+echo [RUN] %1 --cp932
+link /nologo /manifest:embed /manifestinput:tests\cp932.manifest /out:%out%\cp932.exe %out%\nfs_storage_test.obj %out%\NFS3Prog.obj %out%\FileTable.obj %out%\FileTree.obj %out%\conv.obj %out%\RPCProg.obj %out%\SocketStream.obj %libs%
+if not "%errorlevel%"=="0" goto failed
+"%out%\cp932.exe" --cp932
+if not "%errorlevel%"=="0" goto failed
+:passed
+echo [PASS] %1
+set /a passed+=1
+exit /b 0
+:failed
+echo [FAIL] %1 ^(exit %errorlevel%^)
+exit /b 1
+
+:setup_msvc
+set "vswhere=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%vswhere%" goto no_msvc
+for /f "usebackq delims=" %%i in (`"%vswhere%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+    call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+    exit /b
+)
+:no_msvc
+echo MSVC not found. Run this script from a Visual Studio Developer Command Prompt.
+exit /b 1
