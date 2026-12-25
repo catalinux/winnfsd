@@ -169,7 +169,7 @@ async function listNames(handle, plus, budgets={}) {
 async function checkDirectoryPages(handle, regularFile, directory) {
  for (const plus of [false,true]) {
   const first=await directoryPage(handle,plus);
-  assert(!first.eof,'fixture should span multiple pages');
+  assert(first.names.length > 10 && !first.eof,'expected a budget-sized first page and a continuation');
   if (plus) assert(first.hasHandle,'normal READDIRPLUS budget should include handles');
   const continuation={cookie:first.cookie,verifier:first.verifier};
   const invalidVerifier=Buffer.from(first.verifier);
@@ -370,7 +370,7 @@ async function main() {
   fs.writeFileSync(fixture,expected,{flag:'wx'});
   const listing=path.join(exportPath,'listing');
   fs.mkdirSync(listing);
-  const entries=['rename-me','remove-me','a'.repeat(200),...Array.from({length:16},(_,i)=>`file-${i}`)];
+  const entries=['rename-me','remove-me','a'.repeat(200),...Array.from({length:140},(_,i)=>`file-${i}`)];
   for (const entry of entries) fs.writeFileSync(path.join(listing,entry),'x',{flag:'wx'});
 
   child=spawn(executable,['-addr','127.0.0.1',exportPath,'/test'],{stdio:['pipe','ignore','ignore']});

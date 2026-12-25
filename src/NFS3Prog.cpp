@@ -7,6 +7,7 @@
 #include <direct.h>
 #include <assert.h>
 #include <algorithm>
+#include <deque>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1312,6 +1313,7 @@ static cookieverf3 DirectoryVerifier(const fattr3 &attrs)
     return version;
 }
 
+static constexpr count3 kDirectoryReplyBytes = 8192;
 static constexpr cookie3 kDirectoryWindowEntries = 1024;
 static constexpr size_t kDirectoryWindowLimit = 8;
 
@@ -1373,7 +1375,8 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     // Both replies have a directory attributes flag, verifier, end-of-list and eof.
     constexpr count3 fattrBytes = 84;
     constexpr count3 fixedBytes = 4 + 8 + 4 + 4;
-    count3 remaining = plus ? maxcount : count;
+    // Bound per-request work and datagram size even for very large client budgets.
+    count3 remaining = (std::min)(plus ? maxcount : count, kDirectoryReplyBytes);
     if (remaining < fixedBytes) return failure(NFS3ERR_TOOSMALL);
     remaining -= fixedBytes;
     count3 directoryBytes = count;
@@ -1385,8 +1388,8 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         post_op_attr attributes = {};
         post_op_fh3 object;
     };
-    Entry entries[10];
-    unsigned int emitted = 0;
+    // Entry owns opaque buffers. Grow in place without copying existing entries.
+    std::deque<Entry> entries;
     const cookie3 start = cookie - cookie % kDirectoryWindowEntries;
     const fileid3 id = dir_attributes.attributes.fileid;
     const bool restart = cookie == 0;
@@ -1421,7 +1424,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     // Leave room for progress before reserving space for optional directory attributes.
     const bool includeDirectoryAttributes = remaining >= fattrBytes + firstEntryBytes;
     if (includeDirectoryAttributes) remaining -= fattrBytes;
-    while (index < window.names.size() && emitted < 10) {
+    while (index < window.names.size()) {
         const auto &name = window.names[index];
         const count3 entryBytes = encodedEntrySize(name);
         const count3 required = entryBytes + plusFlags;
@@ -1429,7 +1432,8 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         remaining -= required;
         if (plus) directoryBytes -= entryBytes;
 
-        auto &entry = entries[emitted++];
+        entries.emplace_back();
+        auto &entry = entries.back();
         entry.name.Set(name.c_str());
         entry.cookie = ++cookie;
         const std::string child = JoinNfsPath(path, name);
@@ -1453,7 +1457,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         ++index;
     }
     bool eof = index == window.names.size() && window.eof;
-    if (!eof && emitted == 0) return failure(NFS3ERR_TOOSMALL);
+    if (!eof && entries.empty()) return failure(NFS3ERR_TOOSMALL);
 
     // Windows writers can change a directory while a page is being assembled.
     dir_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &dir_attributes.attributes, &directory, &status);
@@ -1474,8 +1478,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     Write(&dir_attributes);
     Write(&verifier);
     bool follows = true;
-    for (unsigned int i = 0; i < emitted; ++i) {
-        auto &entry = entries[i];
+    for (auto &entry : entries) {
         Write(&follows);
         Write(&entry.fileid);
         Write(&entry.name);
@@ -1561,7 +1564,7 @@ nfsstat3 CNFS3Prog::ProcedureFSINFO(void)
             wtmax = 65536;
             wtpref = 32768;
             wtmult = 4096;
-            dtpref = 8192;
+            dtpref = kDirectoryReplyBytes;
             maxfilesize = 0x7FFFFFFFFFFFFFFF;
             time_delta.seconds = 1;
             time_delta.nseconds = 0;
