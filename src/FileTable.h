@@ -48,7 +48,8 @@ class CFileTable
 {
     public:
     unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr, NfsMetadata *opened = nullptr);
-    NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, bool checkExport);
+    enum class OpenMode { InternalPath, Attributes, Read };
+    NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
     bool RemoveItem(const char *path);
     unsigned char *Mount(const char *path);
@@ -77,6 +78,7 @@ extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check =
 unsigned char *GetMountHandle(const char *path);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
 NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path);
+NfsFile OpenNfsRead(unsigned char *handle, std::string &path);
 NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle);
 extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
 extern void RegisterNfsExportRoot(const char *path);

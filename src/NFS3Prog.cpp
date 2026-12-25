@@ -692,55 +692,61 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
 
     PrintLog("READ");
     nfs_fh3 requestHandle;
-    bool validHandle = GetPath(path, &requestHandle);
-    const char* cStr = validHandle ? path.c_str() : NULL;
+    Read(&requestHandle);
     Read(&offset);
     Read(&count);
     // Leave room for the RPC and NFS reply headers in the 1 MiB stream buffer.
     if (count > 1024 * 1024 - 512) count = 1024 * 1024 - 512;
-    stat = CheckFile(cStr);
+    auto file = OpenNfsRead(requestHandle.contents, path);
+    stat = NFS3_OK;
+    if (!file) {
+        // Distinguish stale handles from access errors and validate link targets separately.
+        if (!OpenNfsAttributes(requestHandle.contents, path)) stat = NFS3ERR_STALE;
+        else stat = CheckFile(path.c_str());
+    }
+    if (stat == NFS3ERR_STALE) PrintLog(" File handle is invalid ");
+    else PrintLog(" %s ", path.c_str());
     if (stat == NFS3_OK && offset > 0x7fffffffffffffffULL) stat = NFS3ERR_INVAL;
 
+    if (stat == NFS3_OK && !file) {
+        HANDLE target = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (target == INVALID_HANDLE_VALUE) stat = FileError(GetLastError());
+        else {
+            file.reset(target);
+            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(target)))
+                stat = NFS3ERR_STALE;
+        }
+    }
     if (stat == NFS3_OK) {
         data.SetSize(count);
-#ifdef WINNFSD_RACE_TEST
-        NfsTestBeforeFileOpen(cStr, 6);
-#endif
-        HANDLE file = CreateFileA(cStr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (file == INVALID_HANDLE_VALUE) stat = FileError(GetLastError());
-        else {
-            LARGE_INTEGER position;
-            position.QuadPart = static_cast<LONGLONG>(offset);
-            DWORD bytes = 0;
-            // Read only the requested range. A host writer may lock the very next byte.
-            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(file))) {
-                stat = NFS3ERR_STALE;
-            } else if (!SetFilePointerEx(file, position, NULL, FILE_BEGIN) ||
-                       !ReadFile(file, data.contents, count, &bytes, NULL)) {
-                stat = NFS3ERR_IO;
+        LARGE_INTEGER position;
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD bytes = 0;
+        // Read only the requested range. A host writer may lock the very next byte.
+        if (!SetFilePointerEx(file.get(), position, NULL, FILE_BEGIN) ||
+            !ReadFile(file.get(), data.contents, count, &bytes, NULL)) {
+            stat = NFS3ERR_IO;
+        } else {
+            count = bytes;
+            data.SetActualLength(count);
+            // READ must report the size after the transfer, not at handle validation.
+            BY_HANDLE_FILE_INFORMATION info;
+            wcc_attr wcc;
+            file_attributes.attributes_follow = QueryFileAttributes(file.get(), info, wcc);
+            if (file_attributes.attributes_follow) {
+                FillAttributes(&file_attributes.attributes, info, wcc);
+                eof = offset + count >= wcc.size;
             } else {
-                count = bytes;
-                data.SetActualLength(count);
-                // READ must report the size after the transfer, not at handle validation.
-                BY_HANDLE_FILE_INFORMATION info;
-                wcc_attr wcc;
-                file_attributes.attributes_follow = QueryFileAttributes(file, info, wcc);
-                if (file_attributes.attributes_follow) {
-                    FillAttributes(&file_attributes.attributes, info, wcc);
-                    eof = offset + count >= wcc.size;
-                } else {
-                    LARGE_INTEGER size;
-                    if (!GetFileSizeEx(file, &size)) stat = NFS3ERR_IO;
-                    else eof = offset + count >= static_cast<offset3>(size.QuadPart);
-                }
+                LARGE_INTEGER size;
+                if (!GetFileSizeEx(file.get(), &size)) stat = NFS3ERR_IO;
+                else eof = offset + count >= static_cast<offset3>(size.QuadPart);
             }
-            CloseHandle(file);
         }
     }
 
     if (stat != NFS3_OK && stat != NFS3ERR_STALE)
-        file_attributes.attributes_follow = GetFileAttributesForNFS(cStr, &file_attributes.attributes, &requestHandle);
+        file_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &file_attributes.attributes, &requestHandle);
 
     Write(&stat);
     Write(&file_attributes);

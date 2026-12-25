@@ -57,11 +57,13 @@ bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
     return ReadIdentity(handle, item, info);
 }
 
-static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE_INFORMATION &info)
+static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE_INFORMATION &info,
+                            bool readData = false)
 {
-    HANDLE handle = CreateFileA(path, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | (readData ? 0 : FILE_SHARE_DELETE);
+    const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (readData ? 0 : FILE_FLAG_BACKUP_SEMANTICS);
+    HANDLE handle = CreateFileA(path, readData ? GENERIC_READ : FILE_READ_ATTRIBUTES,
+                                share, NULL, OPEN_EXISTING, flags, NULL);
     if (handle == INVALID_HANDLE_VALUE) return {};
     NfsFile file(handle);
     if (!ReadIdentity(handle, item, info)) return {};
@@ -226,7 +228,7 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
 	return snapshot;
 }
 
-NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, bool checkExport)
+NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!handle) return {};
@@ -238,13 +240,17 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, b
     g_FileTree.GetNodeFullPath(node, path);
     FileIdentity identity;
     NfsMetadata entry;
-    entry.file = OpenIdentity(path.c_str(), identity, entry.info);
+#ifdef WINNFSD_RACE_TEST
+    extern void NfsTestBeforeFileOpen(const char *, int);
+    if (mode == OpenMode::Read) NfsTestBeforeFileOpen(path.c_str(), 6);
+#endif
+    entry.file = OpenIdentity(path.c_str(), identity, entry.info, mode == OpenMode::Read);
     if (!entry) return {};
     if (!SameFileIdentity(node->data.identity, identity)) {
         RemoveItem(path.c_str());
         return {};
     }
-    if (checkExport && !IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes)) return {};
+    if (mode != OpenMode::InternalPath && !IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes)) return {};
     return entry;
 }
 
@@ -418,12 +424,20 @@ unsigned char *GetMountHandle(const char *path)
 
 bool GetFilePath(unsigned char *handle, std::string &filePath)
 {
-    return static_cast<bool>(g_FileTable.OpenByHandle(handle, filePath, false));
+    return static_cast<bool>(g_FileTable.OpenByHandle(handle, filePath, CFileTable::OpenMode::InternalPath));
 }
 
 NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path)
 {
-    return g_FileTable.OpenByHandle(handle, path, true);
+    return g_FileTable.OpenByHandle(handle, path, CFileTable::OpenMode::Attributes);
+}
+
+NfsFile OpenNfsRead(unsigned char *handle, std::string &path)
+{
+    auto entry = g_FileTable.OpenByHandle(handle, path, CFileTable::OpenMode::Read);
+    // A reparse point's own metadata handle must never supply the target's data.
+    if (entry.info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return {};
+    return std::move(entry.file);
 }
 
 NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle)
