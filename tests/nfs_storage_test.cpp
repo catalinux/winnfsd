@@ -621,6 +621,33 @@ static void checkGuardedSetattr()
     puts("PASS SETATTR: ctime guards, invalid nanoseconds, client times with truncate, and host writer exclusion");
 }
 
+static void checkDotEntries(const Bytes &dir, const Bytes &parent)
+{
+    const uint64_t selfID = get64(request(1, dir, 0), 56);
+    const uint64_t parentID = get64(request(1, parent, 0), 56);
+    CHECK(selfID && parentID);
+    for (unsigned proc : {16, 17}) {
+        Bytes args = dir;
+        for (int i = 0; i < 4; ++i) word(args, 0);
+        word(args, 4096);
+        if (proc == 17) word(args, 4096);
+        const auto reply = request(proc, args, 0);
+        size_t pos = 8 + (get(reply, 4) ? 84 : 0) + 8;
+        for (unsigned i = 1; i <= 2; ++i) {
+            CHECK(get(reply, pos) == 1);
+            CHECK(get64(reply, pos + 4) == (i == 1 ? selfID : parentID));
+            CHECK(get(reply, pos + 12) == i && pos + 20 <= reply.size());
+            CHECK(memcmp(reply.data() + pos + 16, "..", i) == 0);
+            CHECK(get64(reply, pos + 20) == i);
+            pos += 28;
+            if (proc == 17) {
+                CHECK(!get(reply, pos) && !get(reply, pos + 4));
+                pos += 8;
+            }
+        }
+    }
+}
+
 static void checkDirectoryWindows()
 {
     const std::string path = root + "\\window-pages";
@@ -632,6 +659,8 @@ static void checkDirectoryWindows()
     }
 
     const auto dir = lookup("window-pages");
+    checkDotEntries(directory, directory);
+    checkDotEntries(dir, directory);
     auto page = [&](unsigned cookie, unsigned high, unsigned low, unsigned status = 0) {
         Bytes args = dir;
         word(args, 0); word(args, cookie); word(args, high); word(args, low); word(args, 4096);
@@ -747,13 +776,14 @@ static void checkLink(const Bytes &link, const std::string &name)
 static void checkSymlink(const std::string &name)
 {
     const auto path = root + "\\symbolic", target = root + "\\" + name, moved = root + "\\moved";
-    if (!CreateSymbolicLinkA(path.c_str(), name.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) &&
-        !CreateSymbolicLinkA(path.c_str(), name.c_str(), 0)) {
-        CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
-        puts("SKIP symlink test: Windows requires Developer Mode or symlink privilege");
-        return;
-    }
+    auto args = entry("symbolic");
+    for (int i = 0; i < 6; ++i) word(args, 0); // unset sattr3
+    blob(args, name.data(), static_cast<unsigned>(name.size()));
+    const auto created = request(10, args, 0);
+    CHECK(get(created, 4) == 1 && get(created, 8) == NFS3_FHSIZE);
+    request(10, args, 17); // An existing link must not be overwritten.
     const auto link = lookup("symbolic");
+    CHECK(created.size() >= 8 + link.size() && memcmp(created.data() + 8, link.data(), link.size()) == 0);
     checkLink(link, name); // dangling
     save(target, "FIRST", 5);
     checkLink(link, name);

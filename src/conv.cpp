@@ -72,6 +72,12 @@ bool FormatLinkTarget(const char *link, std::wstring target, std::string &result
     }
     // Replace separators before encoding. A CP932 trail byte can also be 0x5c.
     std::replace(target.begin(), target.end(), L'\\', L'/');
+    return EncodeLinkTarget(target, result);
+}
+
+bool EncodeLinkTarget(const std::wstring &target, std::string &result)
+{
+    const UINT cp = GetACP();
     BOOL substituted = FALSE;
     BOOL *usedDefault = cp == CP_UTF8 ? nullptr : &substituted;
     const DWORD flags = cp == CP_UTF8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;

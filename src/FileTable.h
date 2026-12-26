@@ -73,6 +73,7 @@ extern bool FileExists(const char *path);
 bool ResolveFileName(std::string &path);
 uint64_t GetFileID(const BY_HANDLE_FILE_INFORMATION &info);
 uint64_t GetFileID(const char *path);
+uint64_t ParentDirectoryID(const std::string &path, uint64_t self);
 bool ReadHandleIdentity(void *handle, FileIdentity &identity);
 extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check = nullptr);
 unsigned char *GetMountHandle(const char *path);

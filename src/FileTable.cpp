@@ -174,6 +174,16 @@ bool IsNfsPathAllowed(const char *path, bool allowMissing)
     DWORD error = ERROR_SUCCESS;
     std::string resolved;
     if (!ResolveExistingPath(requested, resolved, error)) {
+        if (error == ERROR_CANT_ACCESS_FILE) {
+            // NFS reparse points store link text for the client. Windows cannot
+            // traverse them. Validate the final entry itself, never its target.
+            FileIdentity identity;
+            BY_HANDLE_FILE_INFORMATION info;
+            auto file = OpenIdentity(path, identity, info);
+            FILE_ATTRIBUTE_TAG_INFO tag;
+            return file && GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                tag.ReparseTag == IO_REPARSE_TAG_NFS && IsOpenPathAllowed(file.get(), requested);
+        }
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
         // A dangling final link still has its own identity. Resolve its parent
         // normally, and never retry an existing out-of-export target this way.
@@ -410,6 +420,19 @@ uint64_t GetFileID(const char *path)
     BY_HANDLE_FILE_INFORMATION info;
     auto file = OpenIdentity(path, identity, info);
     return file ? GetFileID(info) : 0;
+}
+
+uint64_t ParentDirectoryID(const std::string &path, uint64_t self)
+{
+    const auto root = ExportRootFor(path);
+    if (root.empty() || path.size() <= root.size()) return self;
+    const auto separator = PathSeparator(path);
+    if (separator == std::string::npos) return self;
+    const auto parent = path.substr(0, (std::max)(separator, root.size()));
+    FileIdentity identity;
+    BY_HANDLE_FILE_INFORMATION info;
+    auto file = OpenIdentity(parent.c_str(), identity, info);
+    return file && IsOpenPathAllowed(file.get(), parent) ? GetFileID(info) : self;
 }
 
 unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check)

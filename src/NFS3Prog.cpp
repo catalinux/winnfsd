@@ -594,6 +594,32 @@ nfsstat3 CNFS3Prog::ProcedureACCESS(void)
     return stat;
 }
 
+// MS-FSCC NFS_SPECFILE_LNK stores the client's target as UTF-16 without a NUL.
+// Unlike a Windows symlink this is interpreted only by the NFS client.
+static constexpr uint64_t kNfsLink = 0x014B4E4C;
+struct NfsLinkBuffer {
+    DWORD tag;
+    WORD length, reserved;
+    uint64_t type;
+    WCHAR target[MAXPATHLEN];
+};
+
+static nfsstat3 ReadNfsLink(const REPARSE_DATA_BUFFER *buffer, DWORD bytes, nfspath3 &data)
+{
+    NfsLinkBuffer link;
+    const size_t header = offsetof(NfsLinkBuffer, target);
+    if (bytes <= header || bytes > sizeof(link) || bytes % sizeof(WCHAR) ||
+        buffer->ReparseDataLength != bytes - 8) return NFS3ERR_IO;
+    memcpy(&link, buffer, bytes);
+    if (link.type != kNfsLink) return NFS3ERR_INVAL;
+    std::wstring target(link.target, (bytes - header) / sizeof(WCHAR));
+    std::string encoded;
+    if (target.find(L'\0') != std::wstring::npos || !EncodeLinkTarget(target, encoded) ||
+        encoded.size() > MAXPATHLEN) return NFS3ERR_IO;
+    data.Set(&encoded[0]);
+    return NFS3_OK;
+}
+
 nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
 {
     PrintLog("READLINK");
@@ -636,7 +662,9 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
                     throw __LINE__;
                 }
                 const bool symlink = lpOutBuffer->ReparseTag == IO_REPARSE_TAG_SYMLINK;
-                if (!symlink && lpOutBuffer->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
+                if (lpOutBuffer->ReparseTag == IO_REPARSE_TAG_NFS) {
+                    stat = ReadNfsLink(lpOutBuffer, bytesReturned, data);
+                } else if (!symlink && lpOutBuffer->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
                     stat = NFS3ERR_INVAL;
                 } else {
                     const size_t base = symlink ?
@@ -1051,67 +1079,67 @@ nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
     return stat;
 }
 
+static nfsstat3 CreateNfsLink(const char *path, const std::string &target)
+{
+    NfsLinkBuffer link = {};
+    const int count = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, target.data(),
+                                         static_cast<int>(target.size()), link.target, MAXPATHLEN);
+    if (!count) return NFS3ERR_INVAL;
+    link.tag = IO_REPARSE_TAG_NFS;
+    link.type = kNfsLink;
+    link.length = static_cast<WORD>(sizeof(link.type) + count * sizeof(WCHAR));
+
+    HANDLE raw = CreateFileA(path, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
+                             FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (raw == INVALID_HANDLE_VALUE) return FileError(GetLastError());
+    NfsFile file(raw);
+    DWORD written;
+    if (DeviceIoControl(raw, FSCTL_SET_REPARSE_POINT, &link, 8 + link.length,
+                        NULL, 0, &written, NULL)) return NFS3_OK;
+    const DWORD error = GetLastError();
+    // Discard only the object we created, even if its parent was renamed.
+    FILE_DISPOSITION_INFO remove = {TRUE};
+    if (!SetFileInformationByHandle(raw, FileDispositionInfo, &remove, sizeof(remove))) return NFS3ERR_IO;
+    return error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION ? NFS3ERR_NOTSUPP : FileError(error);
+}
+
+static nfsstat3 CreateLink(const std::string &dir, const char *path, const std::string &target)
+{
+    if (target.empty() || target.find('\0') != std::string::npos) return NFS3ERR_INVAL;
+    std::string native = target;
+    std::replace(native.begin(), native.end(), '/', '\\');
+    const DWORD attrs = GetFileAttributesA(JoinNfsPath(dir, native).c_str());
+    const DWORD flags = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)
+        ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+#ifdef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+    if (CreateSymbolicLinkA(path, native.c_str(), flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        return NFS3_OK;
+    if (GetLastError() == ERROR_INVALID_PARAMETER) // Older versions of Windows.
+#endif
+    {
+        if (CreateSymbolicLinkA(path, native.c_str(), flags)) return NFS3_OK;
+    }
+    const DWORD error = GetLastError();
+    if (error == ERROR_PRIVILEGE_NOT_HELD) return CreateNfsLink(path, target);
+    return FileError(error);
+}
+
 nfsstat3 CNFS3Prog::ProcedureSYMLINK(void)
 {
     PrintLog("SYMLINK");
-
     post_op_fh3 obj;
-    post_op_attr obj_attributes;
-    wcc_data dir_wcc;
-    nfsstat3 stat;
-
-    diropargs3 where;
+    post_op_attr obj_attributes = {};
+    wcc_data dir_wcc = {};
     symlinkdata3 symlink;
-
-    DWORD targetFileAttr;
-    DWORD dwFlags;
-
     std::string dirName, fullPath;
-    stat = ReadDirectory(dirName, fullPath);
-
+    nfsstat3 stat = ReadDirectory(dirName, fullPath);
     Read(&symlink);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
     const char *path = fullPath.c_str();
-
-    LPCSTR lpSymlinkFileName = path; // symlink (full path)
-
-    // TODO: Maybe revisit this later for a cleaner solution
-    // Convert target path to windows path format, maybe this could also be done
-    // in a safer way by a combination of PathRelativePathTo and GetFullPathName.
-    // Without this conversion nested folder symlinks do not work cross platform.
-    std::string strFromChar;
-    strFromChar.append(symlink.symlink_data.path); // target (should be relative path));
-    std::replace(strFromChar.begin(), strFromChar.end(), '/', '\\');
-    _In_ LPTSTR lpTargetFileName = const_cast<LPSTR>(strFromChar.c_str());
-
-    std::string fullTargetPath = JoinNfsPath(dirName, lpTargetFileName);
-
-    // Relative path do not work with GetFileAttributes (directory are not recognized)
-    // so we normalize the path before calling GetFileAttributes
-    TCHAR fullTargetPathNormalized[MAX_PATH];
-    _In_ LPTSTR fullTargetPathString = const_cast<LPSTR>(fullTargetPath.c_str());
-    GetFullPathName(fullTargetPathString, MAX_PATH, fullTargetPathNormalized, NULL);
-    targetFileAttr = GetFileAttributes(fullTargetPathNormalized);
-
-    dwFlags = 0x0;
-	if (targetFileAttr & FILE_ATTRIBUTE_DIRECTORY) {
-        dwFlags = SYMBOLIC_LINK_FLAG_DIRECTORY;
-    }
-
-    BOOLEAN failed = CreateSymbolicLink(lpSymlinkFileName, lpTargetFileName, dwFlags);
-
-    if (failed != 0) {
-        stat = NFS3_OK;
+    stat = CreateLink(dirName, path, std::string(symlink.symlink_data.path, symlink.symlink_data.length));
+    if (stat == NFS3_OK) {
         obj.handle_follows = GetFileHandle(path, &obj.handle);
         obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes);
-    }
-    else {
-        stat = NFS3ERR_IO;
-        PrintLog("An error occurs or file already exists.");
-        stat = CheckFile(path);
-        if (stat != NFS3_OK) {
-            stat = NFS3ERR_IO;
-        }
     }
 
     dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
@@ -1451,9 +1479,16 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         auto &entry = entries.back();
         entry.name.Set(name.c_str());
         entry.cookie = ++cookie;
+        entry.object.handle_follows = false;
+        // Extended Win32 paths do not interpret dot components. Never cache
+        // synthetic paths or return a parent handle outside the export.
+        if (name == "." || name == "..") {
+            entry.fileid = name == "." ? id : ParentDirectoryID(path, id);
+            ++index;
+            continue;
+        }
         const std::string child = JoinNfsPath(path, name);
         constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
-        entry.object.handle_follows = false;
         if (plus && remaining >= handleBytes) {
             auto file = LookupNfsAttributes(child.c_str(), entry.object.handle.contents);
             if (file) {
