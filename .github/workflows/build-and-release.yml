@@ -1,6 +1,7 @@
 name: Build and Release WinNFSd
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - master
@@ -26,16 +27,17 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Build WinNFSd (Release)
-        run: msbuild src\WinNFSd.sln /p:Configuration=Release
+        run: msbuild src\WinNFSd.sln /p:Configuration=Release /p:PlatformToolset=v143
 
       - name: Upload WinNFSd.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: WinNFSd-Release
           path: src\Release\WinNFSd.exe
+          if-no-files-found: error
 
       - name: Create GitHub Release and upload asset
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: src/Release/WinNFSd.exe
