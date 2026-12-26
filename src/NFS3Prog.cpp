@@ -548,7 +548,7 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     }
 
     // On failure, distinguish a missing or vanished entry from a denied path.
-    if ((stat == NFS3ERR_NOENT || stat == NFS3ERR_IO) && !IsNfsPathAllowed(path, true))
+    if ((stat == NFS3ERR_NOENT || stat == NFS3ERR_IO) && !fullPath.empty() && !IsNfsPathAllowed(path, true))
         stat = NFS3ERR_ACCES;
 
     // Both LOOKUP replies carry post-op attributes of the original directory.
@@ -1992,6 +1992,10 @@ nfsstat3 CNFS3Prog::ReadParent(std::string &dirName, std::string &fullPath,
 
     directory = OpenNfsAttributes(request.dir.contents, dirName);
     if (!directory) return NFS3ERR_STALE;
+    // An unmatched shell glob reaches NFS as a literal name. After validating
+    // the parent, report absence without ever passing a pattern to Win32.
+    if ((m_pParam->nProc == NFSPROC3_LOOKUP || m_pParam->nProc == NFSPROC3_REMOVE) &&
+        name.find_first_of("*?") != std::string::npos) return NFS3ERR_NOENT;
     fullPath = JoinNfsPath(dirName, name);
     return NFS3_OK;
 }

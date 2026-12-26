@@ -236,9 +236,15 @@ static void checkCaseRename(const Bytes &original)
     const auto mixed = request(3, lookup, 0);
     CHECK(mixed.size() >= original.size() + 4);
     CHECK(memcmp(mixed.data() + 4, original.data(), original.size()) == 0);
-    lookup = directory;
-    blob(lookup, "F*", 2);
-    request(3, lookup, 13); // Windows rejects wildcard paths during export validation.
+    for (const char *literal : {"F*", "F?rst", "*.sh", "*.c"}) {
+        lookup = directory;
+        blob(lookup, literal, static_cast<unsigned>(strlen(literal)));
+        const auto missing = request(3, lookup, 2);
+        CHECK(missing.size() == 92 && get(missing, 4) == 1 && get(missing, 8) == 2);
+        const auto removed = request(12, lookup, 2);
+        CHECK(removed.size() == 12 && !get(removed, 4) && !get(removed, 8));
+    }
+    CHECK(contents(root + "\\First") == "DATA"); // No wildcard expansion.
 
     Bytes args = directory;
     for (int i = 0; i < 4; ++i) word(args, 0);
