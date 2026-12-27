@@ -27,6 +27,7 @@
 
 ## CI 与测试
 
+- 在 Windows 上运行 `py -B tests/run_integration.py` 可执行 Node、Python、UNC 和 Vagrant 集成测试。环境要求、单独运行方法和日志位置见[集成测试说明](tests/integration/README.md)。
 - 现有的 AppVeyor 配置会在 Windows 上通过 VirtualBox + Vagrant 运行 connectathon 测试集，对 NFS 行为做较完整验证（见 `appveyor.yml` 与 `tests/bash` 脚本）。
 - 新增的 GitHub Actions workflow（`.github/workflows/build-and-release.yml`）主要负责：在 `windows-latest` 上编译 `WinNFSd.sln`、在每次 push/PR 校验能否成功构建，并在打 tag（`v*`）时自动创建 Release 并上传 `WinNFSd.exe`。\
   中短期内两套 CI 将并存：AppVeyor 偏向回归测试，GitHub Actions 负责快速构建与发布。

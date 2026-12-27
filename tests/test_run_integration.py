@@ -1,0 +1,63 @@
+"""Check failure handling without a running server, share or hypervisor."""
+import contextlib
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from run_integration import Run
+
+
+class IntegrationRunnerTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        self.logs = self.base / "logs"
+        self.logs.mkdir()
+        self.run_tests = Run(self.base, self.logs, 30000)
+
+    def test_native_skip_is_not_unc_success(self):
+        scratch = self.base / "scratch"
+        scratch.mkdir()
+        with patch("run_integration.tempfile.TemporaryDirectory",
+                   return_value=contextlib.nullcontext(str(scratch))), \
+                patch.object(self.run_tests, "command", return_value="UNC mount integration skipped") as cmd:
+            with self.assertRaisesRegex(RuntimeError, "UNC checks did not run"):
+                self.run_tests.unc(r"\\server\share")
+            self.assertEqual(cmd.call_count, 1)
+
+    def test_local_directory_is_not_an_unc_share(self):
+        with self.assertRaisesRegex(ValueError, "standard UNC"):
+            self.run_tests.unc(str(self.base))
+
+    def test_failed_guest_is_destroyed_in_its_own_environment(self):
+        calls = []
+
+        def command(name, args, *, cwd=None, env=None, **options):
+            calls.append(name)
+            if name == "vagrant-suite":
+                return "PASS Git\nPASS Composer\n"
+            self.assertEqual(cwd, self.logs / "guest")
+            self.assertNotIn("VAGRANT_CWD", env)
+            self.assertNotIn("VAGRANT_DOTFILE_PATH", env)
+            self.assertEqual(env["VAGRANT_NO_PLUGINS"], "1")
+            vm_id = cwd / ".vagrant/machines/default/virtualbox/id"
+            if name == "up":
+                vm_id.parent.mkdir(parents=True)
+                vm_id.write_text("test-only")
+            elif name == "destroy":
+                vm_id.unlink()
+
+        overrides = {"VAGRANT_CWD": "other", "VAGRANT_DOTFILE_PATH": "other"}
+        with patch.dict(os.environ, overrides), patch("run_integration.sp.check_output", return_value=b""), \
+                patch.object(Run, "command", side_effect=command), \
+                patch.object(Run, "server", return_value=contextlib.nullcontext()):
+            with self.assertRaisesRegex(RuntimeError, "No result for Connectathon b"):
+                Run(self.base, self.logs, 30000).vagrant()
+        self.assertEqual(calls, ["up", "vagrant-suite", "destroy"])
+
+
+if __name__ == "__main__":
+    unittest.main()
