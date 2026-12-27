@@ -64,3 +64,40 @@ Normal cleanup unmounts NFS, stops the temporary servers and destroys the
 test VM. If interrupted, inspect the printed run's `guest` directory and
 its Vagrant status before removing any files. Only destroy the instance
 belonging to that run. Never run cleanup in the original `tests` environment.
+
+## GitHub Actions
+
+[PR integration](../../.github/workflows/integration-pr.yml) runs the runner
+unit tests and the Node and Python suites on GitHub-hosted Windows for every
+pull request, regardless of target branch. It retains per-command logs and
+the JSON summary for seven days, including after test failures.
+
+[Dedicated integration](../../.github/workflows/integration-dedicated.yml)
+runs UNC and Vagrant together on Sundays at 03:17 UTC. Manual runs use
+**Actions → WinNFSd dedicated integration → Run workflow**. Only the default
+branch is eligible. The job is skipped until explicitly enabled. A skipped
+job does not verify either suite.
+
+### Enabling the dedicated job
+
+1. Use an isolated, disposable Windows x64 runner with the labels
+   `self-hosted`, `windows`, `x64` and `winnfsd-integration`. For a public
+   fork, keep personal and persistent machines disconnected. Restrict
+   runner provisioning to the trusted workflow and default branch outside
+   the repository. Labels and workflow conditions alone do not control
+   which jobs may reach a runner. See [GitHub's runner guidelines](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
+2. Install the prerequisites above in the runner image, including the
+   Python launcher (`py -3`), Node 22 for the UNC checks, PowerShell 7
+   and a current Actions runner. Allow virtualization, the guest downloads
+   and loopback ports. Under the runner account, set
+   `WINNFSD_TEST_UNC_ROOT` to an isolated writable test share if needed.
+   Use disposable data and non-sensitive paths since failures can appear
+   in public job logs. Verify locally with
+   `py -3 -B tests/run_integration.py --suites unc vagrant`.
+3. Once the workflow is on the default branch, enable scheduled workflows
+   in the fork and set the Actions repository variable
+   `WINNFSD_DEDICATED_CI` to `true`. Dispatch the workflow on that branch
+   and check that build, UNC and Vagrant all passed in `results.json`.
+   Only the JSON summary is uploaded for seven days. The two suites
+   run sequentially and a new run waits for the active job to finish.
+   Destroy the disposable host after the job, including on cancellation.
