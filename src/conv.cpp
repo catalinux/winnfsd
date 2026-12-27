@@ -50,6 +50,31 @@ void NormalizeMountSeparators(std::string &path)
     }
 }
 
+// Windows normalizes the link path, but the stored target can mix long
+// names and 8.3 aliases. Query only the link's ancestors, never the target
+// itself. A dangling link must still return its literal unmatched suffix.
+static void MatchShortParents(const std::wstring &source, std::wstring &target)
+{
+    size_t start = 0;
+    for (;;) {
+        const size_t end = source.find(L'\\', start);
+        const size_t targetEnd = target.find(L'\\', start);
+        if (end == std::wstring::npos || targetEnd == std::wstring::npos) return;
+
+        const std::wstring part = target.substr(start, targetEnd - start);
+        const std::wstring name = source.substr(start, end - start);
+        if (CompareStringOrdinal(name.c_str(), -1, part.c_str(), -1, TRUE) != CSTR_EQUAL) {
+            wchar_t path[MAX_PATH];
+            DWORD n = GetShortPathNameW(source.substr(0, end).c_str(), path, MAX_PATH);
+            if (!n || n >= MAX_PATH ||
+                CompareStringOrdinal(PathFindFileNameW(path), -1, part.c_str(), -1, TRUE) != CSTR_EQUAL)
+                return;
+            target.replace(start, part.size(), name);
+        }
+        start = end + 1;
+    }
+}
+
 bool FormatLinkTarget(const char *link, std::wstring target, std::string &result)
 {
     if (target.empty() || target.find(L'\0') != std::wstring::npos) return false;
@@ -65,7 +90,9 @@ bool FormatLinkTarget(const char *link, std::wstring target, std::string &result
         }
         wchar_t source[MAX_PATH], relative[MAX_PATH];
         if (target.size() >= MAX_PATH ||
-            !MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, link, -1, source, MAX_PATH) ||
+            !MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, link, -1, source, MAX_PATH)) return false;
+        MatchShortParents(source, target);
+        if (target.size() >= MAX_PATH ||
             !PathRelativePathToW(relative, source, FILE_ATTRIBUTE_NORMAL,
                                  target.c_str(), FILE_ATTRIBUTE_DIRECTORY)) return false;
         target = relative;

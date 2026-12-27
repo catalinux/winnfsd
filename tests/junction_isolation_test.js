@@ -4,7 +4,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const assert = require('assert');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const root = path.resolve(__dirname, '..', 'build-codex');
 const prefix = `junction-test-${process.pid}`;
@@ -54,8 +54,8 @@ function removeLink() {
     if (!info.isSymbolicLink()) throw Error('refusing to remove non-junction');
     fs.unlinkSync(link);
 }
-async function checkLink(rootHandle,dir) {
-    assert.deepStrictEqual(await lookup(rootHandle,'link'),dir,'target changed link handle');
+async function checkLink(rootHandle,dir,name='link') {
+    assert.deepStrictEqual(await lookup(rootHandle,name),dir,'target changed link handle');
     const {accept,body}=await rpc(nfsPort,100003,3,5,opaque(dir));
     assert.equal(accept,0);
     assert.equal(body.readUInt32BE(0),0,'READLINK failed');
@@ -67,6 +67,29 @@ async function checkLink(rootHandle,dir) {
         assert.deepStrictEqual(target.subarray(0,2).equals(Buffer.from('./')) ? target.subarray(2) : target,
             table, 'READLINK corrupted CP932 target');
     } else assert.equal(path.resolve(exported,target.toString()),inside,'READLINK must be relative to the parent');
+}
+async function checkShortParent(rootHandle) {
+    // Keep the CP932 leaf literal, abbreviate only its ancestor on disk.
+    const shortRoot = execFileSync('cmd.exe', ['/d','/u','/c','for %I in (build-codex) do @echo %~sI'],
+        {cwd:path.dirname(root), windowsVerbatimArguments:true, encoding:'utf16le'}).trim();
+    assert.equal(fs.realpathSync.native(shortRoot),fs.realpathSync.native(root));
+    if (shortRoot.toLowerCase() === fs.realpathSync.native(root).toLowerCase()) {
+        console.log('SKIP 8.3 READLINK: no short directory alias on this volume');
+        return;
+    }
+    const aliasLink = path.join(exported,'link83');
+    const moved = inside+'-saved';
+    fs.symlinkSync(path.join(shortRoot,path.basename(exported),path.basename(inside)),aliasLink,'junction');
+    try {
+        const handle = await lookup(rootHandle,'link83');
+        assert(handle,'8.3 junction lookup failed');
+        await checkLink(rootHandle,handle,'link83');
+        fs.renameSync(inside,moved);
+        try {
+            await checkLink(rootHandle,handle,'link83');
+        } finally { fs.renameSync(moved,inside); }
+        console.log('CP932 READLINK with an 8.3 parent and present or missing target passed');
+    } finally { fs.unlinkSync(aliasLink); }
 }
 async function checkTargetReplacement(rootHandle,dir) {
     const moved=inside+'-saved';
@@ -123,6 +146,7 @@ async function main() {
             const sub=nested.body.subarray(8,8+nested.body.readUInt32BE(4));
             assert.equal(await read(await lookup(sub,'marker.txt')),'inside');
             console.log('CP932 MOUNT via argument, path file, alias and subdirectory passed');
+            await checkShortParent(rootHandle);
         }
         const dir=await lookup(rootHandle,'link');assert(dir,'internal junction lookup failed');
         await checkTargetReplacement(rootHandle,dir);

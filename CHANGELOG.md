@@ -1,5 +1,6 @@
 ## 2026-12-27
 
+- [fix] Return the correct relative NFSv3 READLINK path when junctions use Windows 8.3 aliases for shared parent directories, even if the target is missing.
 - [test] Run Node and Python on pull requests and add opt-in weekly UNC and Vagrant checks on a dedicated Windows runner.
 - [test] Automate Node, Python, UNC and Vagrant integration checks with disposable WinNFSd servers, isolated VM cleanup and per-run results.
 - [test] Cover NFSv3 READ and WRITE boundaries, READDIRPLUS pagination and file handle identity after rename and removal.
