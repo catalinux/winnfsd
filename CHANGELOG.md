@@ -1,3 +1,7 @@
+## 2026-12-27
+
+- [test] Cover NFSv3 READ and WRITE boundaries, READDIRPLUS pagination and file handle identity after rename and removal.
+
 ## 2.4.0 (November 13, 2017)
 
 **BUG FIXES & IMPROVEMENTS:**

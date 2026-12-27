@@ -111,6 +111,12 @@ static void word(Bytes &b, unsigned n)
     for (int shift = 24; shift >= 0; shift -= 8) b.push_back((unsigned char)(n >> shift));
 }
 
+static void word64(Bytes &b, uint64_t value)
+{
+    word(b, static_cast<unsigned>(value >> 32));
+    word(b, static_cast<unsigned>(value));
+}
+
 static unsigned get(const Bytes &b, size_t i)
 {
     CHECK(i + 4 <= b.size());
@@ -539,7 +545,19 @@ static void checkTimestampPrecision()
     puts("PASS GETATTR and WCC preserve subsecond timestamps for files and directories");
 }
 
-static void checkLockedRead()
+static Bytes readRange(Bytes args, uint64_t offset, unsigned count, unsigned status,
+                       uint64_t fileSize)
+{
+    word64(args, offset);
+    word(args, count);
+    const auto reply = request(6, args, status);
+    const size_t pos = 8 + (get(reply, 4) ? 84 : 0);
+    CHECK(reply.size() >= pos);
+    if (!status) CHECK(get(reply, 4) == 1 && get64(reply, 28) == fileSize);
+    return Bytes(reply.begin() + pos, reply.end());
+}
+
+static void checkReadRanges()
 {
     const std::string path = root + "\\locked";
     save(path, "DATAHOST", 8);
@@ -551,13 +569,8 @@ static void checkLockedRead()
     range.Offset = 4;
     CHECK(LockFileEx(host, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 4, 0, &range));
 
-    auto read = [&](unsigned offset, unsigned count, unsigned status) {
-        Bytes args = file;
-        word(args, 0); word(args, offset); word(args, count);
-        const auto reply = request(6, args, status);
-        const size_t pos = 8 + (get(reply, 4) ? 84 : 0);
-        CHECK(reply.size() >= pos);
-        return Bytes(reply.begin() + pos, reply.end());
+    auto read = [&](uint64_t offset, unsigned count, unsigned status) {
+        return readRange(file, offset, count, status, 8);
     };
     CHECK(read(4, 4, 5).empty()); // NFS3ERR_IO, no success body
     CHECK(read(0, 8, 5).empty());
@@ -570,9 +583,29 @@ static void checkLockedRead()
     CHECK(tail.size() == 16 && get(tail, 0) == 4 && get(tail, 4) == 1 &&
           get(tail, 8) == 4 && !memcmp(tail.data() + 12, "HOST", 4));
     CHECK(get(read(0, 0, 0), 4) == 0 && get(read(8, 0, 0), 4) == 1);
-    CHECK(get(read(9, 4, 0), 4) == 1);
+    const auto empty = read(9, 4, 0);
+    CHECK(empty.size() == 12 && get(empty, 0) == 0 && get(empty, 4) == 1 && get(empty, 8) == 0);
+
+    // Only the XDR padding should extend this three-byte slice to four bytes.
+    const auto slice = read(1, 3, 0);
+    CHECK(slice.size() == 16 && get(slice, 0) == 3 && get(slice, 4) == 0 &&
+          get(slice, 8) == 3 && !memcmp(slice.data() + 12, "ATA", 3) && slice[15] == 0);
+
+    // A 32-bit seek would wrap to byte 1 and return data instead of EOF.
+    const auto beyond = read(0x100000001ULL, 4, 0);
+    CHECK(beyond.size() == 12 && get(beyond, 0) == 0 && get(beyond, 4) == 1 && get(beyond, 8) == 0);
+    CHECK(read(0x8000000000000000ULL, 4, 22).empty()); // NFS3ERR_INVAL, no success body
     request(12, entry("locked"), 0);
-    puts("PASS READ: locked range, adjacent prefix, short read, zero count and EOF");
+
+    // One byte beyond the RPC stream's payload limit must leave EOF clear.
+    const unsigned cap = 1024 * 1024 - 512;
+    const std::string pattern(cap + 1, 'A');
+    save(root + "\\large-read", pattern.data(), pattern.size());
+    const auto large = readRange(lookup("large-read"), 0, cap + 1, 0, cap + 1);
+    CHECK(large.size() == 12 + cap && get(large, 0) == cap && get(large, 4) == 0);
+    CHECK(get(large, 8) == cap && !memcmp(large.data() + 12, pattern.data(), cap));
+    request(12, entry("large-read"), 0);
+    puts("PASS READ: locked range, adjacent prefix, short read, zero count, EOF, XDR padding, 64-bit offsets and transfer limit");
 }
 
 static void checkGuardedSetattr()
@@ -723,6 +756,198 @@ static void checkDirectoryWindows()
     for (const auto &name : expected) CHECK(DeleteFileA((path + "\\" + name).c_str()));
     CHECK(RemoveDirectoryA(path.c_str()));
     printf("PASS READDIR: %u native entries scanned for 1100 files across windows\n", work);
+}
+
+struct PlusEntry {
+    std::string name;
+    uint64_t id;
+    Bytes handle;
+};
+
+struct PlusPage {
+    uint64_t cookie = 0, verifier = 0;
+    std::vector<PlusEntry> entries;
+    bool eof = false;
+};
+
+// Decode the wire result independently. dircount includes the list marker,
+// fileid, padded string and cookie. maxcount covers the whole success body.
+static PlusPage readPlus(const PlusPage &cursor, unsigned dircount, unsigned maxcount,
+                         unsigned status = 0)
+{
+    Bytes args = directory;
+    word64(args, cursor.cookie);
+    word64(args, cursor.verifier);
+    word(args, dircount);
+    word(args, maxcount);
+    const auto reply = request(17, args, status);
+    size_t pos = 8 + (get(reply, 4) ? 84 : 0);
+    if (status) {
+        CHECK(pos == reply.size());
+        return {};
+    }
+    if (reply.size() - 4 > maxcount)
+        fprintf(stderr, "READDIRPLUS body %zu > maxcount %u\n", reply.size() - 4, maxcount);
+    CHECK(reply.size() - 4 <= maxcount);
+    PlusPage page;
+    page.verifier = get64(reply, pos);
+    pos += 8;
+    if (cursor.cookie) CHECK(page.verifier == cursor.verifier);
+    size_t used = 0;
+    page.cookie = cursor.cookie;
+    while (get(reply, pos)) {
+        const auto start = pos;
+        PlusEntry item;
+        item.id = get64(reply, pos + 4);
+        const auto length = get(reply, pos + 12);
+        pos += 16;
+        CHECK(length <= reply.size() - pos);
+        item.name.assign(reply.begin() + pos, reply.begin() + pos + length);
+        pos += (length + 3) & ~3u;
+        const auto next = get64(reply, pos);
+        CHECK(next > page.cookie);
+        page.cookie = next;
+        pos += 8;
+        used += pos - start;
+        if (used > dircount)
+            fprintf(stderr, "READDIRPLUS directory bytes %zu > dircount %u\n", used, dircount);
+        CHECK(used <= dircount);
+        if (get(reply, pos)) {
+            CHECK(get64(reply, pos + 56) == item.id);
+            pos += 84;
+        }
+        pos += 4;
+        const auto hasHandle = get(reply, pos);
+        pos += 4;
+        if (hasHandle) {
+            CHECK(get(reply, pos) == NFS3_FHSIZE && pos + 4 + NFS3_FHSIZE <= reply.size());
+            item.handle.assign(reply.begin() + pos, reply.begin() + pos + 4 + NFS3_FHSIZE);
+            pos += 4 + NFS3_FHSIZE;
+        }
+        page.entries.push_back(item);
+    }
+    page.eof = get(reply, pos + 4) != 0;
+    CHECK(pos + 8 == reply.size());
+    return page;
+}
+
+static void checkPlusPagination()
+{
+    const auto parent = directory;
+    const auto path = root + "\\pages";
+    CHECK(CreateDirectoryA(path.c_str(), NULL));
+    directory = lookup("pages");
+    save(path + "\\one", "OLD", 3);
+    save(path + "\\two", "TWO", 3);
+    // Ensure the later rename changes the reported time even on a coarse clock.
+    setModificationTime(path, 1600000000, 0);
+
+    const auto dot = readPlus({}, 32, 4096);
+    CHECK(dot.entries.size() == 1 && dot.entries[0].name == ".");
+    CHECK(!dot.eof);
+    const auto dots = readPlus(dot, 28, 4096);
+    CHECK(dots.entries.size() == 1 && dots.entries[0].name == ".." && !dots.eof);
+
+    // A failed request must not consume the next name. 104 bytes for the
+    // envelope with directory attributes, 28 for the name record, 8 for flags.
+    readPlus(dots, 27, 4096, 10005); // NFS3ERR_TOOSMALL
+    const auto slim = readPlus(dots, 28, 140 + NFS3_FHSIZE);
+    CHECK(slim.entries.size() == 1 && !slim.eof);
+    const auto full = readPlus(dots, 28, 140 + 4 + NFS3_FHSIZE);
+    CHECK(full.entries.size() == 1 && !full.eof && full.cookie == slim.cookie);
+    const auto &first = full.entries[0];
+    CHECK(first.name == slim.entries[0].name && first.id == slim.entries[0].id);
+    CHECK(first.handle == lookup(first.name.c_str()));
+    const auto tail = readPlus(full, 28, 4096);
+    CHECK(tail.eof && tail.entries.size() == 1);
+    const auto &last = tail.entries[0];
+    CHECK((first.name == "one" && last.name == "two") || (first.name == "two" && last.name == "one"));
+    const auto end = readPlus(tail, 0, 20);
+    CHECK(end.eof && end.entries.empty());
+    puts("PASS pagination: READDIRPLUS byte limits, retry, continuation and EOF");
+
+    // A rename invalidates the cursor, but the object and its sibling live on.
+    renameEntry(first.name.c_str(), "new", 0);
+    readPlus(full, 4096, 4096, 10003); // NFS3ERR_BAD_COOKIE
+    const auto fresh = readPlus({}, 4096, 4096);
+    CHECK(fresh.eof && fresh.entries.size() == 4 && fresh.verifier != full.verifier);
+    unsigned found = 0;
+    for (const auto &item : fresh.entries) {
+        if (item.name == "new") {
+            CHECK(item.id == first.id && item.handle == first.handle);
+            found |= 1;
+        } else if (item.name == last.name) {
+            CHECK(item.id == last.id && item.handle == last.handle);
+            found |= 2;
+        } else CHECK(item.name == "." || item.name == "..");
+    }
+    CHECK(found == 3);
+    request(3, entry(first.name.c_str()), 2); // NFS3ERR_NOENT
+    CHECK(get64(request(1, first.handle, 0), 56) == first.id);
+
+    // Reusing the name must not let an old handle address its replacement.
+    request(12, entry("new"), 0);
+    request(1, first.handle, 70); // NFS3ERR_STALE
+    create("new", 1, 0);
+    request(1, first.handle, 70);
+    const auto replacement = lookup("new");
+    CHECK(replacement != first.handle);
+    writeData(replacement, 2, 0);
+    CHECK(contents(path + "\\new") == "DATA" && lookup(last.name.c_str()) == last.handle);
+    request(12, entry("new"), 0);
+    request(12, entry(last.name.c_str()), 0);
+    directory = parent;
+    request(13, entry("pages"), 0);
+    puts("PASS READDIRPLUS after RENAME, stale handle after REMOVE and name reuse");
+}
+
+static void checkWriteBoundaries()
+{
+    const std::string path = root + "\\write-bounds";
+    save(path, "abcdefgh", 8);
+    const auto file = lookup("write-bounds");
+    auto checkFile = [&](const char (&expected)[9]) {
+        CHECK(contents(path) == expected);
+        CHECK(get64(request(1, file, 0), 24) == 8);
+        const auto data = readRange(file, 0, 12, 0, 8);
+        CHECK(data.size() == 20 && get(data, 0) == 8 && get(data, 4) == 1);
+        CHECK(get(data, 8) == 8 && !memcmp(data.data() + 12, expected, 8));
+    };
+
+    // A zero-byte WRITE beyond EOF must preserve both size and data.
+    const auto verifier = commit(file, 0);
+    CHECK(writeData(file, 2, 0, 0, 12, "DATA", 0, 0) == verifier);
+    checkFile("abcdefgh");
+
+    auto writeAt = [&](uint64_t offset, const char *data, unsigned count, unsigned status) {
+        Bytes args = file;
+        word64(args, offset);
+        word(args, count);
+        word(args, 2); // FILE_SYNC
+        blob(args, data, count);
+        return request(7, args, status);
+    };
+    writeAt(1ULL << 63, "NEXT", 4, 22); // NFS3ERR_INVAL
+    checkFile("abcdefgh");
+
+    // An overwrite ends at byte 4 but the file is still eight bytes long.
+    const auto overwrite = writeAt(2, "XY", 2, 0);
+    CHECK(get(overwrite, 4) == 1 && get64(overwrite, 8) == 8);
+    CHECK(get(overwrite, 32) == 1 && get64(overwrite, 56) == 8);
+    checkFile("abXYefgh");
+
+    // A failed flush can still leave a short write visible in both WCC and the file.
+    fault = ShortWriteFlushError;
+    const auto wcc = writeAt(8, "NEXT", 4, 5); // NFS3ERR_IO
+    fault = None;
+    CHECK(contents(path) == "abXYefghNEX");
+    CHECK(wcc.size() == 120 && get(wcc, 4) == 1 && get64(wcc, 8) == 8);
+    CHECK(get(wcc, 32) == 1 && get64(wcc, 56) == 11);
+
+    writeAt(13, "XY", 2, 0);
+    CHECK(contents(path) == std::string("abXYefghNEX\0\0XY", 15));
+    request(12, entry("write-bounds"), 0);
+    puts("PASS WRITE: zero count, 64-bit offset, overwrite, failed flush and gap after EOF");
 }
 
 static void checkSharedWrites()
@@ -1001,11 +1226,13 @@ int main(int argc, char **argv)
         request(12, entry("optional"), 0);
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
-    checkLockedRead();
+    checkReadRanges();
     checkMetadata();
     checkTimestampPrecision();
     checkGuardedSetattr();
     checkDirectoryWindows();
+    checkPlusPagination();
+    checkWriteBoundaries();
     checkSharedWrites();
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
