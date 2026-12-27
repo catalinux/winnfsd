@@ -45,10 +45,7 @@ under `--unc-root` or `WINNFSD_TEST_UNC_ROOT`. By default it uses the local
 drive share for the run's log directory. It never creates an SMB share or
 changes permissions. Supply a standard UNC path if the administrative
 share is unavailable. The Node suite exercises paths over 1,024 characters.
-Windows path resolution can depend on the share and the length of the path.
-In one localhost SMB test, Windows error 58 prevented resolution of a
-278-character path even though directory creation succeeded. A failing
-LOOKUP remains a test failure. The runner logs the export parent length.
+The runner logs the export parent length.
 
 The Vagrant group creates its own headless VirtualBox machine and leaves
 `tests/Vagrantfile` and existing VMs alone. The VM uses NAT, no synced folders
@@ -94,3 +91,32 @@ required.
 Run Vagrant locally with `py -B tests/run_integration.py --suites vagrant`.
 The GitHub-hosted trial timed out waiting for SSH to the nested guest.
 A green UNC run does not cover Vagrant, Connectathon, Git or Composer.
+
+## UNC LOOKUP at 278 characters
+
+Run `py -B tests/run_integration.py --suites unc` and inspect `node-unc.log`.
+The Node test mounts parents of different lengths and looks up the same
+child name. Each successful handle must also identify a directory via
+GETATTR. The test counts UTF-16 code units in the standard UNC path,
+including the two initial backslashes. A custom export path too long to
+construct the shortest case produces an explicit skip for this matrix.
+
+On Windows 10.0 build 26300, localhost SMB created and opened all four
+directories. An independent probe called GetFinalPathNameByHandle with
+FILE_NAME_NORMALIZED on directory handles, both with and without
+FILE_FLAG_OPEN_REPARSE_POINT. The ANSI and Unicode calls agreed.
+
+| UNC length | Normalized final path | LOOKUP at 1baa80e | LOOKUP after fix |
+| ---: | --- | --- | --- |
+| 277 | OK | 0 | 0 |
+| 278 | ERROR_BAD_NET_RESP (58) | NFS3ERR_ACCES (13) | 0 |
+| 279 | OK | 0 | 0 |
+| 299 | OK | 0 | 0 |
+
+At 278, Windows still returned the full normalized name through
+GetFileInformationByHandleEx with FileNormalizedNameInfo. On error 58
+only, the file table accepts an extended UNC name from FILE_NAME_OPENED
+when its server, share and complete path match that normalized name on
+the same handle. The usual export boundary and reparse checks still
+apply. Missing or inconsistent evidence leaves the lookup denied.
+Other Windows builds and SMB providers may succeed on the first call.

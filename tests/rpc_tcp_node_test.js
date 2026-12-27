@@ -250,10 +250,47 @@ async function longDirectory(parentHandle, parentPath) {
  }
 }
 
-async function mountExport() {
- const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from('/test')));
- assert.equal(mount.readUInt32BE(0),0,'MOUNT /test');
+async function mountExport(alias='/test') {
+ const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from(alias)));
+ assert.equal(mount.readUInt32BE(0),0,'MOUNT '+alias);
  return mount.subarray(8,8+mount.readUInt32BE(4));
+}
+
+async function checkUncLookup(exportPath) {
+ if (!exportPath.startsWith('\\\\')) return;
+ // Keep the child name fixed. Change only the depth of the mounted parent.
+ const lengths=[277,278,279,299];
+ const width=Math.min(120,lengths[0]-exportPath.length-3);
+ if (width<1) {
+  console.log('SKIP UNC boundary: export path already too long',exportPath.length);
+  return;
+ }
+ const name='d'.repeat(width);
+ const statuses=[];
+ for (const length of lengths) {
+  const parent='p'.repeat(length-exportPath.length-width-2);
+  const dir=path.join(exportPath,parent);
+  const child=path.join(dir,name);
+  assert.equal(child.length,length);
+  fs.mkdirSync(dir);
+  try {
+   fs.mkdirSync(child);
+   try {
+    const root=await mountExport('/test/'+parent);
+    const reply=await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(root),opaque(Buffer.from(name))]));
+    const status=reply.readUInt32BE(0);
+    console.log('UNC LOOKUP length='+length+' status='+status);
+    statuses.push(status);
+    if (status===0) {
+     const handle=reply.subarray(8,8+reply.readUInt32BE(4));
+     const attrs=await rpc(nfsPort,100003,3,1,opaque(handle));
+     assert.equal(attrs.readUInt32BE(0),0,'GETATTR length='+length);
+     assert.equal(attrs.readUInt32BE(4),2,'expected directory');
+    }
+   } finally { fs.rmdirSync(child); }
+  } finally { fs.rmdirSync(dir); }
+ }
+ assert.deepStrictEqual(statuses,lengths.map(()=>0),'UNC LOOKUP statuses');
 }
 
 async function lookupFile(rootHandle,filename) {
@@ -474,6 +511,7 @@ async function main() {
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
   await udp();
   await nfsRead(fixture,expected,path.basename(listing));
+  await checkUncLookup(exportPath);
   await checkFileSyncRestart(exportPath,async()=>{
    await killServer();
    await startServer();

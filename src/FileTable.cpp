@@ -102,6 +102,26 @@ static bool IsPathUnder(const std::string &root, const std::string &path)
         (path.size() == root.size() || EndsInPathSeparator(root) || path[root.size()] == '\\');
 }
 
+// SMB may report ERROR_BAD_NET_RESP for a normalized final path even though
+// FileNormalizedNameInfo succeeds. Never trust the opened spelling alone.
+static DWORD VerifiedUncPath(HANDLE handle, char *buffer, DWORD capacity)
+{
+    const DWORD length = GetFinalPathNameByHandleA(handle, buffer, capacity, FILE_NAME_OPENED);
+    if (length <= 8 || length >= capacity || strncmp(buffer, "\\\\?\\UNC\\", 8) != 0) return 0;
+
+    // Compare the entire normalized name, including the leading \server\share.
+    std::vector<wchar_t> opened(length);
+    const int chars = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, buffer + 7, length - 7,
+                                          opened.data(), length);
+    if (!chars) return 0;
+    const DWORD bytes = chars * sizeof(wchar_t);
+    std::vector<BYTE> storage(sizeof(FILE_NAME_INFO) + bytes);
+    auto *info = reinterpret_cast<FILE_NAME_INFO *>(storage.data());
+    if (!GetFileInformationByHandleEx(handle, FileNormalizedNameInfo, info, (DWORD)storage.size()) ||
+        info->FileNameLength != bytes || memcmp(info->FileName, opened.data(), bytes) != 0) return 0;
+    return length;
+}
+
 static bool ResolveOpenPath(HANDLE handle, std::string &resolved, DWORD &error)
 {
 #ifdef WINNFSD_STORAGE_TEST
@@ -111,6 +131,10 @@ static bool ResolveOpenPath(HANDLE handle, std::string &resolved, DWORD &error)
     static thread_local char buffer[32768];
     DWORD length = GetFinalPathNameByHandleA(handle, buffer, sizeof(buffer), FILE_NAME_NORMALIZED);
     error = length ? ERROR_SUCCESS : GetLastError();
+    if (error == ERROR_BAD_NET_RESP) {
+        length = VerifiedUncPath(handle, buffer, sizeof(buffer));
+        if (length) error = ERROR_SUCCESS;
+    }
     if (!length || length >= sizeof(buffer)) return false;
     resolved.assign(buffer, length);
     while (resolved.size() > 7 && EndsInPathSeparator(resolved)) resolved.pop_back();

@@ -5,18 +5,6 @@ limits, retry after a small buffer, EOF, rename and handle reuse in the
 [native storage suite](tests/nfs_storage_test.cpp). The remaining pagination
 items below are test gaps. The Windows findings describe observed failures.
 
-## High priority
-
-- [ ] **Pin down the UNC long-path LOOKUP failure.**
-  In the [localhost SMB experiment](tests/integration/README.md), Windows
-  created a 278-character directory path but returned error 58 when asked
-  for its final path, even without WinNFSd. A 299-character case passed.
-  The [manual UNC run](https://github.com/catalinux/winnfsd/actions/runs/52105108529)
-  passed with a different export depth. Keep the 1,024+ character test and
-  add a focused reproducer that varies only the export depth. Record the
-  Windows version, path lengths, final-path result and NFS LOOKUP status
-  for each case before attributing the failure to the server.
-
 ## Medium priority
 
 - [ ] **Retry a WRITE after losing its reply.**
@@ -104,3 +92,8 @@ no stale name.
 FILE_SYNC overwrite and extension across forced server restarts on local
 and UNC exports. It checks stale handles, fresh GETATTR sizes and the full
 READ result. Power loss remains outside this process-level test.
+
+The [UNC LOOKUP regression](tests/integration/README.md#unc-lookup-at-278-characters)
+covers four path lengths, including the 278-character case where Windows
+returned error 58 during final path resolution. The file table checks the
+normalized name on the same handle before accepting an alternative result.
