@@ -1,5 +1,7 @@
 ## 2026-12-27
 
+- [docs] Track NFSv3 test gaps and distinguish UNC path resolution failures from short-path storage test failures on Windows.
+- [test] Run weekly UNC checks on a fresh GitHub-hosted Windows VM and keep Vagrant local.
 - [fix] Return the correct relative NFSv3 READLINK path when junctions use Windows 8.3 aliases for shared parent directories, even if the target is missing.
 - [test] Run Node and Python on pull requests and add opt-in weekly UNC and Vagrant checks on a dedicated Windows runner.
 - [test] Automate Node, Python, UNC and Vagrant integration checks with disposable WinNFSd servers, isolated VM cleanup and per-run results.

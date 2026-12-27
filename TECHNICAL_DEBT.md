@@ -1,9 +1,9 @@
 # Technical debt
 
-Reviewed at `abdd162`. Commit `1dea81c` already covers READDIRPLUS byte
+Reviewed against `aa7a1a7`. Commit `1dea81c` already covers READDIRPLUS byte
 limits, retry after a small buffer, EOF, rename and handle reuse in the
 [native storage suite](tests/nfs_storage_test.cpp). The remaining pagination
-items below are test gaps. The UNC item has a recorded failure.
+items below are test gaps. The Windows findings describe observed failures.
 
 ## High priority
 
@@ -31,15 +31,15 @@ items below are test gaps. The UNC item has a recorded failure.
   `NFS3ERR_BAD_COOKIE` without a partial success body. Restart at cookie zero
   and check that the new name appears exactly once and the old name is absent.
 
-- [ ] **Isolate the UNC long-path LOOKUP failure.**
-  The [integration notes](tests/integration/README.md) record Windows error 58
-  on a 278-character path after directory creation succeeded on localhost SMB.
-  Reproduce with the `unc` suite, varying export depth while keeping the
-  relative name fixed. Compare direct Windows access with NFS LOOKUP and
-  record the first failing call, path length and error. Verify any fix with
-  the reproducer and the existing 1,024+ character case. If Windows itself
-  rejects the path, document the affected configuration and retain the failing
-  check.
+- [ ] **Pin down the UNC long-path LOOKUP failure.**
+  In the [localhost SMB experiment](tests/integration/README.md), Windows
+  created a 278-character directory path but returned error 58 when asked
+  for its final path, even without WinNFSd. A 299-character case passed.
+  The [manual UNC run](https://github.com/catalinux/winnfsd/actions/runs/52105108529)
+  passed with a different export depth. Keep the 1,024+ character test and
+  add a focused reproducer that varies only the export depth. Record the
+  Windows version, path lengths, final-path result and NFS LOOKUP status
+  for each case before attributing the failure to the server.
 
 ## Medium priority
 
@@ -57,12 +57,21 @@ items below are test gaps. The UNC item has a recorded failure.
   last writer's bytes in the overlap and both non-overlapping regions.
 
 - [ ] **Isolate concurrent native test runs.**
-  During the mutation experiment, simultaneous [runner](tests/run_tests.cmd)
-  processes chose identical temporary directory names and failed before
-  compilation. Allocate a unique fixture directory atomically and isolate
-  build outputs per invocation. Start two runs in the same checkout with
-  the same temporary root and verify that both complete all five suites
+  Concurrent runs hit a temporary directory collision during mutation
+  testing. The [native runner](tests/run_tests.cmd) also shares one build
+  directory across invocations. Retry fixture creation on a name collision
+  and isolate build outputs per invocation. Start two runs in the same checkout
+  with the same temporary root and verify that both complete all five suites
   without sharing binaries or deleting each other's fixtures.
+
+- [ ] **Make native storage tests work under a short Windows temp path.**
+  The [hosted trial](https://github.com/catalinux/winnfsd/actions/runs/52103775005)
+  failed in `nfs_storage_test` when CREATE returned `NFS3ERR_STALE` (70).
+  A local run with an 8.3 alias for the temporary directory reproduced it.
+  The [UNC workflow](.github/workflows/integration-dedicated.yml) uses
+  `runner.temp` to avoid that alias. Run the same fixture via both names and
+  check how the export root and handles are constructed. The READLINK fix
+  in `813529f` covers a different operation.
 
 - [ ] **Resume an unchanged listing after cache eviction.**
   Extend `checkDirectoryWindows` to save a cursor beyond the first 1,024
