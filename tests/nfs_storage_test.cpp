@@ -8,13 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <process.h>
 #include <string>
+#include <thread>
 #include <vector>
 #include <winioctl.h>
 #ifdef WINNFSD_RPC_TEST
 #include "../src/RPCServer.h"
-#include <thread>
 #endif
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -78,6 +79,9 @@ void NfsTestDirectoryScan()
     }
 }
 
+// Only the delayed writer waits, after seeking on its own handle.
+static thread_local std::function<void()> beforeWrite;
+
 BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPOVERLAPPED)
 {
     if (fault == StopBeforeWrite) _exit(80);
@@ -93,6 +97,7 @@ BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPO
         CHECK(WriteFile(host, "TAIL", 4, &n, NULL) && n == 4);
         CHECK(CloseHandle(host));
     }
+    if (beforeWrite) beforeWrite();
     const bool shortWrite = fault == ShortWrite || fault == ShortWriteFlushError;
     return WriteFile(file, data, shortWrite ? size - 1 : size, written, NULL);
 }
@@ -1049,6 +1054,57 @@ static void checkLargeWrites()
     puts("PASS sparse WRITE across and above 4 GiB, GETATTR, READ and low-offset sentinel");
 }
 
+static void checkOverlappingWrites(bool nfsLast)
+{
+    const auto path = root + "\\overlap";
+    save(path, "0------7", 8);
+    const auto file = lookup("overlap");
+    const auto verifier = commit(file, 0);
+    const unsigned before = flushes;
+    auto write = [&](bool nfs) {
+        if (nfs) {
+            CHECK(writeData(file, 2, 0, 4, 1, "ABCD") == verifier);
+            return;
+        }
+        HANDLE host = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(host != INVALID_HANDLE_VALUE);
+        CHECK(SetFilePointer(host, 3, NULL, FILE_BEGIN) == 3);
+        if (beforeWrite) beforeWrite();
+        DWORD written = 0;
+        CHECK(WriteFile(host, "wxyz", 4, &written, NULL) && written == 4);
+        CHECK(FlushFileBuffers(host) && CloseHandle(host));
+    };
+
+    HANDLE ready = CreateEvent(NULL, FALSE, FALSE, NULL);
+    HANDLE resume = CreateEvent(NULL, FALSE, FALSE, NULL);
+    CHECK(ready && resume);
+    std::thread delayed([&] {
+        beforeWrite = [&] {
+            CHECK(SetEvent(ready));
+            CHECK(WaitForSingleObject(resume, 10000) == WAIT_OBJECT_0);
+        };
+        write(nfsLast);
+    });
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    write(!nfsLast);
+    CHECK(contents(path) == (nfsLast ? "0--wxyz7" : "0ABCD--7"));
+    CHECK(SetEvent(resume));
+    delayed.join();
+    CHECK(CloseHandle(ready) && CloseHandle(resume));
+
+    // Only bytes 3 and 4 belong to both writers. Keep both outer sentinels.
+    const char *expected = nfsLast ? "0ABCDyz7" : "0ABwxyz7";
+    CHECK(flushes == before + 1 && contents(path) == expected);
+    CHECK(get64(request(1, file, 0), 24) == 8);
+    const auto data = readRange(file, 0, 12, 0, 8);
+    CHECK(data.size() == 20 && get(data, 0) == 8 && get(data, 4) == 1 && get(data, 8) == 8);
+    CHECK(!memcmp(data.data() + 12, expected, 8));
+    request(12, entry("overlap"), 0);
+    printf("PASS overlapping WRITE: %s last, counts, size and intact adjacent bytes\n",
+           nfsLast ? "NFS" : "Windows");
+}
+
 static void checkSharedWrites()
 {
     const std::string path = root + "\\shared";
@@ -1335,6 +1391,8 @@ int main(int argc, char **argv)
     checkWriteBoundaries();
     checkLargeWrites();
     checkSharedWrites();
+    checkOverlappingWrites(false);
+    checkOverlappingWrites(true);
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
     CHECK(RemoveDirectoryA(root.c_str()));

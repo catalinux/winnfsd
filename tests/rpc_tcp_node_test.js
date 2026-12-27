@@ -305,24 +305,58 @@ function skipAttributes(reply,pos,size) {
  return pos+4+present*size;
 }
 
+async function writeNfsFileSync(handle,offset,data) {
+ const FILE_SYNC=2;
+ const payload=Buffer.from(data);
+ const write=await rpc(nfsPort,100003,3,7,Buffer.concat([
+  opaque(handle),words(0,offset,payload.length,FILE_SYNC),opaque(payload)
+ ]));
+ assert.equal(write.readUInt32BE(0),0,'WRITE status');
+ const pos=skipAttributes(write,skipAttributes(write,4,24),84); // pre/post WCC
+ assert.equal(write.length,pos+16,'WRITE count, commitment and verifier');
+ assert.equal(write.readUInt32BE(pos),payload.length,'acknowledged bytes');
+ assert.equal(write.readUInt32BE(pos+4),FILE_SYNC,'WRITE commitment');
+ return write.subarray(pos+8);
+}
+
+async function checkFileImage(handle,bytes) {
+ const attrs=await rpc(nfsPort,100003,3,1,opaque(handle));
+ assert.equal(attrs.readUInt32BE(0),0,'GETATTR');
+ assert.equal(attrs.readBigUInt64BE(24),BigInt(bytes.length),'size');
+ const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,4096)]));
+ assert.equal(read.readUInt32BE(0),0,'READ');
+ const body=skipAttributes(read,4,84);
+ assert.equal(read.readUInt32BE(body),bytes.length,'READ count');
+ assert.equal(read.readUInt32BE(body+4),1,'READ EOF');
+ assert.deepStrictEqual(read.subarray(body+8),opaque(bytes),'file contents');
+}
+
+async function checkOverlappingWrites(exportPath) {
+ const filename='overlap.bin', fixture=path.join(exportPath,filename);
+ fs.writeFileSync(fixture,'0------7',{flag:'wx'});
+ const handle=await lookupFile(await mountExport(),filename);
+ // Each rpc() opens a separate TCP connection. Reply order cannot tell us
+ // which WRITE ran last, but the overlap must come from one complete WRITE.
+ const [first,second]=await Promise.all([
+  writeNfsFileSync(handle,1,'ABCD'),writeNfsFileSync(handle,3,'wxyz')
+ ]);
+ assert.deepStrictEqual(first,second,'WRITE verifiers');
+ const actual=fs.readFileSync(fixture);
+ assert(actual.equals(Buffer.from('0ABCDyz7')) || actual.equals(Buffer.from('0ABwxyz7')),
+        'unexpected bytes after overlapping WRITEs: '+actual.toString('hex'));
+ await checkFileImage(handle,actual);
+ console.log('PASS overlapping WRITE on two TCP connections');
+}
+
 async function checkFileSyncRestart(exportPath,restart) {
- const FILE_SYNC=2, filename='sync.bin';
+ const filename='sync.bin';
  fs.writeFileSync(path.join(exportPath,filename),'HEADoldTAIL',{flag:'wx'});
  let handle=await lookupFile(await mountExport(),filename);
  for (const [scenario,offset,data,expected] of [
   ['overwrite',4,'NEW','HEADNEWTAIL'],
   ['extend',13,'end','HEADNEWTAIL\0\0end']
  ]) {
-  const payload=Buffer.from(data);
-  const write=await rpc(nfsPort,100003,3,7,Buffer.concat([
-   opaque(handle),words(0,offset,payload.length,FILE_SYNC),opaque(payload)
-  ]));
-  assert.equal(write.readUInt32BE(0),0,'WRITE status');
-  const pos=skipAttributes(write,skipAttributes(write,4,24),84); // pre/post WCC
-  assert.equal(write.length,pos+16,'WRITE count, commitment and verifier');
-  assert.equal(write.readUInt32BE(pos),payload.length,'acknowledged bytes');
-  assert.equal(write.readUInt32BE(pos+4),FILE_SYNC,'WRITE commitment');
-
+  await writeNfsFileSync(handle,offset,data);
   // Do not issue COMMIT or inspect the file between acknowledgement and termination.
   await restart();
   const previous=handle;
@@ -331,16 +365,7 @@ async function checkFileSyncRestart(exportPath,restart) {
   const stale=await rpc(nfsPort,100003,3,1,opaque(previous));
   assert.equal(stale.readUInt32BE(0),70,'pre-restart handle must be stale');
 
-  const attrs=await rpc(nfsPort,100003,3,1,opaque(handle));
-  assert.equal(attrs.readUInt32BE(0),0,'GETATTR after restart');
-  const bytes=Buffer.from(expected);
-  assert.equal(attrs.readBigUInt64BE(24),BigInt(bytes.length),'size after restart');
-  const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,4096)]));
-  assert.equal(read.readUInt32BE(0),0,'READ after restart');
-  const body=skipAttributes(read,4,84);
-  assert.equal(read.readUInt32BE(body),bytes.length,'READ count');
-  assert.equal(read.readUInt32BE(body+4),1,'READ EOF');
-  assert.deepStrictEqual(read.subarray(body+8),opaque(bytes),'file contents after restart');
+  await checkFileImage(handle,Buffer.from(expected));
   console.log('PASS FILE_SYNC '+scenario+' after forced server restart');
  }
 }
@@ -512,6 +537,7 @@ async function main() {
   await udp();
   await nfsRead(fixture,expected,path.basename(listing));
   await checkUncLookup(exportPath);
+  await checkOverlappingWrites(exportPath);
   await checkFileSyncRestart(exportPath,async()=>{
    await killServer();
    await startServer();

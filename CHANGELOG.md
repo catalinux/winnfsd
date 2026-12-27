@@ -1,5 +1,6 @@
 ## 2026-12-27
 
+- [test] Verify overlapping Windows and NFS writes in both orders and concurrent FILE_SYNC requests over separate TCP connections.
 - [fix] Recover UNC LOOKUP on Windows error 58 when the same handle independently confirms the complete normalized path. Add regression checks at four path lengths.
 - [test] Verify acknowledged NFSv3 FILE_SYNC overwrites and extensions after forced server restarts on local and UNC exports.
 - [test] Verify that READDIR and READDIRPLUS reject a page changed by a mid-scan rename and return the complete updated listing on restart.

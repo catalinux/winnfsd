@@ -14,12 +14,6 @@ items below are test gaps. The Windows findings describe observed failures.
   count and verifier, then confirm through READ and GETATTR that the file
   grew only once and adjacent bytes are intact.
 
-- [ ] **Exercise overlapping writes to the same file.**
-  `checkSharedWrites` exercises disjoint Windows and NFS writes. Use a
-  barrier to pause one writer before its write, complete the other, then
-  resume the first. Repeat in reverse order. Verify both byte counts, the
-  last writer's bytes in the overlap and both non-overlapping regions.
-
 - [ ] **Isolate concurrent native test runs.**
   Concurrent runs hit a temporary directory collision during mutation
   testing. The [native runner](tests/run_tests.cmd) also shares one build
@@ -97,3 +91,10 @@ The [UNC LOOKUP regression](tests/integration/README.md#unc-lookup-at-278-charac
 covers four path lengths, including the 278-character case where Windows
 returned error 58 during final path resolution. The file table checks the
 normalized name on the same handle before accepting an alternative result.
+
+The [native storage test](tests/nfs_storage_test.cpp) pauses one writer
+after seeking, completes the other write, then releases the first. Both
+Windows-last and NFS-last runs verify the two-byte overlap, adjacent
+ranges, file size and readback. The [Node test](tests/rpc_tcp_node_test.js)
+also sends overlapping FILE_SYNC requests on two TCP connections and
+checks that the host and NFS agree on one of the two complete results.
