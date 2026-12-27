@@ -16,13 +16,6 @@ items below are test gaps. The Windows findings describe observed failures.
   READ and GETATTR. This covers process failure only. Power loss requires
   a separate storage test.
 
-- [ ] **Check valid writes across the 4 GiB boundary.**
-  `checkWriteBoundaries` rejects offset 2^63, but a truncated valid offset
-  could silently overwrite the start of a file. On a sparse test file,
-  write distinct bytes across 4 GiB and again above it. Verify the returned
-  counts, READ data, 64-bit GETATTR size and an unchanged sentinel at the
-  corresponding low offset. Skip explicitly if sparse files are unavailable.
-
 - [ ] **Detect a directory change while a page is being built.**
   Existing tests rename files between requests. Use `NfsTestDirectoryScan`
   to trigger a single host-side rename during enumeration and ensure the
@@ -110,3 +103,10 @@ The two cases missed at `1200180` are covered by
 A zero-byte WRITE beyond EOF preserves the file, and a middle overwrite
 reports the full file size in WCC. Both cases verify subsequent GETATTR
 and READ results.
+
+[`checkLargeWrites`](tests/nfs_storage_test.cpp) issues two four-byte
+FILE_SYNC writes to a sparse file, starting two bytes below 4 GiB and
+four bytes above it. The test checks the acknowledged counts, verifier,
+64-bit GETATTR sizes, READ data, EOF and zero-filled gap. An unchanged
+marker at offset 4 guards against a second write wrapping to 32 bits.
+The test reports a skip when the filesystem does not support sparse files.

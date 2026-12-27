@@ -1,5 +1,6 @@
 ## 2026-12-27
 
+- [test] Verify NFSv3 writes across and above 4 GiB on a sparse file, including 64-bit sizes, readback and preservation of low-offset data.
 - [docs] Track NFSv3 test gaps and distinguish UNC path resolution failures from short-path storage test failures on Windows.
 - [test] Run weekly UNC checks on a fresh GitHub-hosted Windows VM and keep Vagrant local.
 - [fix] Return the correct relative NFSv3 READLINK path when junctions use Windows 8.3 aliases for shared parent directories, even if the target is missing.

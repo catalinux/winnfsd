@@ -11,6 +11,7 @@
 #include <process.h>
 #include <string>
 #include <vector>
+#include <winioctl.h>
 #ifdef WINNFSD_RPC_TEST
 #include "../src/RPCServer.h"
 #include <thread>
@@ -177,10 +178,10 @@ static Bytes create(const char *name, unsigned mode, unsigned status, unsigned v
 }
 
 static Bytes writeData(Bytes b, unsigned stable, unsigned status, unsigned count = 4,
-                       unsigned offset = 0, const char (&payload)[5] = "DATA",
+                       uint64_t offset = 0, const char (&payload)[5] = "DATA",
                        unsigned payloadLength = 4, unsigned expectedWritten = 4)
 {
-    word(b, 0); word(b, offset); word(b, count); word(b, stable);
+    word64(b, offset); word(b, count); word(b, stable);
     blob(b, payload, payloadLength);
     Bytes reply = request(7, b, status);
     if (status) return {};
@@ -950,6 +951,50 @@ static void checkWriteBoundaries()
     puts("PASS WRITE: zero count, 64-bit offset, overwrite, failed flush and gap after EOF");
 }
 
+static void checkLargeWrites()
+{
+    const std::string path = root + "\\large-write";
+    save(path, "HEADKEEP", 8);
+    HANDLE host = CreateFileA(path.c_str(), GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(host != INVALID_HANDLE_VALUE);
+    DWORD returned = 0;
+    BOOL sparse = DeviceIoControl(host, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &returned, NULL);
+    DWORD error = sparse ? ERROR_SUCCESS : GetLastError();
+    CHECK(CloseHandle(host));
+    if (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED) {
+        CHECK(DeleteFileA(path.c_str()));
+        printf("SKIP large WRITE: sparse files unavailable (Windows %lu)\n", error);
+        return;
+    }
+    CHECK(sparse);
+    DWORD attributes = GetFileAttributesA(path.c_str());
+    CHECK(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_SPARSE_FILE));
+
+    const auto file = lookup("large-write");
+    const auto verifier = commit(file, 0);
+    constexpr uint64_t boundary = 1ULL << 32;
+    auto checkRead = [&](uint64_t offset, const char *expected, unsigned length, uint64_t size) {
+        const auto data = readRange(file, offset, length, 0, size);
+        CHECK(get(data, 0) == length && get(data, 4) == (offset + length == size));
+        CHECK(get(data, 8) == length && data.size() >= 12 + length);
+        CHECK(!memcmp(data.data() + 12, expected, length));
+    };
+
+    // The first WRITE starts below 4 GiB but its end needs a 64-bit size.
+    CHECK(writeData(file, 2, 0, 4, boundary - 2, "ABCD") == verifier);
+    CHECK(get64(request(1, file, 0), 24) == boundary + 2);
+    checkRead(boundary - 2, "ABCD", 4, boundary + 2);
+
+    // Losing the high word would overwrite KEEP at offset 4.
+    CHECK(writeData(file, 2, 0, 4, boundary + 4, "WXYZ") == verifier);
+    CHECK(get64(request(1, file, 0), 24) == boundary + 8);
+    checkRead(0, "HEADKEEP", 8, boundary + 8);
+    checkRead(boundary + 4, "WXYZ", 4, boundary + 8);
+    checkRead(boundary - 2, "ABCD\0\0WXYZ", 10, boundary + 8);
+    request(12, entry("large-write"), 0);
+    puts("PASS sparse WRITE across and above 4 GiB, GETATTR, READ and low-offset sentinel");
+}
+
 static void checkSharedWrites()
 {
     const std::string path = root + "\\shared";
@@ -1233,6 +1278,7 @@ int main(int argc, char **argv)
     checkDirectoryWindows();
     checkPlusPagination();
     checkWriteBoundaries();
+    checkLargeWrites();
     checkSharedWrites();
     checkSymlink("target");
     CHECK(DeleteFileA(other.c_str()) && DeleteFileA((root + "\\state").c_str()));
