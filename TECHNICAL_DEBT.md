@@ -16,14 +16,6 @@ items below are test gaps. The Windows findings describe observed failures.
   READ and GETATTR. This covers process failure only. Power loss requires
   a separate storage test.
 
-- [ ] **Detect a directory change while a page is being built.**
-  Existing tests rename files between requests. Use `NfsTestDirectoryScan`
-  to trigger a single host-side rename during enumeration and ensure the
-  directory timestamp changes. Exercise both READDIR and READDIRPLUS.
-  Verify that [ReadDirectoryEntries](src/NFS3Prog.cpp) returns
-  `NFS3ERR_BAD_COOKIE` without a partial success body. Restart at cookie zero
-  and check that the new name appears exactly once and the old name is absent.
-
 - [ ] **Pin down the UNC long-path LOOKUP failure.**
   In the [localhost SMB experiment](tests/integration/README.md), Windows
   created a 278-character directory path but returned error 58 when asked
@@ -110,3 +102,9 @@ four bytes above it. The test checks the acknowledged counts, verifier,
 64-bit GETATTR sizes, READ data, EOF and zero-filled gap. An unchanged
 marker at offset 4 guards against a second write wrapping to 32 bits.
 The test reports a skip when the filesystem does not support sparse files.
+
+[`checkRenameDuringScan`](tests/nfs_storage_test.cpp) renames a file on
+the host during both READDIR and READDIRPLUS enumeration. Each request
+must return NFS3ERR_BAD_COOKIE without a partial page. Restarting at
+cookie zero must list the new name and its sibling exactly once, with
+no stale name.

@@ -66,9 +66,16 @@ bool NfsTestFailCreateLookup()
     return fault == FailCreateLookup;
 }
 
+static std::string renameOnScan;
+
 void NfsTestDirectoryScan()
 {
     ++directoryScans;
+    if (!renameOnScan.empty() && directoryScans == 2) {
+        // The first name is already buffered. Change the directory outside NFS.
+        CHECK(MoveFileA((renameOnScan + "\\old").c_str(), (renameOnScan + "\\new").c_str()));
+        renameOnScan.clear();
+    }
 }
 
 BOOL NfsTestWrite(HANDLE file, const void *data, DWORD size, DWORD *written, LPOVERLAPPED)
@@ -759,38 +766,41 @@ static void checkDirectoryWindows()
     printf("PASS READDIR: %u native entries scanned for 1100 files across windows\n", work);
 }
 
-struct PlusEntry {
+struct DirectoryEntry {
     std::string name;
     uint64_t id;
     Bytes handle;
 };
 
-struct PlusPage {
+struct DirectoryPage {
     uint64_t cookie = 0, verifier = 0;
-    std::vector<PlusEntry> entries;
+    std::vector<DirectoryEntry> entries;
     bool eof = false;
 };
 
-// Decode the wire result independently. dircount includes the list marker,
-// fileid, padded string and cookie. maxcount covers the whole success body.
-static PlusPage readPlus(const PlusPage &cursor, unsigned dircount, unsigned maxcount,
-                         unsigned status = 0)
+// Both replies encode the same names and cookies. Only READDIRPLUS adds
+// per-entry attributes and handles, and a separate budget for directory data.
+static DirectoryPage readPage(unsigned proc, const DirectoryPage &cursor, unsigned count,
+                              unsigned maxcount, unsigned status)
 {
+    const bool plus = proc == 17;
     Bytes args = directory;
     word64(args, cursor.cookie);
     word64(args, cursor.verifier);
-    word(args, dircount);
-    word(args, maxcount);
-    const auto reply = request(17, args, status);
+    word(args, count);
+    if (plus) word(args, maxcount);
+    const auto reply = request(proc, args, status);
+    CHECK(get(reply, 4) <= 1);
     size_t pos = 8 + (get(reply, 4) ? 84 : 0);
     if (status) {
-        CHECK(pos == reply.size());
+        CHECK(pos == reply.size()); // Only status and post_op_attr, no partial page.
         return {};
     }
-    if (reply.size() - 4 > maxcount)
-        fprintf(stderr, "READDIRPLUS body %zu > maxcount %u\n", reply.size() - 4, maxcount);
-    CHECK(reply.size() - 4 <= maxcount);
-    PlusPage page;
+    const unsigned limit = plus ? maxcount : count;
+    if (reply.size() - 4 > limit)
+        fprintf(stderr, "procedure %u body %zu > limit %u\n", proc, reply.size() - 4, limit);
+    CHECK(reply.size() - 4 <= limit);
+    DirectoryPage page;
     page.verifier = get64(reply, pos);
     pos += 8;
     if (cursor.cookie) CHECK(page.verifier == cursor.verifier);
@@ -798,7 +808,8 @@ static PlusPage readPlus(const PlusPage &cursor, unsigned dircount, unsigned max
     page.cookie = cursor.cookie;
     while (get(reply, pos)) {
         const auto start = pos;
-        PlusEntry item;
+        page.entries.emplace_back();
+        auto &item = page.entries.back();
         item.id = get64(reply, pos + 4);
         const auto length = get(reply, pos + 12);
         pos += 16;
@@ -809,10 +820,11 @@ static PlusPage readPlus(const PlusPage &cursor, unsigned dircount, unsigned max
         CHECK(next > page.cookie);
         page.cookie = next;
         pos += 8;
+        if (!plus) continue;
         used += pos - start;
-        if (used > dircount)
-            fprintf(stderr, "READDIRPLUS directory bytes %zu > dircount %u\n", used, dircount);
-        CHECK(used <= dircount);
+        if (used > count)
+            fprintf(stderr, "READDIRPLUS directory bytes %zu > dircount %u\n", used, count);
+        CHECK(used <= count);
         if (get(reply, pos)) {
             CHECK(get64(reply, pos + 56) == item.id);
             pos += 84;
@@ -825,11 +837,53 @@ static PlusPage readPlus(const PlusPage &cursor, unsigned dircount, unsigned max
             item.handle.assign(reply.begin() + pos, reply.begin() + pos + 4 + NFS3_FHSIZE);
             pos += 4 + NFS3_FHSIZE;
         }
-        page.entries.push_back(item);
     }
     page.eof = get(reply, pos + 4) != 0;
     CHECK(pos + 8 == reply.size());
     return page;
+}
+
+static DirectoryPage readPlus(const DirectoryPage &cursor, unsigned dircount, unsigned maxcount,
+                              unsigned status = 0)
+{
+    return readPage(17, cursor, dircount, maxcount, status);
+}
+
+static void checkRenameDuringScan()
+{
+    const auto parent = directory;
+    for (unsigned proc : {16, 17}) {
+        const auto name = "scan-" + std::to_string(proc);
+        const auto path = root + "\\" + name;
+        CHECK(CreateDirectoryA(path.c_str(), NULL));
+        directory = lookup(name.c_str());
+        save(path + "\\old", "A", 1);
+        save(path + "\\sibling", "B", 1);
+        // Backdate the directory so even a coarse clock observes the rename.
+        setModificationTime(path, 1600000000, 0);
+        const auto before = get64(request(1, directory, 0), 72);
+
+        directoryScans = 0;
+        renameOnScan = path;
+        readPage(proc, {}, 4096, 4096, 10003); // NFS3ERR_BAD_COOKIE
+        CHECK(renameOnScan.empty());
+        CHECK(get64(request(1, directory, 0), 72) != before);
+
+        const auto fresh = readPage(proc, {}, 4096, 4096, 0);
+        CHECK(fresh.eof);
+        std::vector<std::string> names;
+        for (const auto &item : fresh.entries) names.push_back(item.name);
+        std::sort(names.begin(), names.end());
+        const std::vector<std::string> expected = {".", "..", "new", "sibling"};
+        CHECK(names == expected);
+
+        request(12, entry("new"), 0);
+        request(12, entry("sibling"), 0);
+        directory = parent;
+        request(13, entry(name.c_str()), 0);
+        printf("PASS %s: mid-scan rename, BAD_COOKIE without a partial page and clean restart\n",
+               proc == 17 ? "READDIRPLUS" : "READDIR");
+    }
 }
 
 static void checkPlusPagination()
@@ -1277,6 +1331,7 @@ int main(int argc, char **argv)
     checkGuardedSetattr();
     checkDirectoryWindows();
     checkPlusPagination();
+    checkRenameDuringScan();
     checkWriteBoundaries();
     checkLargeWrites();
     checkSharedWrites();
