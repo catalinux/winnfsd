@@ -1,5 +1,6 @@
 ## 2026-12-27
 
+- [test] Verify acknowledged NFSv3 FILE_SYNC overwrites and extensions after forced server restarts on local and UNC exports.
 - [test] Verify that READDIR and READDIRPLUS reject a page changed by a mid-scan rename and return the complete updated listing on restart.
 - [test] Verify NFSv3 writes across and above 4 GiB on a sparse file, including 64-bit sizes, readback and preservation of low-offset data.
 - [docs] Track NFSv3 test gaps and distinguish UNC path resolution failures from short-path storage test failures on Windows.

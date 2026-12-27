@@ -7,15 +7,6 @@ items below are test gaps. The Windows findings describe observed failures.
 
 ## High priority
 
-- [ ] **Verify acknowledged FILE_SYNC writes after a server crash.**
-  The [storage suite](tests/nfs_storage_test.cpp) checks flush errors and
-  stale handles after restart. Add a test that waits for a successful
-  FILE_SYNC reply, terminates the disposable server process without a clean
-  shutdown, then restarts it on the same export. Obtain a fresh handle and
-  verify the acknowledged bytes, file size and surrounding data through
-  READ and GETATTR. This covers process failure only. Power loss requires
-  a separate storage test.
-
 - [ ] **Pin down the UNC long-path LOOKUP failure.**
   In the [localhost SMB experiment](tests/integration/README.md), Windows
   created a 278-character directory path but returned error 58 when asked
@@ -108,3 +99,8 @@ the host during both READDIR and READDIRPLUS enumeration. Each request
 must return NFS3ERR_BAD_COOKIE without a partial page. Restarting at
 cookie zero must list the new name and its sibling exactly once, with
 no stale name.
+
+[`checkFileSyncRestart`](tests/rpc_tcp_node_test.js) verifies an acknowledged
+FILE_SYNC overwrite and extension across forced server restarts on local
+and UNC exports. It checks stale handles, fresh GETATTR sizes and the full
+READ result. Power loss remains outside this process-level test.

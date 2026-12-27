@@ -28,10 +28,17 @@ The existing `tests\run_tests.cmd` remains the native-only entry point.
 
 | Group | Checks |
 | --- | --- |
-| node | RPC over TCP and UDP, directory pagination, junctions and a second junction run with the CP932 manifest |
+| node | RPC over TCP and UDP, directory pagination, FILE_SYNC across forced restarts, junctions and a second junction run with the CP932 manifest |
 | python | Each case in RpcTcpTests against a temporary server whose PID owns the loopback listeners |
 | unc | All five native suites with both UNC aliases enabled, followed by the Node RPC suite on that share |
 | vagrant | Four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check on NFSv3 |
+
+For both local and UNC exports, the Node suite kills only its own server
+immediately after a full FILE_SYNC acknowledgement, without a separate
+COMMIT. It restarts on the same export, mounts again and checks the old
+handle is stale. GETATTR and READ with the new handle verify a middle
+overwrite and then an extension past EOF, including the zero-filled gap.
+This tests server process failure. The host and storage remain powered.
 
 UNC needs a writable test directory. The runner creates a private subdirectory
 under `--unc-root` or `WINNFSD_TEST_UNC_ROOT`. By default it uses the local

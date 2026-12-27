@@ -65,7 +65,7 @@ const opaque = data => Buffer.concat([words(data.length),data,Buffer.alloc((4-da
 async function rpc(port,prog,vers,proc,args,expectedAccept=0) {
  const body=Buffer.concat([words(0x12345678,0,2,prog,vers,proc,0,0,0,0),args]);
  const s=net.createConnection(port,'127.0.0.1');
- const deadline=setTimeout(()=>s.destroy(new Error('RPC timeout')),3000);
+ const deadline=setTimeout(()=>s.destroy(new Error(`RPC timeout on port ${port}, program ${prog} v${vers}, procedure ${proc}`)),3000);
  try {
   s.write(Buffer.concat([marker(body.length),body]));
   const fragments=[];
@@ -250,16 +250,72 @@ async function longDirectory(parentHandle, parentPath) {
  }
 }
 
+async function mountExport() {
+ const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from('/test')));
+ assert.equal(mount.readUInt32BE(0),0,'MOUNT /test');
+ return mount.subarray(8,8+mount.readUInt32BE(4));
+}
+
+async function lookupFile(rootHandle,filename) {
+ const lookup=await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(rootHandle),opaque(Buffer.from(filename))]));
+ assert.equal(lookup.readUInt32BE(0),0,'LOOKUP '+filename);
+ return lookup.subarray(8,8+lookup.readUInt32BE(4));
+}
+
+function skipAttributes(reply,pos,size) {
+ const present=reply.readUInt32BE(pos);
+ assert(present<=1,'invalid attribute flag');
+ return pos+4+present*size;
+}
+
+async function checkFileSyncRestart(exportPath,restart) {
+ const FILE_SYNC=2, filename='sync.bin';
+ fs.writeFileSync(path.join(exportPath,filename),'HEADoldTAIL',{flag:'wx'});
+ let handle=await lookupFile(await mountExport(),filename);
+ for (const [scenario,offset,data,expected] of [
+  ['overwrite',4,'NEW','HEADNEWTAIL'],
+  ['extend',13,'end','HEADNEWTAIL\0\0end']
+ ]) {
+  const payload=Buffer.from(data);
+  const write=await rpc(nfsPort,100003,3,7,Buffer.concat([
+   opaque(handle),words(0,offset,payload.length,FILE_SYNC),opaque(payload)
+  ]));
+  assert.equal(write.readUInt32BE(0),0,'WRITE status');
+  const pos=skipAttributes(write,skipAttributes(write,4,24),84); // pre/post WCC
+  assert.equal(write.length,pos+16,'WRITE count, commitment and verifier');
+  assert.equal(write.readUInt32BE(pos),payload.length,'acknowledged bytes');
+  assert.equal(write.readUInt32BE(pos+4),FILE_SYNC,'WRITE commitment');
+
+  // Do not issue COMMIT or inspect the file between acknowledgement and termination.
+  await restart();
+  const previous=handle;
+  handle=await lookupFile(await mountExport(),filename);
+  assert(!handle.equals(previous),'restart reused a file handle');
+  const stale=await rpc(nfsPort,100003,3,1,opaque(previous));
+  assert.equal(stale.readUInt32BE(0),70,'pre-restart handle must be stale');
+
+  const attrs=await rpc(nfsPort,100003,3,1,opaque(handle));
+  assert.equal(attrs.readUInt32BE(0),0,'GETATTR after restart');
+  const bytes=Buffer.from(expected);
+  assert.equal(attrs.readBigUInt64BE(24),BigInt(bytes.length),'size after restart');
+  const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,4096)]));
+  assert.equal(read.readUInt32BE(0),0,'READ after restart');
+  const body=skipAttributes(read,4,84);
+  assert.equal(read.readUInt32BE(body),bytes.length,'READ count');
+  assert.equal(read.readUInt32BE(body+4),1,'READ EOF');
+  assert.deepStrictEqual(read.subarray(body+8),opaque(bytes),'file contents after restart');
+  console.log('PASS FILE_SYNC '+scenario+' after forced server restart');
+ }
+}
+
 async function nfsRead(fixture,expected,listingName) {
  const filename=path.basename(fixture);
  const port=await rpc(portmapPort,100000,2,3,words(100005,3,6,0));assert.equal(port.readUInt32BE(0),mountPort);
- const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from('/test')));assert.equal(mount.readUInt32BE(0),0);
- const rootHandle=mount.subarray(8,8+mount.readUInt32BE(4));
+ const rootHandle=await mountExport();
  for(const name of ['..','../outside','..\\outside','C:escape']) {
   await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(rootHandle),opaque(Buffer.from(name))]),4);
  }
- const lookup=await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(rootHandle),opaque(Buffer.from(filename))]));
- assert.equal(lookup.readUInt32BE(0),0);let fileHandle=lookup.subarray(8,8+lookup.readUInt32BE(4));
+ let fileHandle=await lookupFile(rootHandle,filename);
  const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(fileHandle),words(0,0,4096)]));
  assert.equal(read.readUInt32BE(0),0);let pos=4;const hasAttributes=read.readUInt32BE(pos);pos+=4;if(hasAttributes)pos+=84;
  const count=read.readUInt32BE(pos);const length=read.readUInt32BE(pos+8);assert.equal(count,expected.length);assert.equal(length,expected.length);
@@ -359,12 +415,34 @@ async function checkLoopbackPorts() {
 
 async function main() {
  const root=path.resolve(__dirname,'..');
- await checkLoopbackPorts();
  const filename=`nfs-smoke-${process.pid}.txt`, expected=Buffer.from('NFSv3 read smoke test\n');
  const executable=process.env.CODEX_TEST_SERVER_EXE || path.join(root,'build-codex/out/WinNFSd.exe');
  const exportParent=path.resolve(process.env.CODEX_TEST_EXPORT_PATH || path.join(root,'build-codex'));
  const exportPath=fs.mkdtempSync(path.join(exportParent,'rpc-export-'));
  let child;
+ async function startServer() {
+  await checkLoopbackPorts();
+  child=spawn(executable,['-addr','127.0.0.1',exportPath,'/test'],{stdio:['pipe','ignore','ignore']});
+  await once(child,'spawn');
+  for (const port of [portmapPort,mountPort,nfsPort]) {
+   for (let attempt=0;;attempt++) {
+    assert(child.exitCode===null && child.signalCode===null,'server exited during startup');
+    const socket=net.createConnection(port,'127.0.0.1');
+    try {
+     await once(socket,'connect');
+     break;
+    } catch (error) {
+     if (error.code!=='ECONNREFUSED' || attempt>=49) throw error;
+     await delay(100);
+    } finally { socket.destroy(); }
+   }
+  }
+ }
+ async function killServer() {
+  const exited=once(child,'exit');
+  assert(child.kill('SIGKILL'),'failed to terminate test server');
+  await exited;
+ }
  try {
   const fixture=path.join(exportPath,filename);
   fs.writeFileSync(fixture,expected,{flag:'wx'});
@@ -373,10 +451,7 @@ async function main() {
   const entries=['rename-me','remove-me','a'.repeat(200),...Array.from({length:140},(_,i)=>`file-${i}`)];
   for (const entry of entries) fs.writeFileSync(path.join(listing,entry),'x',{flag:'wx'});
 
-  child=spawn(executable,['-addr','127.0.0.1',exportPath,'/test'],{stdio:['pipe','ignore','ignore']});
-  await once(child,'spawn');
-  let ready=false; for(let i=0;i<50;i++){if(child.exitCode!==null) throw new Error('server exited '+child.exitCode);try{const s=net.createConnection(portmapPort,'127.0.0.1');await new Promise((r,j)=>{s.once('connect',r);s.once('error',j)});s.destroy();ready=true;break}catch(e){await delay(100)}}
-  assert(ready,'server did not listen');
+  await startServer();
   await tcp([record]); await tcp([record.subarray(0,2),record.subarray(2)]);
   const nextRecord = Buffer.from(record);
   nextRecord.writeUInt32BE(0x12345679, 4);
@@ -399,12 +474,14 @@ async function main() {
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
   await udp();
   await nfsRead(fixture,expected,path.basename(listing));
+  await checkFileSyncRestart(exportPath,async()=>{
+   await killServer();
+   await startServer();
+  });
   console.log(`RPC TCP/UDP, MOUNT, NFSv3 LOOKUP/READ/READDIR/READDIRPLUS, long paths, stale directories, invalid handles and reconnects passed; CPU after RST: ${elapsed.toFixed(3)}s over 2s`);
  } finally {
   if (child?.pid && child.exitCode === null && child.signalCode === null) {
-   const exited=once(child,'exit');
-   child.kill();
-   await exited;
+   await killServer();
   }
   fs.rmSync(exportPath,{recursive:true,force:true});
  }
