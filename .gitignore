@@ -12,6 +12,9 @@
 [Rr]elease/
 x64/
 build/
+/build-codex/
+/build-codex-archive/
+/tests/.vagrant/
 [Bb]in/
 [Oo]bj/
 
