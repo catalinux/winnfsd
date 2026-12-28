@@ -19,7 +19,8 @@ void CNFSProg::SetUserID(unsigned int nUID, unsigned int nGID)
 
 int CNFSProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
-    if (pParam->nVersion == 3) {
+    constexpr unsigned version = 3;
+    if (pParam->nVersion == version) {
         if (m_pNFS3Prog == NULL) {
             m_pNFS3Prog = new CNFS3Prog();
             m_pNFS3Prog->SetUserID(m_nUID, m_nGID);
@@ -29,7 +30,8 @@ int CNFSProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, Proces
         return m_pNFS3Prog->Process(pInStream, pOutStream, pParam);
     } else {
         PrintLog("Client requested NFS version %u which isn't supported.\n", pParam->nVersion);
-        return PRC_NOTIMP;
+        pParam->minVersion = pParam->maxVersion = version;
+        return PRC_PROG_MISMATCH;
     }
 }
 

@@ -38,6 +38,36 @@ void NfsTestResolveOpenPath()
 enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
 static Fault fault;
 
+enum class ReparseFault { None, Failed, Short };
+static ReparseFault reparseFault;
+
+BOOL NfsTestReadReparse(HANDLE file, void *buffer, DWORD size, DWORD *bytes)
+{
+    if (reparseFault == ReparseFault::Failed) {
+        SetLastError(ERROR_READ_FAULT);
+        return FALSE;
+    }
+    if (reparseFault == ReparseFault::Short) {
+        *bytes = 4;
+        return TRUE;
+    }
+    return DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer, size, bytes, NULL);
+}
+
+static bool diskSpaceFailure;
+
+BOOL NfsTestDiskSpace(const char *path, ULARGE_INTEGER *available, ULARGE_INTEGER *total, ULARGE_INTEGER *freeBytes)
+{
+    CHECK(EndsInPathSeparator(path));
+    const DWORD attrs = GetFileAttributesA(path);
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
+    if (diskSpaceFailure) return FALSE;
+    available->QuadPart = 0x100000001ULL;
+    total->QuadPart = 0x400000004ULL;
+    freeBytes->QuadPart = 0x200000002ULL;
+    return TRUE;
+}
+
 enum class MoveFault { None, DenyOnce, ReplaceTarget, ChangeCreationTime };
 static MoveFault moveFault;
 
@@ -578,6 +608,24 @@ static Bytes readRange(Bytes args, uint64_t offset, unsigned count, unsigned sta
     CHECK(reply.size() >= pos);
     if (!status) CHECK(get(reply, 4) == 1 && get64(reply, 28) == fileSize);
     return Bytes(reply.begin() + pos, reply.end());
+}
+
+static void checkFsstat()
+{
+    save(root + "\\fsstat-file", "data", 4);
+    const auto file = lookup("fsstat-file");
+    for (const auto &handle : {directory, file}) {
+        const auto stat = request(18, handle, 0);
+        CHECK(stat.size() == 144 && get(stat, 4) == 1 && get(stat, 8) == (handle == directory ? 2 : 1));
+        CHECK(get64(stat, 92) == 0x400000004ULL && get64(stat, 100) == 0x200000002ULL);
+        CHECK(get64(stat, 108) == 0x100000001ULL);
+    }
+    diskSpaceFailure = true;
+    const auto failed = request(18, file, 5);
+    diskSpaceFailure = false;
+    CHECK(failed.size() == 92 && get(failed, 4) == 1 && get(failed, 8) == 1);
+    request(12, entry("fsstat-file"), 0);
+    puts("PASS FSSTAT: directory and file handles, distinct 64-bit free and available space, disk error");
 }
 
 static void checkRemovalTypes()
@@ -1223,6 +1271,13 @@ static void checkSymlink(const std::string &name)
     const auto link = lookup("symbolic");
     CHECK(created.size() >= 8 + link.size() && memcmp(created.data() + 8, link.data(), link.size()) == 0);
     checkLink(link, name); // dangling
+    for (auto failure : {ReparseFault::Failed, ReparseFault::Short}) {
+        reparseFault = failure;
+        const auto failed = request(5, link, 5);
+        CHECK(failed.size() == 92 && get(failed, 4) == 1 && get(failed, 8) == 5);
+    }
+    reparseFault = ReparseFault::None;
+    puts("PASS READLINK: failed and short reparse reads return IO with link attributes");
     save(target, "FIRST", 5);
     checkLink(link, name);
     CHECK(MoveFileA(target.c_str(), moved.c_str()));
@@ -1477,6 +1532,7 @@ int main(int argc, char **argv)
         request(12, entry("optional"), 0);
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
+    checkFsstat();
     checkRemovalTypes();
     checkReadRanges();
     checkMetadata();

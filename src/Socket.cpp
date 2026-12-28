@@ -340,7 +340,8 @@ void CSocket::Run(void)
                 }
                 total += length;
             }
-            if (!valid || total < 40 || total > 0x7fffffffUL) {
+            // Only XID, message type and RPC version precede version negotiation.
+            if (!valid || total < 12 || total > 0x7fffffffUL) {
                 break;
             }
             input[0] = (unsigned char)(0x80 | (total >> 24));

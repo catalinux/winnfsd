@@ -620,91 +620,64 @@ static nfsstat3 ReadNfsLink(const REPARSE_DATA_BUFFER *buffer, DWORD bytes, nfsp
     return NFS3_OK;
 }
 
+static nfsstat3 ReadLinkTarget(HANDLE file, const char *path, nfspath3 &data)
+{
+    alignas(REPARSE_DATA_BUFFER) unsigned char storage[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    DWORD bytes = 0;
+#ifdef WINNFSD_STORAGE_TEST
+    extern BOOL NfsTestReadReparse(HANDLE, void *, DWORD, DWORD *);
+    const BOOL ok = NfsTestReadReparse(file, storage, sizeof(storage), &bytes);
+#else
+    const BOOL ok = DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0,
+                                    storage, sizeof(storage), &bytes, NULL);
+#endif
+    const size_t header = FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer);
+    if (!ok || bytes < header) return NFS3ERR_IO;
+    const auto *reparse = reinterpret_cast<const REPARSE_DATA_BUFFER *>(storage);
+    if (reparse->ReparseDataLength != bytes - header) return NFS3ERR_IO;
+    if (reparse->ReparseTag == IO_REPARSE_TAG_NFS) return ReadNfsLink(reparse, bytes, data);
+
+    const bool symlink = reparse->ReparseTag == IO_REPARSE_TAG_SYMLINK;
+    if (!symlink && reparse->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) return NFS3ERR_INVAL;
+    const size_t base = symlink ?
+        FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) :
+        FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
+    if (bytes < base) return NFS3ERR_IO;
+
+    const auto &symbol = reparse->SymbolicLinkReparseBuffer;
+    const auto &mount = reparse->MountPointReparseBuffer;
+    const size_t offset = symlink ? symbol.PrintNameOffset : mount.SubstituteNameOffset;
+    const size_t length = symlink ? symbol.PrintNameLength : mount.SubstituteNameLength;
+    if (((offset | length) & 1) || offset > bytes - base || length > bytes - base - offset)
+        return NFS3ERR_IO;
+    const WCHAR *buffer = symlink ? symbol.PathBuffer : mount.PathBuffer;
+    std::wstring target(buffer + offset / sizeof(WCHAR), length / sizeof(WCHAR));
+    std::string encoded;
+    if (!FormatLinkTarget(path, target, encoded) || encoded.size() > MAXPATHLEN) return NFS3ERR_IO;
+    data.Set(&encoded[0]);
+    return NFS3_OK;
+}
+
 nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
 {
     PrintLog("READLINK");
+    nfs_fh3 object;
+    Read(&object);
     std::string path;
-    post_op_attr symlink_attributes;
-    nfspath3 data = nfspath3();
-
-    //opaque data;
-    nfsstat3 stat;
-
-    HANDLE hFile;
-    REPARSE_DATA_BUFFER *lpOutBuffer;
-    lpOutBuffer = NULL;
-    DWORD bytesReturned;
-
-    nfs_fh3 requestHandle;
-    bool validHandle = GetPath(path, &requestHandle);
-    const char* cStr = validHandle ? path.c_str() : NULL;
-    stat = CheckFile(cStr);
-    if (stat == NFS3_OK) {
-
-        hFile = CreateFile(cStr, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_REPARSE_POINT | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-
-        if (hFile == INVALID_HANDLE_VALUE) {
-            stat = NFS3ERR_IO;
-        }
-        else if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(hFile)))
-            stat = NFS3ERR_STALE;
-        else
-        {
-            lpOutBuffer = (REPARSE_DATA_BUFFER*)malloc(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
-            if (!lpOutBuffer) {
-                stat = NFS3ERR_IO;
-            }
-            else {
-                if (!DeviceIoControl(hFile, FSCTL_GET_REPARSE_POINT, NULL, 0, lpOutBuffer, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &bytesReturned, NULL) ||
-                    bytesReturned < FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer)) {
-                    free(lpOutBuffer);
-                    CloseHandle(hFile);
-                    throw __LINE__;
-                }
-                const bool symlink = lpOutBuffer->ReparseTag == IO_REPARSE_TAG_SYMLINK;
-                if (lpOutBuffer->ReparseTag == IO_REPARSE_TAG_NFS) {
-                    stat = ReadNfsLink(lpOutBuffer, bytesReturned, data);
-                } else if (!symlink && lpOutBuffer->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
-                    stat = NFS3ERR_INVAL;
-                } else {
-                    const size_t base = symlink ?
-                        FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) :
-                        FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
-                    if (bytesReturned < base) {
-                        stat = NFS3ERR_IO;
-                    } else {
-                        const auto &symbol = lpOutBuffer->SymbolicLinkReparseBuffer;
-                        const auto &mount = lpOutBuffer->MountPointReparseBuffer;
-                        const size_t offset = symlink ? symbol.PrintNameOffset : mount.SubstituteNameOffset;
-                        const size_t length = symlink ? symbol.PrintNameLength : mount.SubstituteNameLength;
-                        if (((offset | length) & 1) || offset > bytesReturned - base ||
-                            length > bytesReturned - base - offset) {
-                            stat = NFS3ERR_IO;
-                        } else {
-                            const WCHAR *buffer = symlink ? symbol.PathBuffer : mount.PathBuffer;
-                            std::wstring target(buffer + offset / sizeof(WCHAR), length / sizeof(WCHAR));
-                            std::string encoded;
-                            if (!FormatLinkTarget(cStr, target, encoded) || encoded.size() > MAXPATHLEN)
-                                stat = NFS3ERR_IO;
-                            else data.Set(&encoded[0]);
-                        }
-                    }
-                }
-                free(lpOutBuffer);
-            }
-        }
-        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+    auto entry = OpenNfsAttributes(object.contents, path);
+    post_op_attr symlink_attributes = {};
+    nfspath3 data;
+    nfsstat3 stat = NFS3ERR_STALE;
+    if (entry) {
+        FillOpenAttributes(entry, symlink_attributes.attributes);
+        symlink_attributes.attributes_follow = true;
+        stat = symlink_attributes.attributes.type == NF3LNK
+            ? ReadLinkTarget(entry.file.get(), path.c_str(), data) : NFS3ERR_INVAL;
     }
-
-    symlink_attributes.attributes_follow = stat != NFS3ERR_STALE &&
-        GetFileAttributesForNFS(cStr, &symlink_attributes.attributes, &requestHandle);
 
     Write(&stat);
     Write(&symlink_attributes);
-    if (stat == NFS3_OK) {
-        Write(&data);
-    }
-
+    if (stat == NFS3_OK) Write(&data);
     return stat;
 }
 
@@ -1167,10 +1140,23 @@ nfsstat3 CNFS3Prog::ProcedureSYMLINK(void)
 
 nfsstat3 CNFS3Prog::ProcedureMKNOD(void)
 {
-    //TODO
     PrintLog("MKNOD");
 
-    return NFS3ERR_NOTSUPP;
+    // Decode the selected XDR arm so a truncated call still fails at RPC level.
+    diropargs3 where;
+    ftype3 type;
+    Read(&where);
+    Read(&type);
+    if (type == NF3BLK || type == NF3CHR || type == NF3SOCK || type == NF3FIFO) {
+        sattr3 attrs;
+        Read(&attrs);
+        if (type == NF3BLK || type == NF3CHR) {
+            uint32 majorNumber, minorNumber;
+            Read(&majorNumber);
+            Read(&minorNumber);
+        }
+    }
+    return WriteDirectoryFailure(NFS3ERR_NOTSUPP);
 }
 
 nfsstat3 CNFS3Prog::ProcedureREMOVE(void)
@@ -1527,45 +1513,45 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     return status;
 }
 
+#ifdef WINNFSD_STORAGE_TEST
+extern BOOL NfsTestDiskSpace(const char *, ULARGE_INTEGER *, ULARGE_INTEGER *, ULARGE_INTEGER *);
+static const auto QueryDiskSpace = NfsTestDiskSpace;
+#else
+static const auto QueryDiskSpace = GetDiskFreeSpaceExA;
+#endif
+
 nfsstat3 CNFS3Prog::ProcedureFSSTAT(void)
 {
-    std::string path;
-    post_op_attr obj_attributes = {};
-    size3 tbytes = 0, fbytes = 0, abytes = 0, tfiles = 0, ffiles = 0, afiles = 0;
-    uint32 invarsec;
-
-    nfsstat3 stat;
-
     PrintLog("FSSTAT");
-    bool validHandle = GetPath(path);
-    const char* cStr = validHandle ? path.c_str() : NULL;
-    stat = CheckFile(cStr);
-
-    if (stat == NFS3_OK) {
-        obj_attributes.attributes_follow = GetFileAttributesForNFS(cStr, &obj_attributes.attributes);
-
-        if (obj_attributes.attributes_follow
-            && GetDiskFreeSpaceEx(cStr, (PULARGE_INTEGER)&fbytes, (PULARGE_INTEGER)&tbytes, (PULARGE_INTEGER)&abytes)
-            ) {
-            //tfiles = 99999999999;
-            //ffiles = 99999999999;
-            //afiles = 99999999999;
-            invarsec = 0;
-        } else {
-            stat = NFS3ERR_IO;
-        }
+    nfs_fh3 object;
+    Read(&object);
+    std::string path;
+    auto entry = OpenNfsAttributes(object.contents, path);
+    post_op_attr obj_attributes = {};
+    ULARGE_INTEGER available = {}, total = {}, freeBytes = {};
+    nfsstat3 stat = NFS3ERR_STALE;
+    if (entry) {
+        FillOpenAttributes(entry, obj_attributes.attributes);
+        obj_attributes.attributes_follow = true;
+        // FSSTAT accepts any object. Windows needs a directory, with a trailing slash for UNC.
+        if (obj_attributes.attributes.type != NF3DIR) path.resize(PathSeparator(path) + 1);
+        if (!path.empty() && !EndsInPathSeparator(path)) path += '\\';
+        stat = !path.empty() && QueryDiskSpace(path.c_str(), &available, &total, &freeBytes)
+            ? NFS3_OK : NFS3ERR_IO;
     }
 
     Write(&stat);
     Write(&obj_attributes);
 
     if (stat == NFS3_OK) {
-        Write(&tbytes);
-        Write(&fbytes);
-        Write(&abytes);
-        Write(&tfiles);
-        Write(&ffiles);
-        Write(&afiles);
+        Write(&total.QuadPart);
+        Write(&freeBytes.QuadPart);
+        Write(&available.QuadPart);
+        size3 files = 0;
+        uint32 invarsec = 0;
+        Write(&files); // tfiles
+        Write(&files); // ffiles
+        Write(&files); // afiles
         Write(&invarsec);
     }
 
@@ -1990,7 +1976,7 @@ nfsstat3 CNFS3Prog::ReadDirectory(std::string &dirName, std::string &fullPath,
     return NFS3_OK;
 }
 
-// CREATE, MKDIR, SYMLINK, REMOVE and RMDIR share the same failure reply.
+// CREATE, MKDIR, SYMLINK, MKNOD, REMOVE and RMDIR share the same failure reply.
 nfsstat3 CNFS3Prog::WriteDirectoryFailure(nfsstat3 status)
 {
     wcc_data missing = {};

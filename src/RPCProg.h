@@ -19,7 +19,8 @@ enum
 {
     PRC_OK,
     PRC_FAIL,
-    PRC_NOTIMP
+    PRC_NOTIMP,
+    PRC_PROG_MISMATCH
 };
 
 struct ProcessParam
@@ -30,6 +31,8 @@ struct ProcessParam
     // Only handlers with request-local state may yield the dispatch lock.
     std::function<void(unsigned)> retryDelay;
     bool datagram = false;
+    // Returned by the program only for PRC_PROG_MISMATCH.
+    unsigned int minVersion = 0, maxVersion = 0;
 };
 
 class CRPCProg

@@ -15,6 +15,9 @@ enum
     MSG_DENIED = 1
 };
 
+static constexpr unsigned long kRpcVersion = 2;
+static constexpr unsigned long RPC_MISMATCH = 0;
+
 enum
 {
     SUCCESS = 0,
@@ -100,21 +103,21 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
     if (pInStream->Read(&header.XID) != sizeof(header.XID) ||
         pInStream->Read(&header.msg) != sizeof(header.msg) ||
         pInStream->Read(&header.rpcvers) != sizeof(header.rpcvers) ||
-        pInStream->Read(&header.prog) != sizeof(header.prog) ||
+        header.msg != CALL) nResult = PRC_FAIL;
+
+    // The rest of the CALL header is defined by the RPC version.
+    const bool mismatch = nResult == PRC_OK && header.rpcvers != kRpcVersion;
+    if (!mismatch && (pInStream->Read(&header.prog) != sizeof(header.prog) ||
         pInStream->Read(&header.vers) != sizeof(header.vers) ||
         pInStream->Read(&header.proc) != sizeof(header.proc) ||
         pInStream->Read(&header.cred.flavor) != sizeof(header.cred.flavor) ||
         pInStream->Read(&header.cred.length) != sizeof(header.cred.length) ||
         pInStream->Skip(header.cred.length) != header.cred.length ||
-        pInStream->Read(&header.verf.flavor) != sizeof(header.verf.flavor)) nResult = PRC_FAIL;
-
-    if (pInStream->Read(&header.verf.length) < sizeof(header.verf.length)) {
+        pInStream->Read(&header.verf.flavor) != sizeof(header.verf.flavor) ||
+        pInStream->Read(&header.verf.length) != sizeof(header.verf.length) ||
+        pInStream->Skip(header.verf.length) != header.verf.length)) {
         nResult = PRC_FAIL;
     }
-        
-    if (pInStream->Skip(header.verf.length) < header.verf.length) {
-        nResult = PRC_FAIL;
-    }      
 
     if (nType == SOCK_STREAM) {
         nPos = pOutStream->GetPosition();  //remember current position
@@ -123,11 +126,18 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
 
     pOutStream->Write(header.XID);
     pOutStream->Write(REPLY);
-    pOutStream->Write(MSG_ACCEPTED);
-    pOutStream->Write(header.verf.flavor);
-    pOutStream->Write(header.verf.length);
+    if (!mismatch) {
+        pOutStream->Write(MSG_ACCEPTED);
+        pOutStream->Write(0); // AUTH_NONE reply verifier
+        pOutStream->Write(0);
+    }
 
-    if (nResult == PRC_FAIL) { //input data is truncated
+    if (mismatch) {
+        pOutStream->Write(MSG_DENIED);
+        pOutStream->Write(RPC_MISMATCH);
+        pOutStream->Write(kRpcVersion);
+        pOutStream->Write(kRpcVersion);
+    } else if (nResult == PRC_FAIL) { //input data is truncated
         pOutStream->Write(GARBAGE_ARGS);
     } else if (header.prog < MIN_PROG_NUM || header.prog >= MIN_PROG_NUM + PROG_NUM) { //program is unavailable
         pOutStream->Write(PROG_UNAVAIL);
@@ -151,7 +161,12 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
         };
         nResult = m_pProgTable[header.prog - MIN_PROG_NUM]->Process(pInStream, pOutStream, &param);  //process rest input data by program
 
-        if (nResult == PRC_NOTIMP) { //procedure is not implemented
+        if (nResult == PRC_PROG_MISMATCH) {
+            pOutStream->Seek(-4, SEEK_CUR);
+            pOutStream->Write(PROG_MISMATCH);
+            pOutStream->Write(param.minVersion);
+            pOutStream->Write(param.maxVersion);
+        } else if (nResult == PRC_NOTIMP) { //procedure is not implemented
             pOutStream->Seek(-4, SEEK_CUR);
             pOutStream->Write(PROC_UNAVAIL);
         } else if (nResult == PRC_FAIL) { //input data is truncated

@@ -75,9 +75,11 @@ function rpcOver(exchange) {
 const rpc=rpcOver(tcpExchange), udpRpc=rpcOver(udpExchange);
 
 async function tcpExchange(port,body) {
+ const procedure=body.length>=24
+  ? `program ${body.readUInt32BE(12)} v${body.readUInt32BE(16)}, procedure ${body.readUInt32BE(20)}`
+  : 'short RPC header';
  const s=net.createConnection(port,'127.0.0.1');
- const prog=body.readUInt32BE(12), vers=body.readUInt32BE(16), proc=body.readUInt32BE(20);
- const deadline=setTimeout(()=>s.destroy(new Error(`RPC timeout on port ${port}, program ${prog} v${vers}, procedure ${proc}`)),3000);
+ const deadline=setTimeout(()=>s.destroy(new Error(`RPC timeout on port ${port}, ${procedure}`)),3000);
  try {
   s.write(Buffer.concat([marker(body.length),body]));
   const fragments=[];
@@ -103,6 +105,46 @@ async function tcpExchange(port,body) {
   s.destroy();
  }
 }
+async function checkVersions() {
+ const xid=0x789abcde;
+ for (const exchange of [tcpExchange,udpExchange]) {
+  const call=(version,nfs,proc)=>exchange(nfsPort,words(xid,0,version,100003,nfs,proc,0,0,0,0));
+  const denied=words(xid,1,1,0,2,2); // MSG_DENIED, RPC_MISMATCH
+  assert.deepStrictEqual(await call(1,3,0),denied);
+  assert.deepStrictEqual(await exchange(nfsPort,words(xid,0,4)),denied,'unknown RPC layout');
+  assert.deepStrictEqual(await exchange(nfsPort,words(xid,0,2)),words(xid,1,0,0,0,4),'truncated RPC v2');
+  for (const version of [2,4]) {
+   assert.deepStrictEqual(await call(2,version,0),words(xid,1,0,0,0,2,3,3),'PROG_MISMATCH');
+  }
+  assert.deepStrictEqual(await call(2,3,99),words(xid,1,0,0,0,3),'PROC_UNAVAIL');
+  assert.deepStrictEqual(await call(2,3,0),words(xid,1,0,0,0,0),'NFSv3 NULL');
+ }
+ console.log('PASS TCP/UDP RPC_MISMATCH, PROG_MISMATCH, PROC_UNAVAIL and NFSv3 NULL');
+}
+
+async function checkNfsReplies(root,file) {
+ const where=Buffer.concat([opaque(root),opaque(Buffer.from('unused-fifo'))]);
+ const fifo=Buffer.concat([where,words(7,0,0,0,0,0,0)]); // NF3FIFO, no attributes set
+ for (const send of [rpc,udpRpc]) {
+  const mknod=await send(nfsPort,100003,3,11,fifo);
+  assert.deepStrictEqual(mknod,words(10004,0,0),'MKNOD NOTSUPP and empty directory WCC');
+  await send(nfsPort,100003,3,11,fifo.subarray(0,-4),4);
+
+  const link=await send(nfsPort,100003,3,5,opaque(file));
+  assert.deepStrictEqual(link.subarray(0,12),words(22,1,1),'READLINK regular file: INVAL and attributes');
+  assert.equal(link.length,92,'READLINK error has no target');
+
+  for (const [handle,type] of [[root,2],[file,1]]) {
+   const stat=await send(nfsPort,100003,3,18,opaque(handle));
+   assert.deepStrictEqual(stat.subarray(0,12),words(0,1,type),'FSSTAT preserves object type');
+   assert.equal(stat.length,144,'FSSTAT result size');
+   assert(stat.readBigUInt64BE(92)>0n,'FSSTAT volume size');
+   assert(stat.readBigUInt64BE(108)<=stat.readBigUInt64BE(100),'available bytes exceed free bytes');
+  }
+ }
+ console.log('PASS TCP/UDP MKNOD failure, READLINK on regular file and FSSTAT on file and directory');
+}
+
 async function staleDirectoryReplies(stale, rootHandle, fileHandle) {
  const name = opaque(Buffer.from('missing'));
  const dir = Buffer.concat([opaque(stale), name]);
@@ -110,7 +152,7 @@ async function staleDirectoryReplies(stale, rootHandle, fileHandle) {
  const attrs = words(0,0,0,0,0,0);
  // A well-formed stale request returns NFS3ERR_STALE and absent optional attributes.
  for (const [proc, args, absent] of [
-  [3, dir, 1], [8, Buffer.concat([dir,words(0),attrs]), 2],
+  [3, dir, 1], [5, opaque(stale), 1], [8, Buffer.concat([dir,words(0),attrs]), 2],
   [9, Buffer.concat([dir,attrs]), 2], [10, Buffer.concat([dir,attrs,name]), 2],
   [12, dir, 2], [13, dir, 2], [14, Buffer.concat([dir,live]), 4],
   [14, Buffer.concat([live,dir]), 4], [15, Buffer.concat([opaque(fileHandle),dir]), 3],
@@ -478,6 +520,7 @@ async function nfsRead(fixture,expected,listingName) {
   await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(rootHandle),opaque(Buffer.from(name))]),4);
  }
  let fileHandle=await lookupFile(rootHandle,filename);
+ await checkNfsReplies(rootHandle,fileHandle);
  const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(fileHandle),words(0,0,4096)]));
  assert.equal(read.readUInt32BE(0),0);let pos=4;const hasAttributes=read.readUInt32BE(pos);pos+=4;if(hasAttributes)pos+=84;
  const count=read.readUInt32BE(pos);const length=read.readUInt32BE(pos+8);assert.equal(count,expected.length);assert.equal(length,expected.length);
@@ -631,6 +674,7 @@ async function main() {
   const before=cpu(); await delay(2000); const elapsed=cpu()-before;
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
   await udpRpc(portmapPort,100000,2,0,Buffer.alloc(0));
+  await checkVersions();
   await nfsRead(fixture,expected,path.basename(listing));
   await checkUncLookup(exportPath);
   await checkWriteTransports(exportPath);
