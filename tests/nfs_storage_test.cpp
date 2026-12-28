@@ -189,17 +189,27 @@ static Bytes create(const char *name, unsigned mode, unsigned status, unsigned v
     return request(8, b, status);
 }
 
-static Bytes writeData(Bytes b, unsigned stable, unsigned status, unsigned count = 4,
-                       uint64_t offset = 0, const char (&payload)[5] = "DATA",
-                       unsigned payloadLength = 4, unsigned expectedWritten = 4)
+static Bytes writeRequest(Bytes b, unsigned stable, unsigned status, unsigned count,
+                          uint64_t offset, const char *payload, unsigned payloadLength)
 {
     word64(b, offset); word(b, count); word(b, stable);
     blob(b, payload, payloadLength);
-    Bytes reply = request(7, b, status);
-    if (status) return {};
+    return request(7, b, status);
+}
+
+static Bytes writeVerifier(const Bytes &reply, unsigned expectedWritten)
+{
     CHECK(reply.size() >= 16 && get(reply, reply.size()-16) == expectedWritten);
     CHECK(get(reply, reply.size()-12) == 2); // FILE_SYNC, including UNSTABLE requests
     return Bytes(reply.end()-8, reply.end());
+}
+
+static Bytes writeData(const Bytes &file, unsigned stable, unsigned status, unsigned count = 4,
+                       uint64_t offset = 0, const char (&payload)[5] = "DATA",
+                       unsigned payloadLength = 4, unsigned expectedWritten = 4)
+{
+    const auto reply = writeRequest(file, stable, status, count, offset, payload, payloadLength);
+    return status ? Bytes{} : writeVerifier(reply, expectedWritten);
 }
 
 static Bytes commit(Bytes b, unsigned status)
@@ -961,40 +971,38 @@ static void checkPlusPagination()
     puts("PASS READDIRPLUS after RENAME, stale handle after REMOVE and name reuse");
 }
 
+static void checkFileImage(const Bytes &file, const std::string &path, const std::string &expected)
+{
+    CHECK(contents(path) == expected);
+    CHECK(get64(request(1, file, 0), 24) == expected.size());
+    const auto data = readRange(file, 0, 128, 0, expected.size());
+    CHECK(data.size() == 12 + ((expected.size() + 3) & ~size_t(3)));
+    CHECK(get(data, 0) == expected.size() && get(data, 4) == 1);
+    CHECK(get(data, 8) == expected.size() && !memcmp(data.data() + 12, expected.data(), expected.size()));
+}
+
 static void checkWriteBoundaries()
 {
     const std::string path = root + "\\write-bounds";
     save(path, "abcdefgh", 8);
     const auto file = lookup("write-bounds");
-    auto checkFile = [&](const char (&expected)[9]) {
-        CHECK(contents(path) == expected);
-        CHECK(get64(request(1, file, 0), 24) == 8);
-        const auto data = readRange(file, 0, 12, 0, 8);
-        CHECK(data.size() == 20 && get(data, 0) == 8 && get(data, 4) == 1);
-        CHECK(get(data, 8) == 8 && !memcmp(data.data() + 12, expected, 8));
-    };
 
     // A zero-byte WRITE beyond EOF must preserve both size and data.
     const auto verifier = commit(file, 0);
     CHECK(writeData(file, 2, 0, 0, 12, "DATA", 0, 0) == verifier);
-    checkFile("abcdefgh");
+    checkFileImage(file, path, "abcdefgh");
 
     auto writeAt = [&](uint64_t offset, const char *data, unsigned count, unsigned status) {
-        Bytes args = file;
-        word64(args, offset);
-        word(args, count);
-        word(args, 2); // FILE_SYNC
-        blob(args, data, count);
-        return request(7, args, status);
+        return writeRequest(file, 2, status, count, offset, data, count);
     };
     writeAt(1ULL << 63, "NEXT", 4, 22); // NFS3ERR_INVAL
-    checkFile("abcdefgh");
+    checkFileImage(file, path, "abcdefgh");
 
     // An overwrite ends at byte 4 but the file is still eight bytes long.
     const auto overwrite = writeAt(2, "XY", 2, 0);
     CHECK(get(overwrite, 4) == 1 && get64(overwrite, 8) == 8);
     CHECK(get(overwrite, 32) == 1 && get64(overwrite, 56) == 8);
-    checkFile("abXYefgh");
+    checkFileImage(file, path, "abXYefgh");
 
     // A failed flush can still leave a short write visible in both WCC and the file.
     fault = ShortWriteFlushError;
@@ -1095,11 +1103,8 @@ static void checkOverlappingWrites(bool nfsLast)
 
     // Only bytes 3 and 4 belong to both writers. Keep both outer sentinels.
     const char *expected = nfsLast ? "0ABCDyz7" : "0ABwxyz7";
-    CHECK(flushes == before + 1 && contents(path) == expected);
-    CHECK(get64(request(1, file, 0), 24) == 8);
-    const auto data = readRange(file, 0, 12, 0, 8);
-    CHECK(data.size() == 20 && get(data, 0) == 8 && get(data, 4) == 1 && get(data, 8) == 8);
-    CHECK(!memcmp(data.data() + 12, expected, 8));
+    CHECK(flushes == before + 1);
+    checkFileImage(file, path, expected);
     request(12, entry("overlap"), 0);
     printf("PASS overlapping WRITE: %s last, counts, size and intact adjacent bytes\n",
            nfsLast ? "NFS" : "Windows");
@@ -1131,9 +1136,13 @@ static void checkSharedWrites()
     CHECK(CloseHandle(host));
 
     fault = OpenHostWriter;
-    CHECK(writeData(file, 0, 0, 4, 2, "NEXT") == verifier);
+    const auto wcc = writeRequest(file, 0, 0, 4, 2, "NEXT", 4);
     fault = None;
-    CHECK(contents(path) == "DANEXTSTTAIL");
+    CHECK(wcc.size() == 136 && writeVerifier(wcc, 4) == verifier);
+    CHECK(get(wcc, 4) == 1 && get64(wcc, 8) == 8);
+    CHECK(get(wcc, 32) == 1 && get64(wcc, 56) == 12);
+    checkFileImage(file, path, "DANEXTSTTAIL");
+    puts("PASS shared WRITE: Windows extension, WCC 8 to 12, GETATTR and READ");
 
     // A real sharing denial must still reach the client without changing data.
     save(path, "KEEP", 4);

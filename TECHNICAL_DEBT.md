@@ -7,13 +7,6 @@ below are test gaps.
 
 ## Medium priority
 
-- [ ] **Retry a WRITE after losing its reply.**
-  Extend the [TCP tests](tests/rpc_tcp_node_test.js) to discard a successful
-  WRITE reply before the client consumes it. Reconnect and repeat the same
-  write at the same offset with no intervening writer. Check the returned
-  count and verifier, then confirm through READ and GETATTR that the file
-  grew only once and adjacent bytes are intact.
-
 - [ ] **Resume an unchanged listing after cache eviction.**
   Extend `checkDirectoryWindows` to save a cursor beyond the first 1,024
   entries. List enough other directories to evict all eight cached windows,
@@ -29,22 +22,19 @@ below are test gaps.
   the intact name at the same cursor. Verify the file ID against LOOKUP and
   the response size against `maxcount`. Record a skip if CP932 is unavailable.
 
-- [ ] **Check metadata when a Windows writer extends the file.**
-  Reuse the deterministic `OpenHostWriter` interleaving in
-  `checkSharedWrites`. It checks bytes on disk but discards the WRITE weak
-  cache consistency (WCC) attributes. Verify that WCC reports 8 bytes
-  before the operation and 12 afterwards. Once both writes finish, GETATTR
-  must report 12 and READ must return `DANEXTSTTAIL`.
-
-- [ ] **Check WRITE replies over TCP and UDP.**
-  The [Node suite](tests/rpc_tcp_node_test.js) writes the existing first
-  byte over TCP. Its UDP probe calls the portmapper. For each transport,
-  overwrite a middle range with different bytes in an isolated file.
-  Check the acknowledged count, FILE_SYNC commitment, full size in WCC and
-  matching COMMIT verifier. Read the file back and verify the changed
-  range and untouched prefix and suffix.
-
 ## Covered since the WRITE mutation experiment
+
+The [Node suite](tests/rpc_tcp_node_test.js) checks a middle overwrite
+over TCP and UDP in separate files. Both transports must return the byte
+count, FILE_SYNC, full file sizes in WCC and a verifier matching COMMIT.
+`checkLostWriteReply` discards a successful TCP reply before RPC decoding
+and repeats the same extending WRITE on a fresh connection. GETATTR and
+READ verify the exact file after each attempt.
+
+In [`checkSharedWrites`](tests/nfs_storage_test.cpp), a Windows writer
+appends four bytes while the NFS WRITE is in progress. WCC must report
+8 bytes before and 12 after. GETATTR, READ and the host file confirm
+the final size and contents (`DANEXTSTTAIL`).
 
 The [native runner regression](tests/test_native_runner.py) forces two
 concurrent builds to compete for the same workspace. Each run reserves its

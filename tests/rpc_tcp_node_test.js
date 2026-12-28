@@ -42,19 +42,20 @@ async function tcp(parts, reject=false, expectedXids=[0x12345678]) {
     });
   }
 }
-async function udp() {
+async function udpExchange(port,body) {
  const s=dgram.createSocket('udp4');
  let deadline;
  try {
   const result=new Promise((resolve,reject)=>{
    deadline=setTimeout(()=>reject(new Error('UDP timeout')),3000);
-   s.once('message',resolve);
+   s.once('message',(msg,peer)=>{
+    if (peer.address!=='127.0.0.1' || peer.port!==port) reject(new Error('unexpected UDP peer'));
+    else resolve(msg);
+   });
    s.once('error',reject);
   });
-  s.send(call,portmapPort,'127.0.0.1');
-  const msg=await result;
-  assert.equal(msg.readUInt32BE(0),0x12345678);
-  assert.equal(msg.readUInt32BE(20),0);
+  s.send(body,port,'127.0.0.1');
+  return await result;
  } finally {
   clearTimeout(deadline);
   s.close();
@@ -62,9 +63,20 @@ async function udp() {
 }
 const words = (...values) => {const b=Buffer.alloc(values.length*4);values.forEach((v,i)=>b.writeUInt32BE(v>>>0,i*4));return b};
 const opaque = data => Buffer.concat([words(data.length),data,Buffer.alloc((4-data.length%4)%4)]);
-async function rpc(port,prog,vers,proc,args,expectedAccept=0) {
- const body=Buffer.concat([words(0x12345678,0,2,prog,vers,proc,0,0,0,0),args]);
+function rpcOver(exchange) {
+ return async (port,prog,vers,proc,args,expectedAccept=0)=>{
+  const body=Buffer.concat([words(0x12345678,0,2,prog,vers,proc,0,0,0,0),args]);
+  const result=await exchange(port,body);
+  assert.deepStrictEqual(result.subarray(0,24),words(0x12345678,1,0,0,0,expectedAccept),
+                         'RPC reply for program '+prog+' procedure '+proc);
+  return result.subarray(24);
+ };
+}
+const rpc=rpcOver(tcpExchange), udpRpc=rpcOver(udpExchange);
+
+async function tcpExchange(port,body) {
  const s=net.createConnection(port,'127.0.0.1');
+ const prog=body.readUInt32BE(12), vers=body.readUInt32BE(16), proc=body.readUInt32BE(20);
  const deadline=setTimeout(()=>s.destroy(new Error(`RPC timeout on port ${port}, program ${prog} v${vers}, procedure ${proc}`)),3000);
  try {
   s.write(Buffer.concat([marker(body.length),body]));
@@ -81,10 +93,7 @@ async function rpc(port,prog,vers,proc,args,expectedAccept=0) {
     size+=length;
     if (header >>> 31) {
      assert.equal(pending.length,0,'unexpected bytes after RPC reply');
-     const result=Buffer.concat(fragments,size);
-     assert.equal(result.readUInt32BE(0),0x12345678);
-     assert.equal(result.readUInt32BE(20),expectedAccept);
-     return result.subarray(24);
+     return Buffer.concat(fragments,size);
     }
    }
   }
@@ -305,13 +314,21 @@ function skipAttributes(reply,pos,size) {
  return pos+4+present*size;
 }
 
-async function writeNfsFileSync(handle,offset,data) {
+function checkWccSizes(reply,before,after) {
+ assert.equal(reply.readUInt32BE(4),1,'WCC before attributes');
+ assert.equal(reply.readBigUInt64BE(8),BigInt(before),'WCC size before');
+ assert.equal(reply.readUInt32BE(32),1,'WCC after attributes');
+ assert.equal(reply.readBigUInt64BE(56),BigInt(after),'WCC size after');
+}
+
+async function writeNfsFileSync(handle,offset,data,send=rpc,sizes) {
  const FILE_SYNC=2;
  const payload=Buffer.from(data);
- const write=await rpc(nfsPort,100003,3,7,Buffer.concat([
+ const write=await send(nfsPort,100003,3,7,Buffer.concat([
   opaque(handle),words(0,offset,payload.length,FILE_SYNC),opaque(payload)
  ]));
  assert.equal(write.readUInt32BE(0),0,'WRITE status');
+ if (sizes) checkWccSizes(write,...sizes);
  const pos=skipAttributes(write,skipAttributes(write,4,24),84); // pre/post WCC
  assert.equal(write.length,pos+16,'WRITE count, commitment and verifier');
  assert.equal(write.readUInt32BE(pos),payload.length,'acknowledged bytes');
@@ -319,16 +336,60 @@ async function writeNfsFileSync(handle,offset,data) {
  return write.subarray(pos+8);
 }
 
-async function checkFileImage(handle,bytes) {
- const attrs=await rpc(nfsPort,100003,3,1,opaque(handle));
+async function checkCommit(handle,size,verifier,send=rpc) {
+ const commit=await send(nfsPort,100003,3,21,Buffer.concat([opaque(handle),words(0,0,0)]));
+ assert.equal(commit.readUInt32BE(0),0,'COMMIT status');
+ assert.equal(commit.length,128);
+ checkWccSizes(commit,size,size);
+ assert.deepStrictEqual(commit.subarray(16,32),commit.subarray(104,120),'COMMIT mtime and ctime');
+ assert.deepStrictEqual(commit.subarray(120),verifier,'COMMIT verifier');
+}
+
+async function checkFileImage(handle,bytes,send=rpc) {
+ const attrs=await send(nfsPort,100003,3,1,opaque(handle));
  assert.equal(attrs.readUInt32BE(0),0,'GETATTR');
  assert.equal(attrs.readBigUInt64BE(24),BigInt(bytes.length),'size');
- const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,4096)]));
+ const read=await send(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,4096)]));
  assert.equal(read.readUInt32BE(0),0,'READ');
  const body=skipAttributes(read,4,84);
  assert.equal(read.readUInt32BE(body),bytes.length,'READ count');
  assert.equal(read.readUInt32BE(body+4),1,'READ EOF');
  assert.deepStrictEqual(read.subarray(body+8),opaque(bytes),'file contents');
+}
+
+async function checkWriteTransports(exportPath) {
+ const root=await mountExport();
+ for (const [transport,send] of [['TCP',rpc],['UDP',udpRpc]]) {
+  const filename='write-'+transport+'.bin';
+  const expected=Buffer.from('HEADnewTAIL');
+  fs.writeFileSync(path.join(exportPath,filename),'HEADoldTAIL',{flag:'wx'});
+  const handle=await lookupFile(root,filename);
+  const verifier=await writeNfsFileSync(handle,4,'new',send,[expected.length,expected.length]);
+  await checkCommit(handle,expected.length,verifier,send);
+  await checkFileImage(handle,expected,send);
+  console.log('PASS '+transport+' WRITE: middle overwrite, WCC, FILE_SYNC, COMMIT and READ');
+ }
+}
+
+async function checkLostWriteReply(exportPath) {
+ const filename='retry.bin', expected=Buffer.from('HEADnewTAIL');
+ fs.writeFileSync(path.join(exportPath,filename),'HEADold',{flag:'wx'});
+ const handle=await lookupFile(await mountExport(),filename);
+ const lost=new Error('discarded WRITE reply');
+ // Only the transport sees the first reply. Wait for success before dropping
+ // it, so a failed first request cannot be hidden by a successful retry.
+ const dropReply=rpcOver(async (port,body)=>{
+  const reply=await tcpExchange(port,body);
+  assert.deepStrictEqual(reply.subarray(0,28),words(body.readUInt32BE(0),1,0,0,0,0,0));
+  throw lost;
+ });
+ const write=send=>writeNfsFileSync(handle,4,'newTAIL',send);
+ await assert.rejects(write(dropReply),error=>error===lost);
+ await checkFileImage(handle,expected);
+ const verifier=await write(rpc); // tcpExchange opens a fresh connection.
+ await checkCommit(handle,expected.length,verifier);
+ await checkFileImage(handle,expected);
+ console.log('PASS TCP WRITE: lost reply, reconnect and retry without a second extension');
 }
 
 async function checkOverlappingWrites(exportPath) {
@@ -409,15 +470,7 @@ async function nfsRead(fixture,expected,listingName) {
   assert.equal(write.readUInt32BE(0),0);
   verifier=write.subarray(-8);
  }
- const commit=await rpc(nfsPort,100003,3,21,Buffer.concat([opaque(fileHandle),words(0,0,0)]));
- assert.equal(commit.readUInt32BE(0),0);
- assert.equal(commit.length,128);
- assert.equal(commit.readUInt32BE(4),1); // before attributes follow
- assert.equal(commit.readUInt32BE(32),1); // after attributes follow
- assert.equal(commit.readBigUInt64BE(8),BigInt(expected.length));
- assert.deepEqual(commit.subarray(8,16),commit.subarray(56,64)); // size
- assert.deepEqual(commit.subarray(16,32),commit.subarray(104,120)); // mtime and ctime
- assert.deepEqual(commit.subarray(120),verifier);
+ await checkCommit(fileHandle,expected.length,verifier);
  const setattr=await rpc(nfsPort,100003,3,2,Buffer.concat([opaque(fileHandle),words(0,0,0,1,0,expected.length-1,0,0,0)]));
  assert.equal(setattr.readUInt32BE(0),0);
  assert.deepEqual(fs.readFileSync(fixture),expected.subarray(0,expected.length-1));
@@ -534,9 +587,11 @@ async function main() {
   const cpu=()=>Number(execFileSync('powershell.exe',['-NoProfile','-Command',`(Get-Process -Id ${child.pid}).CPU`],{encoding:'utf8',windowsHide:true}).trim());
   const before=cpu(); await delay(2000); const elapsed=cpu()-before;
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
-  await udp();
+  await udpRpc(portmapPort,100000,2,0,Buffer.alloc(0));
   await nfsRead(fixture,expected,path.basename(listing));
   await checkUncLookup(exportPath);
+  await checkWriteTransports(exportPath);
+  await checkLostWriteReply(exportPath);
   await checkOverlappingWrites(exportPath);
   await checkFileSyncRestart(exportPath,async()=>{
    await killServer();

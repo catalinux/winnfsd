@@ -40,6 +40,13 @@ leave the pre-existing directory intact. The test uses both the long and
 | unc | All five native suites with both UNC aliases enabled, followed by the Node RPC suite on that share |
 | vagrant | Four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check on NFSv3 |
 
+On local and UNC exports, the Node suite overwrites the middle of separate
+files over TCP and UDP. It checks WRITE and COMMIT replies, then verifies
+the size and all bytes over the same transport. A separate TCP test drops
+a successful WRITE reply before the RPC client decodes it. With no other
+writer, repeating the same request on a new connection must leave the
+file unchanged from the first attempt.
+
 For both local and UNC exports, the Node suite kills only its own server
 immediately after a full FILE_SYNC acknowledgement, without a separate
 COMMIT. It restarts on the same export, mounts again and checks the old
