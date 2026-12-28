@@ -22,7 +22,14 @@ py -B tests/test_run_integration.py
 ```
 
 The last command checks the runner's failure handling with local test doubles.
-The existing `tests\run_tests.cmd` remains the native-only entry point.
+Run `tests\run_tests.cmd` for the native suites alone. Each invocation
+builds and runs in a separate directory under `%TEMP%` or
+`%WINNFSD_TEST_WORKDIR%` when set. Failed test data stays there for diagnosis.
+
+Run `py -B tests/test_native_runner.py` to force a workspace collision
+between two concurrent native runs. Both must pass all five suites and
+leave the pre-existing directory intact. The test uses both the long and
+8.3 names of the same parent when the volume provides a short name.
 
 ## What runs
 
@@ -83,10 +90,8 @@ workflow** on the default branch. The job checks both UNC aliases on the
 VM's local drive share, then runs the Node RPC tests on the same share.
 It keeps command logs and `results.json` for seven days.
 
-The native tests use the job's temporary directory to avoid a shortened
-Windows profile path. They still exercise both standard and extended UNC
-paths. No runner registration, repository variable or external share is
-required.
+The native tests exercise both standard and extended UNC paths. No runner
+registration, repository variable or external share is required.
 
 Run Vagrant locally with `py -B tests/run_integration.py --suites vagrant`.
 The GitHub-hosted trial timed out waiting for SSH to the nested guest.

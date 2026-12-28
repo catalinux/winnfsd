@@ -3,15 +3,23 @@ setlocal DisableDelayedExpansion
 where cl.exe >nul 2>nul || call :setup_msvc
 if errorlevel 1 exit /b 1
 pushd "%~dp0.." || exit /b 1
-set "out=build-codex\race-tests"
-if not exist "%out%\" mkdir "%out%" || (popd & exit /b 1)
-
-rem Keep transient directory moves away from build outputs and workspace watchers.
 rem Set WINNFSD_TEST_WORKDIR to exercise a specific filesystem.
 if not defined WINNFSD_TEST_WORKDIR set "WINNFSD_TEST_WORKDIR=%TEMP%"
 if not defined WINNFSD_TEST_WORKDIR (popd & exit /b 1)
-for %%D in ("%WINNFSD_TEST_WORKDIR%") do set "fixture=%%~fD\winnfsd-%RANDOM%-%RANDOM%"
-mkdir "%fixture%" || (popd & exit /b 1)
+rem Claim the entire run with one mkdir. Never reuse another run's files.
+set /a attempt=0
+:reserve
+set /a attempt+=1
+for %%D in ("%WINNFSD_TEST_WORKDIR%") do set "fixture=%%~fD\winnfsd-%RANDOM%-%RANDOM%-%attempt%"
+mkdir "%fixture%" 2>nul && goto reserved
+if exist "%fixture%" if %attempt% lss 10 goto reserve
+echo Cannot create test workspace "%fixture%" 1>&2
+popd
+exit /b 1
+
+:reserved
+set "out=%fixture%\bin"
+mkdir "%out%" || (popd & exit /b 1)
 mkdir "%fixture%\build-codex" || (popd & exit /b 1)
 echo Test workspace "%fixture%"
 
@@ -30,7 +38,9 @@ call :run socket_callback_test "/DWINNFSD_RACE_TEST src\Socket.cpp src\SocketStr
 
 echo.
 echo %passed%/%total% suites passed
-rem Only remove empty directories. Preserve any failed test data for diagnosis.
+rem Remove only this run's build products. Keep failed test data for diagnosis.
+del /q "%out%\*.obj" "%out%\*.exe" 2>nul
+rd "%out%" 2>nul
 rd "%fixture%\build-codex" 2>nul
 rd "%fixture%" 2>nul
 if exist "%fixture%\" echo Retained test files in "%fixture%"
@@ -42,7 +52,7 @@ exit /b 0
 set /a total+=1
 echo.
 echo [BUILD] %1
-cl /nologo /EHsc /std:c++14 /MT /Fe:%out%\%1.exe /Fo:%out%\ %~2 tests\%1.cpp /link %libs%
+cl /nologo /EHsc /std:c++14 /MT /Fe:"%out%\%1.exe" /Fo:"%out%"\ %~2 tests\%1.cpp /link %libs%
 if not "%errorlevel%"=="0" goto failed
 echo [RUN] %1
 call :execute %1
@@ -51,7 +61,9 @@ if not "%1"=="nfs_storage_test" goto passed
 
 rem Relink the same storage test with Japanese ANSI encoding for this process only.
 echo [RUN] %1 --cp932
-link /nologo /manifest:embed /manifestinput:tests\cp932.manifest /out:%out%\cp932.exe %out%\nfs_storage_test.obj %out%\NFS3Prog.obj %out%\FileTable.obj %out%\FileTree.obj %out%\conv.obj %out%\RPCProg.obj %out%\SocketStream.obj %out%\RPCServer.obj %out%\Socket.obj %libs%
+link /nologo /manifest:embed /manifestinput:tests\cp932.manifest /out:"%out%\cp932.exe" ^
+    "%out%\nfs_storage_test.obj" "%out%\NFS3Prog.obj" "%out%\FileTable.obj" "%out%\FileTree.obj" ^
+    "%out%\conv.obj" "%out%\RPCProg.obj" "%out%\SocketStream.obj" "%out%\RPCServer.obj" "%out%\Socket.obj" %libs%
 if not "%errorlevel%"=="0" goto failed
 call :execute cp932 --cp932
 if not "%errorlevel%"=="0" goto failed
@@ -64,9 +76,8 @@ echo [FAIL] %1 ^(exit %errorlevel%^)
 exit /b 1
 
 :execute
-set "exe=%CD%\%out%\%1.exe"
 pushd "%fixture%" || exit /b 1
-"%exe%" %2
+bin\%1.exe %2
 set "rc=%errorlevel%"
 popd
 exit /b %rc%

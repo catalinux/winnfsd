@@ -29,10 +29,6 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - name: Run UNC checks
-        # Keep the native workspace out of the profile's 8.3 alias.
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
         run: python -B tests/run_integration.py --suites unc
       - name: Save results and command logs
         if: ${{ !cancelled() }}

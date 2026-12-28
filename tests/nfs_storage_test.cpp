@@ -1237,12 +1237,24 @@ int main(int argc, char **argv)
 {
     program.SetLogOn(false);
     char cwd[MAX_PATH];
-    CHECK(GetCurrentDirectoryA(MAX_PATH, cwd));
+    const DWORD cwdLength = GetCurrentDirectoryA(MAX_PATH, cwd);
+    CHECK(cwdLength && cwdLength < MAX_PATH);
     bool cp932 = argc == 2 && strcmp(argv[1], "--cp932") == 0;
     std::string pid = argc > 1 && !cp932 ? argv[1] : std::to_string(GetCurrentProcessId());
     CHECK(pid.find_first_not_of("0123456789") == std::string::npos);
     root = std::string("\\\\?\\") + cwd + "\\build-codex\\storage-" + pid;
     if (argc == 1 || cp932) CHECK(CreateDirectoryA(root.c_str(), NULL));
+    // Match MOUNT even when the working directory contains an 8.3 alias.
+    HANDLE dir = CreateFileA(root.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(dir != INVALID_HANDLE_VALUE);
+    std::vector<char> canonical(32768);
+    const DWORD length = GetFinalPathNameByHandleA(dir, canonical.data(),
+        static_cast<DWORD>(canonical.size()), FILE_NAME_NORMALIZED);
+    CHECK(length && length < canonical.size());
+    CloseHandle(dir);
+    root.assign(canonical.data(), length);
     RegisterNfsExportRoot(root.c_str());
     directory = handle(root);
     if (cp932) {

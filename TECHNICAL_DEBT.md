@@ -1,9 +1,9 @@
 # Technical debt
 
-Reviewed against `aa7a1a7`. Commit `1dea81c` already covers READDIRPLUS byte
+Commit `1dea81c` already covers READDIRPLUS byte
 limits, retry after a small buffer, EOF, rename and handle reuse in the
-[native storage suite](tests/nfs_storage_test.cpp). The remaining pagination
-items below are test gaps. The Windows findings describe observed failures.
+[native storage suite](tests/nfs_storage_test.cpp). The remaining items
+below are test gaps.
 
 ## Medium priority
 
@@ -13,23 +13,6 @@ items below are test gaps. The Windows findings describe observed failures.
   write at the same offset with no intervening writer. Check the returned
   count and verifier, then confirm through READ and GETATTR that the file
   grew only once and adjacent bytes are intact.
-
-- [ ] **Isolate concurrent native test runs.**
-  Concurrent runs hit a temporary directory collision during mutation
-  testing. The [native runner](tests/run_tests.cmd) also shares one build
-  directory across invocations. Retry fixture creation on a name collision
-  and isolate build outputs per invocation. Start two runs in the same checkout
-  with the same temporary root and verify that both complete all five suites
-  without sharing binaries or deleting each other's fixtures.
-
-- [ ] **Make native storage tests work under a short Windows temp path.**
-  The [hosted trial](https://github.com/catalinux/winnfsd/actions/runs/52103775005)
-  failed in `nfs_storage_test` when CREATE returned `NFS3ERR_STALE` (70).
-  A local run with an 8.3 alias for the temporary directory reproduced it.
-  The [UNC workflow](.github/workflows/integration-dedicated.yml) uses
-  `runner.temp` to avoid that alias. Run the same fixture via both names and
-  check how the export root and handles are constructed. The READLINK fix
-  in `813529f` covers a different operation.
 
 - [ ] **Resume an unchanged listing after cache eviction.**
   Extend `checkDirectoryWindows` to save a cursor beyond the first 1,024
@@ -62,6 +45,13 @@ items below are test gaps. The Windows findings describe observed failures.
   range and untouched prefix and suffix.
 
 ## Covered since the WRITE mutation experiment
+
+The [native runner regression](tests/test_native_runner.py) forces two
+concurrent builds to compete for the same workspace. Each run reserves its
+own directory for binaries and test data. Where available, one run uses
+the 8.3 alias of the shared parent. The storage suite now registers the
+normalized export path used for handles, fixing the [CREATE failure with
+status 70](https://github.com/catalinux/winnfsd/actions/runs/52103775005).
 
 The two cases missed at `1200180` are covered by
 [`checkWriteBoundaries`](tests/nfs_storage_test.cpp) as of `1dea81c`.
