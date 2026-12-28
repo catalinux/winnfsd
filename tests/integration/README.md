@@ -36,7 +36,7 @@ leave the pre-existing directory intact. The test uses both the long and
 | Group | Checks |
 | --- | --- |
 | node | RPC over TCP and UDP, directory pagination, FILE_SYNC across forced restarts, junctions and a second junction run with the CP932 manifest |
-| python | Each case in RpcTcpTests against a temporary server whose PID owns the loopback listeners |
+| python | Startup with each TCP and UDP port occupied in turn, listener cleanup, RpcTcpTests against a temporary server and a clean exit on quit |
 | unc | All five native suites with both UNC aliases enabled, followed by the Node RPC suite on that share |
 | vagrant | Four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check on NFSv3 |
 
@@ -93,10 +93,12 @@ belonging to that run. Never run cleanup in the original `tests` environment.
 
 ## GitHub Actions
 
-[PR integration](../../.github/workflows/integration-pr.yml) runs the runner
-unit tests and the Node and Python suites on GitHub-hosted Windows for every
-pull request, regardless of target branch. It retains per-command logs and
-the JSON summary for seven days, including after test failures.
+[PR integration](../../.github/workflows/integration-pr.yml) runs two jobs on
+GitHub-hosted Windows for every pull request, regardless of target branch.
+One runs all five native suites and the concurrent native runner regression.
+The other runs the integration runner unit tests and the Node and Python
+suites. It retains per-command logs and the JSON summary for seven days,
+including after test failures.
 
 [Windows UNC integration](../../.github/workflows/integration-dedicated.yml)
 runs every Sunday at 03:17 UTC on a fresh GitHub-hosted Windows Server 2025

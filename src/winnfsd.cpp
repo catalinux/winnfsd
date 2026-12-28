@@ -11,7 +11,6 @@
 #include <fstream>
 #include <vector>
 
-#define SOCKET_NUM 3
 // Integration builds can coexist with a running NFS server.
 #ifndef WINNFSD_TEST_PORT_OFFSET
 #define WINNFSD_TEST_PORT_OFFSET 0
@@ -183,13 +182,19 @@ static void inputCommand(void)
 	}
 }
 
-static void start(std::vector<std::vector<std::string>> paths)
+static bool start(const std::vector<std::vector<std::string>> &paths)
 {
-	int i;
-	CDatagramSocket DatagramSockets[SOCKET_NUM];
-	CServerSocket ServerSockets[SOCKET_NUM];
-	bool bSuccess;
-	hostent *localHost;
+    // Both socket destructors close their listeners on partial startup and on quit.
+    struct Daemon {
+        const char *name;
+        int port, maxClients;
+        CServerSocket tcp;
+        CDatagramSocket udp;
+    } daemons[] = {
+        {"Portmap", PORTMAP_PORT, 3},
+        {"NFS", NFS_PORT, 10},
+        {"Mount", MOUNT_PORT, 3}
+    };
 
 	g_PortmapProg.Set(PROG_MOUNT, MOUNT_PORT);  //map port for mount
 	g_PortmapProg.Set(PROG_NFS, NFS_PORT);  //map port for nfs
@@ -202,43 +207,23 @@ static void start(std::vector<std::vector<std::string>> paths)
 	g_RPCServer.Set(PROG_MOUNT, &g_MountProg);  //program for mount
 	g_RPCServer.SetLogOn(g_bLogOn);
 
-	for (i = 0; i < SOCKET_NUM; i++) {
-		DatagramSockets[i].SetListener(&g_RPCServer);
-		ServerSockets[i].SetListener(&g_RPCServer);
-	}
+    for (auto &daemon : daemons) {
+        daemon.tcp.SetListener(&g_RPCServer);
+        daemon.udp.SetListener(&g_RPCServer);
+        if (!daemon.tcp.Open(daemon.port, daemon.maxClients)) {
+            fprintf(stderr, "%s daemon failed to open TCP port %d.\n", daemon.name, daemon.port);
+            return false;
+        }
+        if (!daemon.udp.Open(daemon.port)) {
+            fprintf(stderr, "%s daemon failed to open UDP port %d.\n", daemon.name, daemon.port);
+            return false;
+        }
+        printf("%s daemon started\n", daemon.name);
+    }
 
-	bSuccess = false;
-
-	if (ServerSockets[0].Open(PORTMAP_PORT, 3) && DatagramSockets[0].Open(PORTMAP_PORT)) { //start portmap daemon
-		printf("Portmap daemon started\n");
-
-		if (ServerSockets[1].Open(NFS_PORT, 10) && DatagramSockets[1].Open(NFS_PORT)) { //start nfs daemon
-			printf("NFS daemon started\n");
-
-			if (ServerSockets[2].Open(MOUNT_PORT, 3) && DatagramSockets[2].Open(MOUNT_PORT)) { //start mount daemon
-				printf("Mount daemon started\n");
-				bSuccess = true;  //all daemon started
-			} else {
-				printf("Mount daemon starts failed (check if port 1058 is not already in use ;) ).\n");
-			}
-		} else {
-			printf("NFS daemon starts failed.\n");
-		}
-	} else {
-		printf("Portmap daemon starts failed.\n");
-	}
-
-
-	if (bSuccess) {
-		localHost = gethostbyname("");
-		printf("Listening on %s\n", g_sInAddr);  //local address
-		inputCommand();  //wait for commands
-	}
-
-	for (i = 0; i < SOCKET_NUM; i++) {
-		DatagramSockets[i].Close();
-		ServerSockets[i].Close();
-	}
+    printf("Listening on %s\n", g_sInAddr);
+    inputCommand();
+    return true;
 }
 
 int main(int argc, char *argv[])
@@ -323,9 +308,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    WSAStartup(0x0101, &wsaData);
-    start(pPaths);
+    const int error = WSAStartup(MAKEWORD(1, 1), &wsaData);
+    if (error != 0) {
+        fprintf(stderr, "WSAStartup failed with error %d.\n", error);
+        return 1;
+    }
+    const bool started = start(pPaths);
     WSACleanup();
 
-    return 0;
+    return started ? 0 : 1;
 }

@@ -30,15 +30,15 @@ class Run:
         for key in ("CODEX_TEST_EXPORT_PATH", "WINNFSD_TEST_UNC_ROOT", "WINNFSD_TEST_WORKDIR"):
             self.env.pop(key, None)
 
-    def command(self, name, args, *, env=None, cwd=None, timeout=120, data=None):
+    def command(self, name, args, *, env=None, cwd=None, timeout=120, data=None, expected_exit=0):
         print(f"  {name}", flush=True)
         log = self.logs / (name + ".log")
         with log.open("wb") as stream:
             result = sp.run(args, cwd=cwd or self.work, env=env or self.env, input=data,
                             stdout=stream, stderr=sp.STDOUT, timeout=timeout)
         output = log.read_text(encoding="utf-8", errors="replace")
-        if result.returncode:
-            raise RuntimeError(f"{name} exited {result.returncode}\n{output[-1200:]}")
+        if result.returncode != expected_exit:
+            raise RuntimeError(f"{name} exited {result.returncode}, expected {expected_exit}\n{output[-1200:]}")
         return output
 
     def build(self):
@@ -62,6 +62,22 @@ class Run:
             for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
                 with socket.socket(socket.AF_INET, kind) as sock:
                     sock.bind(("127.0.0.1", port))
+
+    def check_startup(self, export):
+        self.check_ports()
+        for port in self.ports:
+            for protocol, kind in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
+                with socket.socket(socket.AF_INET, kind) as blocker:
+                    blocker.bind(("127.0.0.1", port))
+                    if kind == socket.SOCK_STREAM:
+                        blocker.listen()
+                    name = f"startup-{protocol}-{port}"
+                    output = self.command(name, [self.exe, "-addr", "127.0.0.1", export, "/lab"],
+                                          data=b"quit\n", timeout=15, expected_exit=1)
+                    if f"{protocol} port {port}" not in output or "Listening on" in output:
+                        raise RuntimeError(f"{name} did not report the failed endpoint\n{output[-1200:]}")
+                # All earlier listeners must be available again after a partial startup.
+                self.check_ports()
 
     @contextlib.contextmanager
     def server(self, name, export):
@@ -92,6 +108,8 @@ class Run:
                     except sp.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+            if proc.returncode != 0:
+                raise RuntimeError(f"{name} server exited {proc.returncode} after quit")
 
     def node(self):
         self.check_ports()
@@ -108,6 +126,7 @@ class Run:
             raise RuntimeError("No RPC tests discovered")
         export = self.work / "python-export"
         export.mkdir()
+        self.check_startup(export)
         with self.server("python", export) as pid:
             for case in cases:
                 self.command(case, [sys.executable, "-B", TESTS / "rpc_tcp_test.py",
