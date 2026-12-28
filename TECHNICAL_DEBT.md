@@ -1,26 +1,25 @@
 # Technical debt
 
-Commit `1dea81c` already covers READDIRPLUS byte
-limits, retry after a small buffer, EOF, rename and handle reuse in the
-[native storage suite](tests/nfs_storage_test.cpp). The remaining items
-below are test gaps.
+All seven items from this review have regression coverage. No items from
+the review remain open.
 
-## Medium priority
+## Directory pagination
 
-- [ ] **Resume an unchanged listing after cache eviction.**
-  Extend `checkDirectoryWindows` to save a cursor beyond the first 1,024
-  entries. List enough other directories to evict all eight cached windows,
-  then resume and retry the saved cursor. Compare the returned names and
-  cookies with an uninterrupted listing. Check for gaps, duplicates, names
-  from another directory and premature EOF.
+In the [native storage suite](tests/nfs_storage_test.cpp),
+`checkDirectoryWindows` saves a READDIR cursor beyond entry 1,024 and
+lists eight other directories to evict the cached windows. Resuming must
+trigger a new scan. Both the resume and a retry from the same cursor must
+reproduce the uninterrupted listing's names, cookies and EOF.
 
-- [ ] **Check multibyte names at XDR size boundaries.**
-  Extend `checkCp932` with names whose encoded lengths straddle a four-byte
-  boundary, including the existing character with trailing byte `0x5c`.
-  Exercise READDIRPLUS with `dircount` one byte below the required entry
-  size and then at the exact size. Expect `NFS3ERR_TOOSMALL` followed by
-  the intact name at the same cursor. Verify the file ID against LOOKUP and
-  the response size against `maxcount`. Record a skip if CP932 is unavailable.
+`checkCp932Pagination` tests READDIRPLUS with three-, four- and five-byte
+names ending in the CP932 character whose last byte is `0x5c`. A `dircount`
+one byte short must return `NFS3ERR_TOOSMALL`. The exact budget must
+return the intact name at the same cursor, match the LOOKUP file ID and
+handle, and stay within `maxcount`. The suite reports a skip when Windows
+cannot select CP932.
+
+`checkPlusPagination` also covers READDIRPLUS byte limits, EOF, rename
+and handle reuse since `1dea81c`.
 
 ## Covered since the WRITE mutation experiment
 

@@ -710,80 +710,9 @@ static void checkDotEntries(const Bytes &dir, const Bytes &parent)
     }
 }
 
-static void checkDirectoryWindows()
-{
-    const std::string path = root + "\\window-pages";
-    CHECK(CreateDirectoryA(path.c_str(), NULL));
-    std::vector<std::string> expected;
-    for (unsigned i = 0; i < 1100; ++i) {
-        expected.push_back("entry-" + std::to_string(i));
-        save(path + "\\" + expected.back(), "", 0);
-    }
-
-    const auto dir = lookup("window-pages");
-    checkDotEntries(directory, directory);
-    checkDotEntries(dir, directory);
-    auto page = [&](unsigned cookie, unsigned high, unsigned low, unsigned status = 0) {
-        Bytes args = dir;
-        word(args, 0); word(args, cookie); word(args, high); word(args, low); word(args, 4096);
-        return request(16, args, status);
-    };
-    directoryScans = 0;
-    unsigned cookie = 0, high = 0, low = 0;
-    bool eof = false;
-    std::vector<std::string> actual;
-    for (unsigned pages = 0; !eof && pages < 120; ++pages) {
-        const auto reply = page(cookie, high, low);
-        size_t pos = 8 + (get(reply, 4) ? 84 : 0);
-        high = get(reply, pos);
-        low = get(reply, pos + 4);
-        pos += 8;
-        const unsigned before = cookie;
-        while (get(reply, pos)) {
-            pos += 12; // presence and fileid
-            const unsigned length = get(reply, pos);
-            pos += 4;
-            CHECK(length <= reply.size() - pos);
-            const std::string name(reply.begin() + pos, reply.begin() + pos + length);
-            if (name != "." && name != "..") actual.push_back(name);
-            pos += (length + 3) & ~3u;
-            CHECK(get(reply, pos) == 0 && get(reply, pos + 4) == cookie + 1);
-            cookie = get(reply, pos + 4);
-            pos += 8;
-        }
-        eof = get(reply, pos + 4) != 0;
-        CHECK(eof || cookie > before);
-    }
-    CHECK(eof);
-    std::sort(expected.begin(), expected.end());
-    std::sort(actual.begin(), actual.end());
-    CHECK(actual == expected);
-    const unsigned work = directoryScans;
-    CHECK(work == cookie); // One native scan per returned name, including dot entries.
-    page(5, high, low); // Previous windows remain usable for a retried request.
-    CHECK(directoryScans == work);
-    const auto restart = page(0, 0, 0);
-    const unsigned restartWork = directoryScans;
-    CHECK(restartWork > work);
-    const size_t verifier = 8 + (get(restart, 4) ? 84 : 0);
-    high = get(restart, verifier);
-    low = get(restart, verifier + 4);
-    page(cookie, high, low);
-    const unsigned tailWork = directoryScans;
-    CHECK(tailWork > restartWork); // A later window from the old scan was discarded.
-    page(cookie + 1024, high, low, 10003); // Known EOF also covers requests in a noncached window.
-    CHECK(directoryScans == tailWork);
-    save(path + "\\new", "", 0);
-    page(5, high, low, 10003);
-    CHECK(DeleteFileA((path + "\\new").c_str()));
-    for (const auto &name : expected) CHECK(DeleteFileA((path + "\\" + name).c_str()));
-    CHECK(RemoveDirectoryA(path.c_str()));
-    printf("PASS READDIR: %u native entries scanned for 1100 files across windows\n", work);
-}
-
 struct DirectoryEntry {
     std::string name;
-    uint64_t id;
+    uint64_t id, cookie;
     Bytes handle;
 };
 
@@ -796,10 +725,10 @@ struct DirectoryPage {
 // Both replies encode the same names and cookies. Only READDIRPLUS adds
 // per-entry attributes and handles, and a separate budget for directory data.
 static DirectoryPage readPage(unsigned proc, const DirectoryPage &cursor, unsigned count,
-                              unsigned maxcount, unsigned status)
+                              unsigned maxcount, unsigned status, const Bytes &dir = directory)
 {
     const bool plus = proc == 17;
-    Bytes args = directory;
+    Bytes args = dir;
     word64(args, cursor.cookie);
     word64(args, cursor.verifier);
     word(args, count);
@@ -831,9 +760,9 @@ static DirectoryPage readPage(unsigned proc, const DirectoryPage &cursor, unsign
         CHECK(length <= reply.size() - pos);
         item.name.assign(reply.begin() + pos, reply.begin() + pos + length);
         pos += (length + 3) & ~3u;
-        const auto next = get64(reply, pos);
-        CHECK(next > page.cookie);
-        page.cookie = next;
+        item.cookie = get64(reply, pos);
+        CHECK(item.cookie > page.cookie);
+        page.cookie = item.cookie;
         pos += 8;
         if (!plus) continue;
         used += pos - start;
@@ -862,6 +791,96 @@ static DirectoryPage readPlus(const DirectoryPage &cursor, unsigned dircount, un
                               unsigned status = 0)
 {
     return readPage(17, cursor, dircount, maxcount, status);
+}
+
+static void checkDirectoryWindows()
+{
+    const std::string path = root + "\\window-pages";
+    CHECK(CreateDirectoryA(path.c_str(), NULL));
+    std::vector<std::string> expected;
+    for (unsigned i = 0; i < 1100; ++i) {
+        expected.push_back("entry-" + std::to_string(i));
+        save(path + "\\" + expected.back(), "", 0);
+    }
+
+    const auto dir = lookup("window-pages");
+    checkDotEntries(directory, directory);
+    checkDotEntries(dir, directory);
+    auto page = [&](const DirectoryPage &cursor, unsigned status = 0) {
+        // Keep the 78 entries in the second window spread across several replies.
+        return readPage(16, cursor, 1024, 0, status, dir);
+    };
+    directoryScans = 0;
+    DirectoryPage cursor, saved;
+    std::vector<std::string> listing;
+    while (!cursor.eof) {
+        cursor = page(cursor);
+        CHECK(!cursor.entries.empty());
+        for (const auto &item : cursor.entries) {
+            CHECK(item.cookie == listing.size() + 1);
+            listing.push_back(item.name);
+        }
+        CHECK(listing.size() <= expected.size() + 2);
+        if (!saved.cookie && cursor.cookie > 1024 && !cursor.eof) saved = cursor;
+    }
+    CHECK(saved.cookie > 1024 && saved.cookie < cursor.cookie);
+    CHECK(listing.size() == expected.size() + 2 && listing[0] == "." && listing[1] == "..");
+    const unsigned work = directoryScans;
+    CHECK(work == cursor.cookie); // One native scan per returned name, including dot entries.
+    page({5, cursor.verifier}); // Previous windows remain usable for a retried request.
+    CHECK(directoryScans == work);
+
+    // Keep eight distinct siblings alive to displace both cached windows
+    // without changing the directory that supplied the saved cookie.
+    std::vector<std::string> siblings;
+    for (unsigned i = 0; i < 8; ++i) {
+        siblings.push_back("evict-" + std::to_string(i));
+        const auto &name = siblings.back();
+        CHECK(CreateDirectoryA((root + "\\" + name).c_str(), NULL));
+        const auto other = readPage(16, {}, 4096, 0, 0, lookup(name.c_str()));
+        CHECK(other.eof && other.entries.size() == 2);
+    }
+    auto checkTail = [&]() {
+        auto next = saved;
+        size_t index = static_cast<size_t>(saved.cookie);
+        while (!next.eof) {
+            next = page(next);
+            CHECK(!next.entries.empty());
+            for (const auto &item : next.entries) {
+                CHECK(index < listing.size() && item.name == listing[index]);
+                CHECK(item.cookie == index + 1);
+                ++index;
+            }
+        }
+        CHECK(index == listing.size());
+    };
+    const unsigned beforeResume = directoryScans;
+    checkTail();
+    const unsigned afterResume = directoryScans;
+    CHECK(afterResume > beforeResume); // The saved window really was evicted.
+    checkTail();
+    CHECK(directoryScans == afterResume);
+    for (const auto &name : siblings) request(13, entry(name.c_str()), 0);
+    puts("PASS READDIR: resume and retry beyond 1024 after eviction of all eight windows");
+
+    listing.erase(listing.begin(), listing.begin() + 2);
+    std::sort(expected.begin(), expected.end());
+    std::sort(listing.begin(), listing.end());
+    CHECK(listing == expected);
+    const auto restart = page({});
+    const unsigned restartWork = directoryScans;
+    CHECK(restartWork > afterResume);
+    page({cursor.cookie, restart.verifier});
+    const unsigned tailWork = directoryScans;
+    CHECK(tailWork > restartWork); // A later window from the old scan was discarded.
+    page({cursor.cookie + 1024, restart.verifier}, 10003); // Known EOF outside the cached window.
+    CHECK(directoryScans == tailWork);
+    save(path + "\\new", "", 0);
+    page({5, restart.verifier}, 10003);
+    CHECK(DeleteFileA((path + "\\new").c_str()));
+    for (const auto &name : expected) CHECK(DeleteFileA((path + "\\" + name).c_str()));
+    CHECK(RemoveDirectoryA(path.c_str()));
+    printf("PASS READDIR: %u native entries scanned for 1100 files across windows\n", work);
 }
 
 static void checkRenameDuringScan()
@@ -1196,6 +1215,37 @@ static void checkSymlink(const std::string &name)
     puts("PASS symlink identity, dangling LOOKUP/READLINK, target replacement, SETATTR and REMOVE");
 }
 
+static void checkCp932Pagination()
+{
+    // RFC 1813 section 3.3.17. Each name ends with the two bytes of U+8868.
+    // The directory record uses 24 fixed bytes plus the padded byte string.
+    const struct { const char *name; unsigned dircount; } cases[] = {
+        {"a\x95\x5c", 28}, {"ab\x95\x5c", 28}, {"abc\x95\x5c", 32}
+    };
+    for (const auto &test : cases) {
+        create(test.name, 2, 0);
+        const auto found = request(3, entry(test.name), 0);
+        CHECK(get(found, 4) == NFS3_FHSIZE);
+        const size_t attrs = 8 + NFS3_FHSIZE;
+        CHECK(get(found, attrs) == 1);
+        const auto id = get64(found, attrs + 56);
+
+        const auto dots = readPlus({}, 56, 4096);
+        CHECK(!dots.eof && dots.entries.size() == 2);
+        CHECK(dots.entries[0].name == "." && dots.entries[1].name == "..");
+        // 104 bytes for the envelope, 8 for optional flags, 68 for the handle.
+        const unsigned maxcount = 104 + test.dircount + 8 + 68;
+        readPlus(dots, test.dircount - 1, maxcount, 10005); // NFS3ERR_TOOSMALL
+        const auto page = readPlus(dots, test.dircount, maxcount);
+        CHECK(page.eof && page.entries.size() == 1 && page.cookie == dots.cookie + 1);
+        const auto &item = page.entries.front();
+        CHECK(item.name == test.name && item.id == id);
+        CHECK(item.handle == Bytes(found.begin() + 4, found.begin() + attrs));
+        request(12, entry(test.name), 0);
+    }
+    puts("PASS CP932 READDIRPLUS: 3/4/5-byte names, exact dircount retry, maxcount and LOOKUP identity");
+}
+
 static void checkCp932()
 {
     // U+8868 ends in 0x5c in Windows code page 932.
@@ -1207,6 +1257,7 @@ static void checkCp932()
         puts("SKIP CP932 filesystem calls: Windows did not select code page 932");
         return;
     }
+    checkCp932Pagination();
     std::string target;
     CHECK(FormatLinkTarget("link", L"dir\\\u8868.txt", target));
     CHECK(target == std::string("dir/") + name);
