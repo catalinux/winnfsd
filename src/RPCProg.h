@@ -22,14 +22,15 @@ enum
     PRC_NOTIMP
 };
 
-typedef struct
+struct ProcessParam
 {
     unsigned int nVersion;
     unsigned int nProc;
     char *pRemoteAddr;
     // Only handlers with request-local state may yield the dispatch lock.
     std::function<void(unsigned)> retryDelay;
-} ProcessParam;
+    bool datagram = false;
+};
 
 class CRPCProg
 {

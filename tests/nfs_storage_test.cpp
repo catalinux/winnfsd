@@ -580,6 +580,30 @@ static Bytes readRange(Bytes args, uint64_t offset, unsigned count, unsigned sta
     return Bytes(reply.begin() + pos, reply.end());
 }
 
+static void checkRemovalTypes()
+{
+    const auto file = root + "\\readonly-file", folder = root + "\\ordinary-dir";
+    save(file, "KEEP", 4);
+    CHECK(SetFileAttributesA(file.c_str(), FILE_ATTRIBUTE_READONLY));
+    CHECK(CreateDirectoryA(folder.c_str(), NULL));
+    const DWORD fileAttrs = GetFileAttributesA(file.c_str()), dirAttrs = GetFileAttributesA(folder.c_str());
+    CHECK(fileAttrs != INVALID_FILE_ATTRIBUTES && (fileAttrs & FILE_ATTRIBUTE_READONLY));
+    CHECK(dirAttrs != INVALID_FILE_ATTRIBUTES && (dirAttrs & FILE_ATTRIBUTE_DIRECTORY));
+
+    auto checkWcc = [](const Bytes &reply) {
+        CHECK(reply.size() == 120 && get(reply, 4) == 1 && get(reply, 32) == 1);
+    };
+    checkWcc(request(13, entry("readonly-file"), 20)); // NOTDIR
+    CHECK(GetFileAttributesA(file.c_str()) == fileAttrs && contents(file) == "KEEP");
+    checkWcc(request(12, entry("ordinary-dir"), 21)); // ISDIR
+    CHECK(GetFileAttributesA(folder.c_str()) == dirAttrs);
+    checkWcc(request(12, entry("readonly-file"), 0));
+    checkWcc(request(13, entry("ordinary-dir"), 0));
+    CHECK(GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES);
+    CHECK(GetFileAttributesA(folder.c_str()) == INVALID_FILE_ATTRIBUTES);
+    puts("PASS REMOVE/RMDIR: wrong types preserve attributes and data, WCC and valid removal");
+}
+
 static void checkReadRanges()
 {
     const std::string path = root + "\\locked";
@@ -620,8 +644,8 @@ static void checkReadRanges()
     CHECK(read(0x8000000000000000ULL, 4, 22).empty()); // NFS3ERR_INVAL, no success body
     request(12, entry("locked"), 0);
 
-    // One byte beyond the RPC stream's payload limit must leave EOF clear.
-    const unsigned cap = 1024 * 1024 - 512;
+    // One byte beyond the TCP FSINFO maximum must leave EOF clear.
+    const unsigned cap = 65536;
     const std::string pattern(cap + 1, 'A');
     save(root + "\\large-read", pattern.data(), pattern.size());
     const auto large = readRange(lookup("large-read"), 0, cap + 1, 0, cap + 1);
@@ -1453,6 +1477,7 @@ int main(int argc, char **argv)
         request(12, entry("optional"), 0);
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
+    checkRemovalTypes();
     checkReadRanges();
     checkMetadata();
     checkTimestampPrecision();

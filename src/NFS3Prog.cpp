@@ -708,6 +708,14 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
     return stat;
 }
 
+// A UDP request or reply must fit in one IPv4 datagram including RPC and XDR.
+// Keep the preferred size on both transports and the existing TCP maximum.
+static constexpr count3 kPreferredTransfer = 32 * 1024;
+static count3 TransferLimit(const ProcessParam &param)
+{
+    return param.datagram ? kPreferredTransfer : 64 * 1024;
+}
+
 nfsstat3 CNFS3Prog::ProcedureREAD(void)
 {
     std::string path;
@@ -723,8 +731,7 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
     Read(&requestHandle);
     Read(&offset);
     Read(&count);
-    // Leave room for the RPC and NFS reply headers in the 1 MiB stream buffer.
-    if (count > 1024 * 1024 - 512) count = 1024 * 1024 - 512;
+    count = (std::min)(count, TransferLimit(*m_pParam));
     auto file = OpenNfsRead(requestHandle.contents, path);
     stat = NFS3_OK;
     if (!file) {
@@ -844,6 +851,8 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
         offset > 0x7fffffffffffffffULL - count)) stat = NFS3ERR_INVAL;
 
     if (stat == NFS3_OK) {
+        // Validate the entire XDR payload before acknowledging a short WRITE.
+        count = (std::min)(count, TransferLimit(*m_pParam));
         const char *name = path.c_str();
         file_wcc.before.attributes_follow = GetFileAttributesForNFS(name, &file_wcc.before.attributes, &requestHandle);
 #ifdef WINNFSD_RACE_TEST
@@ -1166,74 +1175,48 @@ nfsstat3 CNFS3Prog::ProcedureMKNOD(void)
 
 nfsstat3 CNFS3Prog::ProcedureREMOVE(void)
 {
-    wcc_data dir_wcc;
-    nfsstat3 stat;
-    unsigned long returnCode;
-
-    PrintLog("REMOVE");
-
-    std::string dirName, fullPath;
-    stat = ReadDirectory(dirName, fullPath);
-    if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
-    stat = CheckFile(dirName.c_str(), fullPath);
-    const char *path = fullPath.c_str();
-
-    dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
-
-    if (stat == NFS3_OK) {
-        DWORD fileAttr = GetFileAttributes(path);
-        if ((fileAttr & FILE_ATTRIBUTE_DIRECTORY) && (fileAttr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            returnCode = RemoveFolder(path);
-            if (returnCode != 0) {
-                if (returnCode == ERROR_DIR_NOT_EMPTY) {
-                    stat = NFS3ERR_NOTEMPTY;
-                } else {
-                    stat = NFS3ERR_IO;
-                }
-            }
-        } else {
-            if (!RemoveFile(path)) {
-                stat = NFS3ERR_IO;
-            }
-        }
-    }
-
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
-
-    Write(&stat);
-    Write(&dir_wcc);
-
-    return stat;
+    return RemoveEntry(false);
 }
 
 nfsstat3 CNFS3Prog::ProcedureRMDIR(void)
 {
-    wcc_data dir_wcc;
-    nfsstat3 stat;
-    unsigned long returnCode;
+    return RemoveEntry(true);
+}
 
-    PrintLog("RMDIR");
+nfsstat3 CNFS3Prog::RemoveEntry(bool directory)
+{
+    PrintLog(directory ? "RMDIR" : "REMOVE");
 
     std::string dirName, fullPath;
-    stat = ReadDirectory(dirName, fullPath);
+    nfsstat3 stat = ReadDirectory(dirName, fullPath);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
     stat = CheckFile(dirName.c_str(), fullPath);
     const char *path = fullPath.c_str();
 
-    dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
+    wcc_data dir_wcc = {};
+    dir_wcc.before.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.before.attributes);
 
     if (stat == NFS3_OK) {
-        returnCode = RemoveFolder(path);
-        if (returnCode != 0) {
-            if (returnCode == ERROR_DIR_NOT_EMPTY) {
-                stat = NFS3ERR_NOTEMPTY;
+        // Both removal helpers can clear read-only attributes. Check the type first.
+        const DWORD attrs = GetFileAttributesA(path);
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            stat = FileError(GetLastError());
+        } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+            // Windows removes directory links and junctions with RemoveDirectory.
+            if (!directory && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                stat = NFS3ERR_ISDIR;
             } else {
-                stat = NFS3ERR_IO;
+                const DWORD error = RemoveFolder(path);
+                if (error) stat = FileError(error);
             }
+        } else if (directory) {
+            stat = NFS3ERR_NOTDIR;
+        } else if (!RemoveFile(path)) {
+            stat = NFS3ERR_IO;
         }
     }
-    
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
+
+    dir_wcc.after.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.after.attributes);
 
     Write(&stat);
     Write(&dir_wcc);
@@ -1608,12 +1591,9 @@ nfsstat3 CNFS3Prog::ProcedureFSINFO(void)
         obj_attributes.attributes_follow = GetFileAttributesForNFS(cStr, &obj_attributes.attributes);
 
         if (obj_attributes.attributes_follow) {
-            rtmax = 65536;
-            rtpref = 32768;
-            rtmult = 4096;
-            wtmax = 65536;
-            wtpref = 32768;
-            wtmult = 4096;
+            rtmax = wtmax = TransferLimit(*m_pParam);
+            rtpref = wtpref = kPreferredTransfer;
+            rtmult = wtmult = 4096;
             dtpref = kDirectoryReplyBytes;
             maxfilesize = 0x7FFFFFFFFFFFFFFF;
             time_delta.seconds = 1;

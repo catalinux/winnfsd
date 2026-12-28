@@ -321,7 +321,7 @@ function checkWccSizes(reply,before,after) {
  assert.equal(reply.readBigUInt64BE(56),BigInt(after),'WCC size after');
 }
 
-async function writeNfsFileSync(handle,offset,data,send=rpc,sizes) {
+async function writeNfsFileSync(handle,offset,data,send=rpc,sizes,accepted) {
  const FILE_SYNC=2;
  const payload=Buffer.from(data);
  const write=await send(nfsPort,100003,3,7,Buffer.concat([
@@ -331,7 +331,7 @@ async function writeNfsFileSync(handle,offset,data,send=rpc,sizes) {
  if (sizes) checkWccSizes(write,...sizes);
  const pos=skipAttributes(write,skipAttributes(write,4,24),84); // pre/post WCC
  assert.equal(write.length,pos+16,'WRITE count, commitment and verifier');
- assert.equal(write.readUInt32BE(pos),payload.length,'acknowledged bytes');
+ assert.equal(write.readUInt32BE(pos),accepted ?? payload.length,'acknowledged bytes');
  assert.equal(write.readUInt32BE(pos+4),FILE_SYNC,'WRITE commitment');
  return write.subarray(pos+8);
 }
@@ -349,25 +349,64 @@ async function checkFileImage(handle,bytes,send=rpc) {
  const attrs=await send(nfsPort,100003,3,1,opaque(handle));
  assert.equal(attrs.readUInt32BE(0),0,'GETATTR');
  assert.equal(attrs.readBigUInt64BE(24),BigInt(bytes.length),'size');
- const read=await send(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,4096)]));
+ await checkRead(handle,send,4096,bytes,true);
+}
+
+async function checkRead(handle,send,count,bytes,eof) {
+ const read=await send(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,count)]));
  assert.equal(read.readUInt32BE(0),0,'READ');
  const body=skipAttributes(read,4,84);
  assert.equal(read.readUInt32BE(body),bytes.length,'READ count');
- assert.equal(read.readUInt32BE(body+4),1,'READ EOF');
+ assert.equal(read.readUInt32BE(body+4),Number(eof),'READ EOF');
  assert.deepStrictEqual(read.subarray(body+8),opaque(bytes),'file contents');
+}
+
+async function checkTransferLimit(handle,fixture,send,limit) {
+ // A client using the old 64 KiB maximum must still get a reply over UDP.
+ const original=Buffer.alloc(65536,0x43);
+ fs.writeFileSync(fixture,original);
+ await checkRead(handle,send,original.length,original.subarray(0,limit),limit===original.length);
+ fs.truncateSync(fixture,0);
+
+ const info=await send(nfsPort,100003,3,19,opaque(handle));
+ assert.equal(info.readUInt32BE(0),0,'FSINFO status');
+ const pos=skipAttributes(info,4,84);
+ assert.equal(info.length,pos+48,'FSINFO result size');
+ for (const [field,start] of [['READ',pos],['WRITE',pos+12]]) {
+  assert.equal(info.readUInt32BE(start),limit,field+' maximum');
+  assert.equal(info.readUInt32BE(start+4),32768,field+' preferred size');
+ }
+
+ const bytes=Buffer.alloc(limit,0x41);
+ const verifier=await writeNfsFileSync(handle,0,bytes,send,[0,limit]);
+ await checkRead(handle,send,limit,bytes,true);
+ // Leave a sentinel just outside the accepted prefix of an oversized WRITE.
+ const size=limit+1;
+ await writeNfsFileSync(handle,limit,'!',send,[limit,size]);
+ const oversized=Buffer.alloc(limit+1,0x42);
+ const short=await writeNfsFileSync(handle,0,oversized,send,[size,size],limit);
+ assert.deepStrictEqual(short,verifier);
+ const prefix=oversized.subarray(0,limit);
+ const expected=Buffer.concat([prefix,Buffer.from('!')]);
+ assert.deepStrictEqual(fs.readFileSync(fixture),expected);
+ await checkCommit(handle,size,short,send);
+ await checkRead(handle,send,limit+1,prefix,false);
 }
 
 async function checkWriteTransports(exportPath) {
  const root=await mountExport();
- for (const [transport,send] of [['TCP',rpc],['UDP',udpRpc]]) {
+ for (const [transport,send,limit] of [['UDP',udpRpc,32768],['TCP',rpc,65536]]) {
   const filename='write-'+transport+'.bin';
   const expected=Buffer.from('HEADnewTAIL');
-  fs.writeFileSync(path.join(exportPath,filename),'HEADoldTAIL',{flag:'wx'});
+  const fixture=path.join(exportPath,filename);
+  fs.writeFileSync(fixture,'HEADoldTAIL',{flag:'wx'});
   const handle=await lookupFile(root,filename);
   const verifier=await writeNfsFileSync(handle,4,'new',send,[expected.length,expected.length]);
   await checkCommit(handle,expected.length,verifier,send);
   await checkFileImage(handle,expected,send);
   console.log('PASS '+transport+' WRITE: middle overwrite, WCC, FILE_SYNC, COMMIT and READ');
+  await checkTransferLimit(handle,fixture,send,limit);
+  console.log('PASS '+transport+' FSINFO, exact and short READ/WRITE at '+limit+' bytes');
  }
 }
 

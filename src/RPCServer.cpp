@@ -138,6 +138,7 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
         param.nVersion = header.vers;
         param.nProc = header.proc;
         param.pRemoteAddr = pRemoteAddr;
+        param.datagram = nType == SOCK_DGRAM;
         param.retryDelay = [&lock](unsigned delay) {
             lock.unlock();
 #ifdef WINNFSD_RPC_TEST

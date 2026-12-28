@@ -320,6 +320,7 @@ class CNFS3Prog : public CRPCProg
     void FillAttributes(fattr3 *dest, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs);
     nfsstat3 WriteDirectoryFailure(nfsstat3 status);
     nfsstat3 ReadDirectoryEntries(bool plus);
+    nfsstat3 RemoveEntry(bool directory);
     nfsstat3 CheckFile(const char *fullPath);
     nfsstat3 CheckFile(const char *directory, std::string &fullPath);
     bool GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCheck *check = nullptr);

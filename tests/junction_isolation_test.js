@@ -148,6 +148,14 @@ async function main() {
             console.log('CP932 MOUNT via argument, path file, alias and subdirectory passed');
             await checkShortParent(rootHandle);
         }
+        // REMOVE must unlink a directory junction without touching its target.
+        const unlink=await rpc(nfsPort,100003,3,12,Buffer.concat([opaque(rootHandle),opaque(Buffer.from('link'))]));
+        assert.equal(unlink.accept,0);
+        assert.equal(unlink.body.readUInt32BE(0),0,'REMOVE junction');
+        assert.equal(fs.lstatSync(link,{throwIfNoEntry:false}),undefined);
+        assert.equal(fs.readFileSync(path.join(inside,'marker.txt'),'utf8'),'inside');
+        console.log('PASS REMOVE junction preserves target');
+        fs.symlinkSync(inside,link,'junction');
         const dir=await lookup(rootHandle,'link');assert(dir,'internal junction lookup failed');
         await checkTargetReplacement(rootHandle,dir);
         const file=await lookup(dir,'marker.txt');assert(file,'internal junction child lookup failed');
