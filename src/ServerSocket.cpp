@@ -65,7 +65,11 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
         return false;
     }
 
-    if (listen(m_ServerSocket, m_nMaxNum) == SOCKET_ERROR) {
+    // A reconnect burst can fill the pending queue before the accept thread
+    // runs again. Keep the active worker limit independent of that queue.
+    constexpr int minBacklog = 64;
+    const int backlog = m_nMaxNum < minBacklog ? minBacklog : m_nMaxNum;
+    if (listen(m_ServerSocket, backlog) == SOCKET_ERROR) {
         closesocket(m_ServerSocket);
         m_ServerSocket = INVALID_SOCKET;
 

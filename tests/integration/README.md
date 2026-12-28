@@ -40,6 +40,14 @@ leave the pre-existing directory intact. The test uses both the long and
 | unc | All five native suites with both UNC aliases enabled, followed by the Node RPC suite on that share |
 | vagrant | Four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check on NFSv3 |
 
+The Node suite resets 30 TCP connections after sending partial portmapper
+requests, then checks that a new NULL call gets a reply. If a connection
+fails, the error identifies its position in the burst. The native
+`socket_callback_test` checks the pending connection queue separately.
+It queues 30 loopback connections before the first accept on a listener
+with the portmapper's three worker slots. This distinguishes a full
+listen queue from a shortage of active workers.
+
 On local and UNC exports, the Node suite overwrites the middle of separate
 files over TCP and UDP. It checks WRITE and COMMIT replies, then verifies
 the size and all bytes over the same transport. A separate TCP test drops

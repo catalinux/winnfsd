@@ -5,6 +5,43 @@
 #include <cstring>
 
 #ifdef WINNFSD_RACE_TEST
+// Run on the accept thread itself so no connection can leave the queue
+// during the burst. Use the actual loopback port assigned by the OS.
+static bool queueBurst(SOCKET listener) {
+    sockaddr_in addr = {};
+    int size = sizeof(addr);
+    if (getsockname(listener, (sockaddr *)&addr, &size) ||
+        addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return false;
+
+    const unsigned burst = 30;
+    std::vector<SOCKET> clients;
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+    unsigned connected = 0;
+    for (; connected < burst; ++connected) {
+        SOCKET client = socket(AF_INET, SOCK_STREAM, 0);
+        if (client == INVALID_SOCKET) break;
+        clients.push_back(client);
+        u_long nonblocking = 1;
+        if (ioctlsocket(client, FIONBIO, &nonblocking)) break;
+        if (connect(client, (sockaddr *)&addr, size) == 0) continue;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) break;
+        const auto now = GetTickCount64();
+        if (now >= deadline) break;
+        const long ms = static_cast<long>(deadline - now);
+        timeval timeout = {ms / 1000, (ms % 1000) * 1000};
+        fd_set writable = {};
+        FD_SET(client, &writable);
+        fd_set failed = writable;
+        if (select(0, NULL, &writable, &failed, &timeout) != 1 || !FD_ISSET(client, &writable)) break;
+    }
+    for (SOCKET client : clients) closesocket(client);
+    printf("TCP backlog: %u/%u connections queued before accept with three workers\n", connected, burst);
+    return connected == burst;
+}
+
+static HANDLE burstDone;
+static bool burstPassed;
+
 // The first pool test must still receive its request after a queued peer resets.
 SOCKET TestAccept(SOCKET listener, sockaddr *remote, int *size) {
     static LONG injected = 0;
@@ -12,7 +49,26 @@ SOCKET TestAccept(SOCKET listener, sockaddr *remote, int *size) {
         WSASetLastError(WSAECONNRESET);
         return INVALID_SOCKET;
     }
+    if (burstDone && WaitForSingleObject(burstDone, 0) == WAIT_TIMEOUT) {
+        burstPassed = queueBurst(listener);
+        SetEvent(burstDone);
+    }
     return accept(listener, remote, size);
+}
+
+static bool testPortmapBacklog() {
+    CServerSocket server;
+    burstDone = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!burstDone) return false;
+    char loopback[] = "127.0.0.1";
+    g_sInAddr = loopback;
+    burstPassed = false;
+    const bool done = server.Open(0, 3) && WaitForSingleObject(burstDone, 5000) == WAIT_OBJECT_0;
+    server.Close();
+    CloseHandle(burstDone);
+    burstDone = NULL;
+    g_sInAddr = NULL;
+    return done && burstPassed;
 }
 #endif
 
@@ -296,6 +352,12 @@ int main() {
         fprintf(stderr, "large send, interrupted send, pool reuse or UDP receive failure failed\n");
         return 1;
     }
+#ifdef WINNFSD_RACE_TEST
+    if (!testPortmapBacklog()) {
+        fprintf(stderr, "portmapper TCP backlog test failed\n");
+        return 1;
+    }
+#endif
     WSACleanup();
     puts("TCP fragmented records; TCP and UDP callback close/delete: 120 cases; large send, interrupted send and pool reuse passed");
     return 0;

@@ -580,10 +580,14 @@ async function main() {
   for(let i=0;i<30;i++) await tcp([record]);
   for(let i=0;i<30;i++) {
    const s=net.createConnection(portmapPort,'127.0.0.1');
-   await new Promise((resolve,reject)=>{s.once('connect',resolve);s.once('error',reject)});
+   await new Promise((resolve,reject)=>{
+    s.once('connect',resolve);
+    s.once('error',error=>reject(new Error(`portmapper reset burst, connection ${i+1}/30: ${error.message}`,{cause:error})));
+   });
    s.write(record.subarray(0,12)); s.resetAndDestroy();
   }
   await delay(300);
+  await tcp([record]); // A fresh portmapper NULL call must still receive its reply.
   const cpu=()=>Number(execFileSync('powershell.exe',['-NoProfile','-Command',`(Get-Process -Id ${child.pid}).CPU`],{encoding:'utf8',windowsHide:true}).trim());
   const before=cpu(); await delay(2000); const elapsed=cpu()-before;
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
