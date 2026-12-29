@@ -342,6 +342,9 @@ class CNFS3Prog : public CRPCProg
     nfsstat3 RequestAttributes(const nfs_fh3 &object, fattr3 &attrs);
     void FillOpenAttributes(NfsMetadata &entry, fattr3 &attrs);
     void CreatedEntry(const char *path, ftype3 type, post_op_fh3 &object, post_op_attr &attributes);
+    nfsstat3 WriteCreationResult(nfsstat3 status, post_op_fh3 &object, post_op_attr &attributes,
+                                 NfsMetadata &parent, wcc_data &wcc);
+    void RefreshAttributes(NfsMetadata &entry, post_op_attr &attributes);
     void FillAttributes(fattr3 *dest, const BY_HANDLE_FILE_INFORMATION &info, const wcc_attr &attrs);
     nfsstat3 WriteDirectoryFailure(nfsstat3 status);
     nfsstat3 ReadDirectoryEntries(bool plus);

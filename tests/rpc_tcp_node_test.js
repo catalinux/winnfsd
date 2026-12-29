@@ -275,6 +275,11 @@ async function checkNfsReplies(root,file) {
   }
   const missing=await send(nfsPort,100003,3,3,where);
   assert.equal(missing.readUInt32BE(0),2,'invalid CREATE/MKDIR left no entry');
+  const emptyLink=await send(nfsPort,100003,3,10,Buffer.concat([where,attrs,words(0)]));
+  assert.equal(emptyLink.length,120,'SYMLINK failure includes both directory snapshots');
+  assert.deepStrictEqual(emptyLink.subarray(0,8),words(22,1),'empty SYMLINK target and pre-op attributes');
+  assert.deepStrictEqual(emptyLink.subarray(32,40),words(1,2),'SYMLINK post-op directory attributes');
+  assert.equal(emptyLink.readBigUInt64BE(88),missing.readBigUInt64BE(60),'same parent as LOOKUP');
   // A live regular file is not a directory. Keep STALE for invalid handles.
   const lookup=await send(nfsPort,100003,3,3,badParent);
   assert.deepStrictEqual(lookup.subarray(0,12),words(20,1,1),'LOOKUP NOTDIR and parent attributes');
@@ -510,6 +515,19 @@ async function checkCreatedEntries(exportPath) {
   assert.equal(attrs.readUInt32BE(0),0);
   assert.equal(made.readBigUInt64BE(132),attrs.readBigUInt64BE(56),'MKDIR fileid');
 
+  const sized=where(dir,'sized');
+  const guarded=Buffer.concat([sized,words(1,0,0,0,1,0,7,0,0)]); // GUARDED, size 7
+  const created=await call(8,guarded);
+  assert.equal(created.length,280);
+  assert.deepStrictEqual(created.subarray(0,12),words(0,1,64),'CREATE handle');
+  assert.equal(created.readBigUInt64BE(100),7n,'CREATE size');
+  assert.equal(created.readBigUInt64BE(248),attrs.readBigUInt64BE(56),'CREATE parent fileid');
+  const duplicate=await call(8,guarded);
+  assert.equal(duplicate.length,120);
+  assert.deepStrictEqual(duplicate.subarray(0,8),words(17,1),'GUARDED duplicate and pre-op attributes');
+  assert.equal(duplicate.readBigUInt64BE(88),attrs.readBigUInt64BE(56),'duplicate parent fileid');
+  assert.equal((await call(12,sized)).readUInt32BE(0),0);
+
   const source=path.join(exportPath,dirName,'source');
   fs.writeFileSync(source,'original',{flag:'wx'});
   const file=await lookupFile(dir,'source'), dest=where(dir,'dest');
@@ -525,7 +543,7 @@ async function checkCreatedEntries(exportPath) {
   assert.equal((await call(12,dest)).readUInt32BE(0),0);
   assert.equal((await call(13,dirArgs)).readUInt32BE(0),0);
  }
- console.log('PASS TCP/UDP MKDIR and LINK identities, source removal preserves the hard link');
+ console.log('PASS TCP/UDP CREATE and duplicate parent WCC, MKDIR and LINK identities, hard link survives removal');
 }
 
 async function checkDirectoryReplacement(exportPath) {

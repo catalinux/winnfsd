@@ -55,7 +55,7 @@ DWORD NfsTestResolveOpenPath()
     return ERROR_SUCCESS;
 }
 
-enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
+enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, FailSetTime, OpenHostWriter };
 static Fault fault;
 
 enum class ReparseFault { None, Failed, Short };
@@ -115,6 +115,13 @@ BOOL NfsTestMoveFileEx(const char *from, const char *to, DWORD flags)
 bool NfsTestFailCreateLookup()
 {
     return fault == FailCreateLookup;
+}
+
+bool NfsTestFailSetTime()
+{
+    if (fault != FailSetTime) return false;
+    fault = None;
+    return true;
 }
 
 static std::string renameOnScan;
@@ -927,14 +934,26 @@ static void checkCreatedIdentity()
     puts("PASS MKDIR/SYMLINK: returned handle and attributes belong to the same entry during replacement");
 }
 
-static bool competingMkdir;
+static std::function<void()> competingMkdir;
 BOOL NfsTestCreateDirectory(const char *path, LPSECURITY_ATTRIBUTES attrs)
 {
     if (!competingMkdir) return CreateDirectoryA(path, attrs);
-    // Another creator won. Its directory cannot prove our operation succeeded.
-    CHECK(CreateDirectoryA(path, attrs));
+    competingMkdir();
     SetLastError(ERROR_ACCESS_DENIED);
     return FALSE;
+}
+
+static thread_local unsigned createOpens;
+static thread_local bool denyCreateDelete;
+HANDLE NfsTestOpenForCreate(const char *path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attrs,
+                            DWORD disposition, DWORD flags, HANDLE templateFile)
+{
+    ++createOpens;
+    if (denyCreateDelete && (access & DELETE)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    return CreateFileA(path, access, share, attrs, disposition, flags, templateFile);
 }
 
 static void checkCreationAttributes()
@@ -954,6 +973,25 @@ static void checkCreationAttributes()
         word(args, 2); word(args, when + 1); word(args, ns);
         return request(proc, args, status);
     };
+    for (unsigned mode : {0u, 1u}) {
+        fault = FailSetTime;
+        const auto failed = make(8, mode, "failed-create", 200, 5);
+        CHECK(fault == None);
+        CHECK(failed.size() == 120 && get(failed, 4) == 1 && get(failed, 32) == 1);
+        request(3, entry("failed-create"), 2);
+
+        // A writable export may refuse the extra delete right used for rollback.
+        denyCreateDelete = true;
+        createOpens = 0;
+        const auto created = make(8, mode, "write-only", 200, 0);
+        CHECK(createOpens == 2 && get(created, 4) == 1);
+        const auto file = lookup("write-only");
+        CHECK(get64(request(1, file, 0), 24) == 7);
+        make(8, 1, "write-only", 300, 17);
+        CHECK(get(request(1, file, 0), 76) == 200);
+        denyCreateDelete = false;
+        request(12, entry("write-only"), 0);
+    }
     for (unsigned procedure : {8u, 9u}) {
         const char *name = procedure == 8 ? "timed-file" : "timed-dir";
         make(procedure, 0, name, 1000000000, 22);
@@ -970,7 +1008,9 @@ static void checkCreationAttributes()
             CHECK(get64(attrs, 24) == 7);
             make(8, 1, name, 200, 17); // GUARDED must not touch the existing file.
             CHECK(get(request(1, object, 0), 76) == 876543200);
+            createOpens = 0;
             make(8, 0, name, 300, 0);
+            CHECK(createOpens == 1);
             CHECK(get(request(1, object, 0), 76) == 300);
             Bytes again = entry(name);
             word(again, 0); // UNCHECKED, keep size and atime, set mtime from the server clock.
@@ -979,10 +1019,23 @@ static void checkCreationAttributes()
             request(8, again, 0);
             const auto updated = request(1, object, 0);
             CHECK(get64(updated, 24) == 7 && get(updated, 64) == when && get(updated, 72) > when + 1);
+
+            const auto path = root + "\\" + name;
+            save(path, "PRESERVE", 8);
+            fault = FailSetTime;
+            request(8, again, 5);
+            CHECK(fault == None && lookup(name) == object && contents(path) == "PRESERVE");
+            HANDLE host = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(host != INVALID_HANDLE_VALUE);
+            request(8, again, 0); // No size requested. Another writer can stay open.
+            CHECK(CloseHandle(host));
+            CHECK(lookup(name) == object && contents(path) == "PRESERVE");
         }
         request(procedure == 8 ? 12 : 13, entry(name), 0);
     }
     program.SetUserID(0, 0);
+    puts("PASS CREATE: rollback, denied delete access, existing file identity, single open and shared writer");
     puts("PASS creation attributes: timestamps, size, fixed mode and ownership, invalid time");
 }
 
@@ -990,9 +1043,10 @@ static void checkMkdir()
 {
     auto args = entry("new-dir");
     for (int i = 0; i < 6; ++i) word(args, 0); // No attributes requested.
-    competingMkdir = true;
+    // Another creator won. Its directory cannot prove our operation succeeded.
+    competingMkdir = [] { CHECK(CreateDirectoryA((root + "\\new-dir").c_str(), NULL)); };
     const auto denied = request(9, args, 13);
-    competingMkdir = false;
+    competingMkdir = nullptr;
     CHECK(denied.size() == 120 && get(denied, 4) == 1 && get(denied, 32) == 1);
     CHECK(request(9, args, 17).size() == 120); // EXIST
     request(13, entry("new-dir"), 0);
@@ -1003,7 +1057,27 @@ static void checkMkdir()
     CHECK(get(created, 76) == 1 && get(created, 80) == 2); // NF3DIR
     CHECK(get(created, 164) == 1 && get(created, 192) == 1);
     request(13, entry("new-dir"), 0);
-    puts("PASS MKDIR: competing creator, duplicate, success handle and directory WCC");
+
+    // Replace the parent between the two WCC samples. The reply must still
+    // describe the directory supplied by the client, now at a different path.
+    const auto parent = root + "\\parent", moved = root + "\\moved-parent";
+    CHECK(CreateDirectoryA(parent.c_str(), NULL));
+    auto child = lookup("parent");
+    const auto before = request(1, child, 0);
+    blob(child, "child", 5);
+    for (int i = 0; i < 6; ++i) word(child, 0);
+    competingMkdir = [&] {
+        CHECK(MoveFileA(parent.c_str(), moved.c_str()));
+        CHECK(CreateDirectoryA(parent.c_str(), NULL));
+    };
+    const auto replaced = request(9, child, 13);
+    competingMkdir = nullptr;
+    CHECK(replaced.size() == 120 && get(replaced, 4) == 1 && get(replaced, 32) == 1);
+    CHECK(get64(replaced, 16) == get64(before, 72)); // pre-op mtime
+    CHECK(get64(replaced, 88) == get64(before, 56)); // post-op fileid
+    CHECK(get64(replaced, 88) != GetFileID(parent.c_str()));
+    CHECK(RemoveDirectoryA(parent.c_str()) && RemoveDirectoryA(moved.c_str()));
+    puts("PASS MKDIR: competing creator, duplicate, success handle and original parent WCC after replacement");
 }
 
 static DWORD hardLinkError;
@@ -1860,7 +1934,9 @@ static void checkSymlink(const std::string &name)
     blob(args, name.data(), static_cast<unsigned>(name.size()));
     const auto created = request(10, args, 0);
     CHECK(get(created, 4) == 1 && get(created, 8) == NFS3_FHSIZE);
-    request(10, args, 17); // An existing link must not be overwritten.
+    CHECK(created.size() == 280 && get(created, 164) == 1 && get(created, 192) == 1);
+    const auto duplicate = request(10, args, 17);
+    CHECK(duplicate.size() == 120 && get(duplicate, 4) == 1 && get(duplicate, 32) == 1);
     const auto link = lookup("symbolic");
     CHECK(created.size() >= 8 + link.size() && memcmp(created.data() + 8, link.data(), link.size()) == 0);
     checkLink(link, name); // dangling

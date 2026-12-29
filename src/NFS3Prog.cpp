@@ -464,6 +464,10 @@ static nfsstat3 SetRequestedTimes(HANDLE file, const sattr3 &attrs)
     if (atime.set_it == SET_TO_SERVER_TIME || mtime.set_it == SET_TO_SERVER_TIME) GetSystemTimeAsFileTime(&now);
     const FILETIME access = atime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(atime.atime) : now;
     const FILETIME modified = mtime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(mtime.mtime) : now;
+#ifdef WINNFSD_STORAGE_TEST
+    extern bool NfsTestFailSetTime();
+    if (NfsTestFailSetTime()) return NFS3ERR_IO;
+#endif
     if (!SetFileTime(file, NULL, atime.set_it == DONT_CHANGE ? NULL : &access,
                      mtime.set_it == DONT_CHANGE ? NULL : &modified)) return FileError(GetLastError());
     return NFS3_OK;
@@ -578,13 +582,7 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
         stat = NFS3ERR_ACCES;
 
     // Both LOOKUP replies carry post-op attributes of the original directory.
-    if (stat != NFS3ERR_STALE && directory) {
-        wcc_attr wcc;
-        if (QueryFileAttributes(directory.file.get(), directory.info, wcc)) {
-            FillAttributes(&dir_attributes.attributes, directory.info, wcc);
-            dir_attributes.attributes_follow = true;
-        }
-    }
+    if (stat != NFS3ERR_STALE && directory) RefreshAttributes(directory, dir_attributes);
 
     Write(&stat);
 
@@ -1059,19 +1057,47 @@ static nfsstat3 ExclusiveCreate(const std::string &path, createverf3 verifier, F
     return stat;
 }
 
+#ifdef WINNFSD_STORAGE_TEST
+extern HANDLE NfsTestOpenForCreate(const char *, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+static const auto OpenForCreate = NfsTestOpenForCreate;
+#else
+static const auto OpenForCreate = CreateFileA;
+#endif
+
 static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how, FileIdentity &created)
 {
     if (how.mode == EXCLUSIVE) return ExclusiveCreate(path, how.verf, created);
     if (how.mode != GUARDED && how.mode != UNCHECKED) return NFS3ERR_INVAL;
 
-    const auto &size = how.obj_attributes.size;
-    if (!ValidTimes(how.obj_attributes) || (size.set_it && size.size > 0x7fffffffffffffffULL))
+    const auto &attrs = how.obj_attributes;
+    const auto &size = attrs.size;
+    if (!ValidTimes(attrs) || (size.set_it && size.size > 0x7fffffffffffffffULL))
         return NFS3ERR_INVAL;
-    DWORD share = FILE_SHARE_READ;
-    if (how.mode == UNCHECKED && !size.set_it) share |= FILE_SHARE_WRITE;
-    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, share, NULL,
-        how.mode == GUARDED ? CREATE_NEW : OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) return FileError(GetLastError());
+
+    const DWORD disposition = how.mode == GUARDED ? CREATE_NEW : OPEN_ALWAYS;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    bool canRollback = false;
+    if (size.set_it || attrs.atime.set_it != DONT_CHANGE || attrs.mtime.set_it != DONT_CHANGE) {
+        // Exclude other writers until initialization finishes. OPEN_ALWAYS reports
+        // creation versus reuse through last-error, even on a successful open.
+        file = OpenForCreate(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL,
+                             disposition, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        const DWORD error = GetLastError();
+        if (file != INVALID_HANDLE_VALUE) {
+            canRollback = disposition == CREATE_NEW || error == ERROR_SUCCESS;
+        } else if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) {
+            return FileError(error);
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        // The export or a host writer may disallow DELETE. Retain ordinary
+        // write access without ever attempting cleanup by name.
+        DWORD share = FILE_SHARE_READ;
+        if (how.mode == UNCHECKED && !size.set_it) share |= FILE_SHARE_WRITE;
+        file = OpenForCreate(path.c_str(), GENERIC_WRITE, share, NULL,
+                             disposition, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (file == INVALID_HANDLE_VALUE) return FileError(GetLastError());
+    }
 
     nfsstat3 stat = NFS3_OK;
     BY_HANDLE_FILE_INFORMATION info;
@@ -1083,10 +1109,35 @@ static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how
         if (!SetFileInformationByHandle(file, FileEndOfFileInfo, &eof, sizeof(eof)))
             stat = FileError(GetLastError());
     }
-    if (stat == NFS3_OK) stat = SetRequestedTimes(file, how.obj_attributes);
+    if (stat == NFS3_OK) stat = SetRequestedTimes(file, attrs);
     if (stat == NFS3_OK && !ReadHandleIdentity(file, created)) stat = NFS3ERR_IO;
+    if (stat != NFS3_OK && canRollback) {
+        FILE_DISPOSITION_INFO remove = {TRUE};
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove))) stat = NFS3ERR_IO;
+    }
     if (!CloseHandle(file) && stat == NFS3_OK) stat = NFS3ERR_IO;
     return stat;
+}
+
+void CNFS3Prog::RefreshAttributes(NfsMetadata &entry, post_op_attr &attributes)
+{
+    wcc_attr wcc;
+    attributes.attributes_follow = QueryFileAttributes(entry.file.get(), entry.info, wcc);
+    if (attributes.attributes_follow) FillAttributes(&attributes.attributes, entry.info, wcc);
+}
+
+nfsstat3 CNFS3Prog::WriteCreationResult(nfsstat3 status, post_op_fh3 &object, post_op_attr &attributes,
+                                       NfsMetadata &parent, wcc_data &wcc)
+{
+    // Sample the original directory even if the host has replaced its name.
+    RefreshAttributes(parent, wcc.after);
+    Write(&status);
+    if (status == NFS3_OK) {
+        Write(&object);
+        Write(&attributes);
+    }
+    Write(&wcc);
+    return status;
 }
 
 nfsstat3 CNFS3Prog::ProcedureCREATE(void)
@@ -1099,11 +1150,14 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
 
     PrintLog("CREATE");
     std::string dirName, fullPath;
-    stat = ReadDirectory(dirName, fullPath);
+    diropargs3 request;
+    NfsMetadata parent;
+    stat = ReadDirectory(dirName, fullPath, request, parent);
     Read(&how);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
 
-    dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
+    FillWcc(parent.file.get(), parent.info, dir_wcc.before.attributes);
+    dir_wcc.before.attributes_follow = true;
 
     FileIdentity created = {};
     stat = CreateRegularFile(fullPath, how, created);
@@ -1123,19 +1177,7 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
         obj_attributes.attributes_follow = obj.handle_follows &&
             GetFileAttributesForNFS(path, &obj_attributes.attributes, &obj.handle);
     }
-    
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
-
-    Write(&stat);
-
-    if (stat == NFS3_OK) {
-        Write(&obj);
-        Write(&obj_attributes);
-    }
-
-    Write(&dir_wcc);
-
-    return stat;
+    return WriteCreationResult(stat, obj, obj_attributes, parent, dir_wcc);
 }
 
 #ifdef WINNFSD_STORAGE_TEST
@@ -1206,26 +1248,18 @@ nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
     PrintLog("MKDIR");
 
     std::string dirName, fullPath;
-    stat = ReadDirectory(dirName, fullPath);
+    diropargs3 request;
+    NfsMetadata parent;
+    stat = ReadDirectory(dirName, fullPath, request, parent);
     Read(&attributes);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
     const char *path = fullPath.c_str();
 
-    dir_wcc.before.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.before.attributes);
+    FillWcc(parent.file.get(), parent.info, dir_wcc.before.attributes);
+    dir_wcc.before.attributes_follow = true;
     stat = CreateNfsDirectory(path, attributes);
     if (stat == NFS3_OK) CreatedEntry(path, NF3DIR, obj, obj_attributes);
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.after.attributes);
-
-    Write(&stat);
-
-    if (stat == NFS3_OK) {
-        Write(&obj);
-        Write(&obj_attributes);
-    }
-
-    Write(&dir_wcc);
-
-    return stat;
+    return WriteCreationResult(stat, obj, obj_attributes, parent, dir_wcc);
 }
 
 static nfsstat3 CreateNfsLink(const char *path, const std::string &target)
@@ -1281,26 +1315,18 @@ nfsstat3 CNFS3Prog::ProcedureSYMLINK(void)
     wcc_data dir_wcc = {};
     symlinkdata3 symlink;
     std::string dirName, fullPath;
-    nfsstat3 stat = ReadDirectory(dirName, fullPath);
+    diropargs3 request;
+    NfsMetadata parent;
+    nfsstat3 stat = ReadDirectory(dirName, fullPath, request, parent);
     Read(&symlink);
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
     if (symlink.symlink_data.length > MAXPATHLEN) return WriteDirectoryFailure(NFS3ERR_NAMETOOLONG);
     const char *path = fullPath.c_str();
+    FillWcc(parent.file.get(), parent.info, dir_wcc.before.attributes);
+    dir_wcc.before.attributes_follow = true;
     stat = CreateLink(dirName, path, std::string(symlink.symlink_data.path, symlink.symlink_data.length));
     if (stat == NFS3_OK) CreatedEntry(path, NF3LNK, obj, obj_attributes);
-
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
-
-    Write(&stat);
-
-    if (stat == NFS3_OK) {
-        Write(&obj);
-        Write(&obj_attributes);
-    }
-
-    Write(&dir_wcc);
-
-    return stat;
+    return WriteCreationResult(stat, obj, obj_attributes, parent, dir_wcc);
 }
 
 nfsstat3 CNFS3Prog::ProcedureMKNOD(void)

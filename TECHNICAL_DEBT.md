@@ -1,5 +1,22 @@
 # Technical debt
 
+## Remaining work
+
+1. **Failed creation.** MKDIR can leave a new directory behind if setting
+   timestamps fails. Windows returns no handle from `CreateDirectoryA`.
+   A retry or cleanup must distinguish the original directory from a
+   replacement and preserve any children added by another process.
+   For regular files, verify the simulated delete denial on an SMB
+   export with equivalent permissions. See [creation tests](#nfsv3-file-types-and-directory-operations).
+2. **Directory pagination.** Exercise more simultaneous late readers
+   than the eight retained searches. Measure repeated prefix scans and
+   JUKEBOX replies after eviction, and check for missing or duplicate
+   names with a mounted client. See [directory pagination](#directory-pagination).
+3. **Remote storage.** Measure the first slow file-table probe on an
+   SMB export. The current backoff helps later insertions. Check the
+   latency of the triggering request alongside slot reclamation and
+   handle validity. See [handle lifetime](#rpc-concurrency-and-handle-lifetime).
+
 ## RPC concurrency and handle lifetime
 
 [`checkIndependentRpc`](tests/nfs_storage_test.cpp) pauses WRITE after
@@ -311,9 +328,30 @@ leaves both directories intact. It never removes the target first.
 checks CREATE and MKDIR replies and subsequent GETATTR, including invalid
 nanoseconds, client timestamps, size, configured identity and fixed mode.
 It checks GUARDED duplicates and UNCHECKED updates with server time.
-Invalid timestamps fail before creation. Windows creation and timestamp
-updates are separate operations, so an I/O failure during the update can
-leave the new entry in place.
+Invalid timestamps fail before creation. When a regular file needs size
+or time initialization, WinNFSd requests delete access on the first open.
+GUARDED uses `CREATE_NEW`. UNCHECKED uses the
+[`OPEN_ALWAYS` result](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilea)
+to distinguish creation from reuse in one call. If initialization fails,
+only a newly created file can be marked for deletion on that same handle.
+The test injects a timestamp failure after sizing the file to seven bytes.
+Both modes must return IO and a subsequent LOOKUP must return NOENT.
+The test checks that an UNCHECKED timestamp update preserves an existing
+file's handle and bytes on failure and succeeds alongside a host writer.
+It also simulates denial of delete access and checks ordinary creation
+and GUARDED duplicates. Without delete access a later error can leave
+the new file in place. Changes already made to an existing file are
+not rolled back.
+
+[CREATE](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.8),
+MKDIR and [SYMLINK](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.10)
+sample the same open parent directory before and after the operation.
+`checkMkdir` replaces its name during a failed request and checks the
+original file ID in the reply. `checkSymlink` checks both snapshots
+on success and on a duplicate name. Over TCP and UDP the
+[RPC suite](tests/rpc_tcp_node_test.js) checks the parent ID on a
+successful GUARDED CREATE, its duplicate and a failed SYMLINK with
+an empty target. Both failure replies carry 120 bytes including status.
 
 The [storage suite](tests/nfs_storage_test.cpp) checks that GETATTR and
 LOOKUP report regular files as `NF3REG` even when Windows sets only
