@@ -46,10 +46,13 @@ ULONGLONG NfsTestDirectoryTicks()
 }
 
 static thread_local unsigned pathResolutions;
+static thread_local unsigned failResolution;
 
-void NfsTestResolveOpenPath()
+DWORD NfsTestResolveOpenPath()
 {
     ++pathResolutions;
+    if (failResolution && --failResolution == 0) return ERROR_BAD_NET_RESP;
+    return ERROR_SUCCESS;
 }
 
 enum Fault { None, ShortWrite, FullDisk, FlushError, ShortWriteFlushError, StopBeforeWrite, StopBeforePublish, CompetingCreate, FailCreateLookup, OpenHostWriter };
@@ -796,6 +799,84 @@ static void checkRegularFileType()
     puts("PASS GETATTR/LOOKUP: read-only and hidden files without ARCHIVE are regular");
 }
 
+static thread_local DWORD openError;
+DWORD NfsTestOpenError(const char *) { return openError; }
+
+static void checkOpenFailures()
+{
+    const auto path = root + "\\open-fault";
+    save(path, "DATA", 4);
+    const auto file = lookup("open-fault");
+    for (const auto &failure : {std::pair<DWORD, unsigned>{ERROR_BAD_NET_RESP, 5},
+                                {ERROR_SHARING_VIOLATION, 13}, {ERROR_ACCESS_DENIED, 13}}) {
+        openError = failure.first;
+        const auto status = failure.second;
+        CHECK(request(1, file, status).size() == 4);
+        Bytes access = file;
+        word(access, 1);
+        CHECK(request(4, access, status).size() == 8);
+        Bytes setattr = file;
+        for (int i = 0; i < 7; ++i) word(setattr, 0);
+        CHECK(request(2, setattr, status).size() == 12);
+        for (unsigned proc : {5u, 18u, 19u, 20u}) CHECK(request(proc, file, status).size() == 8);
+        Bytes range = file;
+        word64(range, 0); word(range, 4);
+        request(6, range, status);
+        CHECK(request(21, range, status).size() == 12);
+        CHECK(writeRequest(file, 2, status, 1, 0, "x", 1).size() == 12);
+        CHECK(request(3, entry("open-fault"), status).size() == 8);
+        Bytes listing = directory;
+        word64(listing, 0); word64(listing, 0); word(listing, 4096);
+        CHECK(request(16, listing, status).size() == 8);
+        word(listing, 4096);
+        CHECK(request(17, listing, status).size() == 8);
+        openError = ERROR_SUCCESS;
+        CHECK(lookup("open-fault") == file && get64(request(1, file, 0), 24) == 4);
+        CHECK(contents(path) == "DATA");
+    }
+    // Fail path resolution on the validated metadata open, then separately
+    // on the final data open. Neither case may perform the write.
+    for (unsigned attempt : {1u, 2u}) {
+        failResolution = attempt;
+        writeRequest(file, 2, 5, 1, 0, "x", 1);
+        CHECK(!failResolution && contents(path) == "DATA" && lookup("open-fault") == file);
+    }
+    request(12, entry("open-fault"), 0);
+    request(1, file, 70);
+    puts("PASS transient metadata failures: IO/ACCES, unchanged handle after recovery, STALE after removal");
+}
+
+static bool replaceCreatedEntry;
+void NfsTestAfterEntryHandle(const char *path)
+{
+    if (!replaceCreatedEntry) return;
+    replaceCreatedEntry = false;
+    CHECK(MoveFileA(path, (root + "\\original-entry").c_str()));
+    save(path, "NEW", 3);
+}
+
+static void checkCreatedIdentity()
+{
+    const auto old = root + "\\original-entry";
+    for (unsigned proc : {9u, 10u}) {
+        auto args = entry("created-entry");
+        for (int i = 0; i < 6; ++i) word(args, 0);
+        if (proc == 10) blob(args, "missing", 7);
+        replaceCreatedEntry = true;
+        const auto reply = request(proc, args, 0);
+        CHECK(!replaceCreatedEntry && get(reply, 4) == 1 && get(reply, 8) == 64);
+        CHECK(get(reply, 76) == 1 && get(reply, 80) == (proc == 9 ? 2 : 5));
+        CHECK(get64(reply, 132) == GetFileID(old.c_str()));
+        const Bytes original(reply.begin() + 8, reply.begin() + 76);
+        const auto replacement = lookup("created-entry");
+        CHECK(original != replacement && contents(root + "\\created-entry") == "NEW");
+        request(1, original, 70);
+        request(12, entry("created-entry"), 0);
+        CHECK(proc == 9 ? RemoveDirectoryA(old.c_str()) : DeleteFileA(old.c_str()));
+    }
+    puts("PASS MKDIR/SYMLINK: returned handle and attributes belong to the same entry during replacement");
+}
+
 static bool competingMkdir;
 BOOL NfsTestCreateDirectory(const char *path, LPSECURITY_ATTRIBUTES attrs)
 {
@@ -883,9 +964,14 @@ BOOL NfsTestCreateHardLink(const char *name, const char *source, LPSECURITY_ATTR
         SetLastError(hardLinkError);
         return FALSE;
     }
-    if (!CreateHardLinkA(name, source, attrs)) return FALSE;
+    const std::string moved = std::string(source) + "-moved";
+    CHECK(!MoveFileA(source, moved.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION);
+    return CreateHardLinkA(name, source, attrs);
+}
+
+void NfsTestAfterHardLink(const char *source)
+{
     if (unlinkSourceAfterLink) CHECK(DeleteFileA(source));
-    return TRUE;
 }
 
 static void checkHardLink()
@@ -1725,6 +1811,9 @@ static void checkSymlink(const std::string &name)
     const auto link = lookup("symbolic");
     CHECK(created.size() >= 8 + link.size() && memcmp(created.data() + 8, link.data(), link.size()) == 0);
     checkLink(link, name); // dangling
+    failResolution = 2; // The reparse point opens, but its target validation fails.
+    CHECK(request(1, link, 5).size() == 4 && !failResolution);
+    CHECK(get(request(1, link, 0), 4) == 5);
     for (auto failure : {ReparseFault::Failed, ReparseFault::Short}) {
         reparseFault = failure;
         const auto failed = request(5, link, 5);
@@ -1992,6 +2081,8 @@ int main(int argc, char **argv)
     checkFsstat();
     checkRegularFileType();
     checkCreationAttributes();
+    checkOpenFailures();
+    checkCreatedIdentity();
     checkMkdir();
     checkHardLink();
     checkRemovalTypes();

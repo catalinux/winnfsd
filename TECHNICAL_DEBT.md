@@ -33,6 +33,14 @@ replaces a name after FSINFO or PATHCONF opens the original file. Each
 reply must describe the original file ID and size. Both procedures use
 the same validated Windows handle for identity and attributes.
 
+A failed handle lookup preserves the Windows error through metadata
+open, path resolution and the final identity check on a data handle.
+Access and sharing failures return NFS3ERR_ACCES. A network I/O failure
+returns NFS3ERR_IO. Missing objects and mismatched generations return
+NFS3ERR_STALE. The [storage suite](tests/nfs_storage_test.cpp) injects
+failures during open and at both stages of WRITE, verifies unchanged
+contents and reuses the same handle after recovery.
+
 The [file table test](tests/file_table_test.cpp) retires and reacquires the
 same live file 2,000 times in one slot. Each reuse changes the generation
 in bytes 16–23 of the handle. The server epoch stays in bytes 24–31.
@@ -184,6 +192,24 @@ sharing or access denial from a file disappearing during deletion, with
 directory attributes before and after the operation.
 
 ## NFSv3 file types and directory operations
+
+PATHCONF reports a 255-byte component limit with no truncation. For a
+complete overlong name the decoder skips the padded string and continues
+decoding the request. The [RPC suite](tests/rpc_tcp_node_test.js) checks
+NFS3ERR_NAMETOOLONG over TCP and UDP and RPC GARBAGE_ARGS for missing
+data, padding or trailing arguments. See the [RFC 1813 filename rules](https://www.rfc-editor.org/rfc/rfc1813.html#section-3).
+
+LINK opens the source by handle and holds it without delete sharing
+through CreateHardLink. The [race suite](tests/nfs_setattr_race_test.cpp)
+replaces the source before that open and checks for STALE and no new
+link. The storage suite checks that the name cannot move during creation
+and can disappear immediately afterwards.
+
+MKDIR and SYMLINK derive the optional handle and attributes from one
+validated post-creation open. The storage suite replaces the name after
+the handle lookup and checks the original file ID, type and subsequent
+handle invalidation. The Windows creation calls and the first metadata
+open remain separate operations.
 
 For [RENAME](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.14)
 over an existing directory, Windows checks emptiness and replaces the

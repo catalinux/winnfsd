@@ -40,6 +40,8 @@ using NfsFile = std::unique_ptr<void, CloseNfsFile>;
 struct NfsMetadata {
     NfsFile file;
     BY_HANDLE_FILE_INFORMATION info = {};
+    // On failure, distinguish a Windows error from a rejected handle identity.
+    DWORD error = ERROR_SUCCESS;
     explicit operator bool() const { return static_cast<bool>(file); }
     bool IsRegularFile() const {
         return file && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
@@ -50,9 +52,9 @@ class CFileTable
 {
     public:
     unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr, NfsMetadata *opened = nullptr);
-    enum class OpenMode { InternalPath, Attributes, Read };
+    enum class OpenMode { InternalPath, Attributes, Read, LinkSource };
     NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode);
-    bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle);
+    bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle, DWORD *error);
     bool RemoveItem(const char *path);
     unsigned char *Mount(const char *path);
     bool EnsureParents(const char *path);
@@ -94,9 +96,10 @@ extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check =
 unsigned char *GetMountHandle(const char *path);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
 NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path);
+NfsMetadata OpenNfsLinkSource(unsigned char *handle, std::string &path);
 NfsFile OpenNfsRead(unsigned char *handle, std::string &path);
 NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle);
-extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle);
+extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle, DWORD *error = nullptr);
 extern void RegisterNfsExportRoot(const char *path);
 extern bool IsNfsPathAllowed(const char *path, bool allowMissing = false);
 unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,

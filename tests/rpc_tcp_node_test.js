@@ -266,6 +266,28 @@ async function checkNfsReplies(root,file) {
    assert.deepStrictEqual(reply,words(20,...Array(absent).fill(0)),'NOTDIR procedure '+proc);
   }
   await send(nfsPort,100003,3,9,badParent,4); // Still decode the missing attributes.
+  const tooLong=Buffer.concat([opaque(root),opaque(Buffer.alloc(256,0x78))]);
+  const limit=Buffer.concat([opaque(root),opaque(Buffer.alloc(255,0x78))]);
+  const atLimit=await send(nfsPort,100003,3,3,limit);
+  assert.equal(atLimit.readUInt32BE(0),2,'255-byte name accepted for lookup');
+  for (const [proc,args,absent] of [
+   [3,tooLong,1], [8,Buffer.concat([tooLong,words(1),attrs]),2],
+   [9,Buffer.concat([tooLong,attrs]),2], [10,Buffer.concat([tooLong,attrs,name]),2],
+   [10,Buffer.concat([where,attrs,opaque(Buffer.alloc(1025,0x78))]),2],
+   [11,Buffer.concat([tooLong,words(7),attrs]),2],
+   [12,tooLong,2], [13,tooLong,2],
+   [14,Buffer.concat([tooLong,where]),4], [14,Buffer.concat([where,tooLong]),4],
+   [15,Buffer.concat([opaque(file),tooLong]),3]
+  ]) {
+   const reply=await send(nfsPort,100003,3,proc,args);
+   assert.deepStrictEqual(reply,words(63,...Array(absent).fill(0)),'NAMETOOLONG procedure '+proc);
+  }
+  await send(nfsPort,100003,3,3,tooLong.subarray(0,-1),4);
+  const padded=Buffer.concat([opaque(root),opaque(Buffer.alloc(257,0x78))]);
+  await send(nfsPort,100003,3,3,padded.subarray(0,-1),4);
+  await send(nfsPort,100003,3,9,tooLong,4); // Missing trailing attributes.
+  await send(nfsPort,100003,3,14,Buffer.concat([tooLong,where.subarray(0,-1)]),4);
+  console.log('PASS filename boundary: 255 accepted, 256 NAMETOOLONG, truncated XDR GARBAGE_ARGS');
   const mknod=await send(nfsPort,100003,3,11,fifo);
   assert.deepStrictEqual(mknod,words(10004,0,0),'MKNOD NOTSUPP and empty directory WCC');
   await send(nfsPort,100003,3,11,fifo.subarray(0,-4),4);
@@ -448,6 +470,39 @@ async function mountExport(alias='/test') {
  const mount=await rpc(mountPort,100005,3,1,opaque(Buffer.from(alias)));
  assert.equal(mount.readUInt32BE(0),0,'MOUNT '+alias);
  return mount.subarray(8,8+mount.readUInt32BE(4));
+}
+
+async function checkCreatedEntries(exportPath) {
+ const root=await mountExport();
+ const where=(parent,name)=>Buffer.concat([opaque(parent),opaque(Buffer.from(name))]);
+ for (const send of [rpc,udpRpc]) {
+  const call=(proc,args)=>send(nfsPort,100003,3,proc,args);
+  const dirName='new-directory', dirArgs=where(root,dirName);
+  const made=await call(9,Buffer.concat([dirArgs,words(0,0,0,0,0,0)]));
+  assert.deepStrictEqual(made.subarray(0,12),words(0,1,64),'MKDIR handle');
+  const dir=made.subarray(12,76);
+  assert.deepStrictEqual(dir,await lookupFile(root,dirName));
+  assert.deepStrictEqual(made.subarray(76,84),words(1,2),'MKDIR attributes');
+  const attrs=await call(1,opaque(dir));
+  assert.equal(attrs.readUInt32BE(0),0);
+  assert.equal(made.readBigUInt64BE(132),attrs.readBigUInt64BE(56),'MKDIR fileid');
+
+  const source=path.join(exportPath,dirName,'source');
+  fs.writeFileSync(source,'original',{flag:'wx'});
+  const file=await lookupFile(dir,'source'), dest=where(dir,'dest');
+  const linked=await call(15,Buffer.concat([opaque(file),dest]));
+  assert.equal(linked.readUInt32BE(0),0,'LINK status');
+  const alias=await lookupFile(dir,'dest');
+  const original=await call(1,opaque(file)), other=await call(1,opaque(alias));
+  assert.equal(original.readUInt32BE(0),0);
+  assert.equal(other.readUInt32BE(0),0);
+  assert.equal(original.readBigUInt64BE(56),other.readBigUInt64BE(56),'LINK fileid');
+  fs.unlinkSync(source);
+  assert.equal(fs.readFileSync(path.join(exportPath,dirName,'dest'),'utf8'),'original');
+  assert.equal((await call(12,dest)).readUInt32BE(0),0);
+  assert.equal((await call(13,dirArgs)).readUInt32BE(0),0);
+ }
+ console.log('PASS TCP/UDP MKDIR and LINK identities, source removal preserves the hard link');
 }
 
 async function checkDirectoryReplacement(exportPath) {
@@ -854,6 +909,7 @@ async function main() {
   await checkMountRecords(exportPath);
   await checkReset(child,filename,expected);
   await nfsRead(fixture,expected,path.basename(listing));
+  await checkCreatedEntries(exportPath);
   await checkDirectoryReplacement(exportPath);
   await checkUncLookup(exportPath);
   await checkWriteTransports(exportPath);

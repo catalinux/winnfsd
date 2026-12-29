@@ -87,6 +87,9 @@ static int runRace(int procedure, unsigned int stable = 0, HostChange change = H
     const std::string target = root + "\\target", prepared = root + "\\prepared";
     if (junction && (!CreateDirectoryA(target.c_str(), NULL) || !makeJunction(prepared, target))) return 7;
     if (procedure != 8 && !writeFile(file, "original")) return 4;
+    // The test recreates the root for each case. Refresh its generation before
+    // issuing a child handle, or the new parent would retire the child.
+    if (procedure == 15 && !GetFileHandle(root.c_str())) return 5;
     unsigned char *handle = GetFileHandle(procedure == 3 || procedure == 8 ? root.c_str() : file.c_str());
     if (!handle) return 5;
 
@@ -106,6 +109,14 @@ static int runRace(int procedure, unsigned int stable = 0, HostChange change = H
             put32(input + 76, stable); // CREATE mode, followed by empty attrs or verifier
             stream.SetInputSize(stable == 2 ? 88 : 104);
         } else stream.SetInputSize(76);
+    } else if (procedure == 15) {
+        auto *parent = GetFileHandle(root.c_str());
+        if (!parent) return 5;
+        put32(input + 68, 64);
+        memcpy(input + 72, parent, 64);
+        put32(input + 136, 4);
+        memcpy(input + 140, "link", 4);
+        stream.SetInputSize(144);
     } else if (procedure == 6 || procedure == 21) {
         put32(input + 68 + 8, 1);
         stream.SetInputSize(80);
@@ -202,6 +213,12 @@ static int runRace(int procedure, unsigned int stable = 0, HostChange change = H
         renameBeforeOpen.clear();
         if (replacedOk) puts("PASS READ: missing old path preserved the renamed handle");
     }
+    if (procedure == 15) {
+        const auto link = root + "\\link";
+        intact = intact && GetFileAttributesA(link.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                 GetLastError() == ERROR_FILE_NOT_FOUND;
+        DeleteFileA(link.c_str());
+    }
     CloseHandle(checked); CloseHandle(replaced);
     DeleteFileA(file.c_str()); DeleteFileA(old.c_str()); RemoveDirectoryA(root.c_str());
     if (!completedDuringOpen || !replacedOk || result != PRC_OK || !rejected || !intact) {
@@ -219,6 +236,8 @@ int main()
     if (runRace(7, 2, HostChange::Remove)) return 1;
     puts("PASS WRITE: host removal before open returns STALE and empty WCC");
     if (runRace(8, 0) || runRace(8, 1) || runRace(8, 2)) return 1;
+    if (runRace(15)) return 1;
+    puts("PASS LINK: host replacement before opening the source returns STALE without creating a link");
     if (runRace(2, 0, HostChange::Junction)) return 1;
     puts("PASS SETATTR: file replaced with junction returns STALE before size validation");
     puts("PASS LOOKUP, CREATE in all modes, SETATTR, READ, WRITE and COMMIT replacement races and stale XDR");
