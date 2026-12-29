@@ -130,6 +130,14 @@
       <AdditionalDependencies>ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(WinNFSdStamped)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>WINNFSD_STAMPED;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ResourceCompile>
+      <PreprocessorDefinitions>WINNFSD_STAMPED;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="conv.cpp" />
     <ClCompile Include="DatagramSocket.cpp" />
@@ -165,6 +173,7 @@
     <ClInclude Include="SocketListener.h" />
     <ClInclude Include="SocketStream.h" />
     <ClInclude Include="tree.hh" />
+    <ClInclude Include="Version.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="Makefile" />

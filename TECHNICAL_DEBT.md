@@ -97,7 +97,14 @@ reject ports outside the 16-bit range before conversion.
 
 The [mount suite](tests/mount_policy_test.cpp) compares the full MOUNT
 EXPORT reply for versions 1 and 3, including an empty list, all four XDR
-padding lengths and a single end marker.
+padding lengths and a single end marker. It also checks 105 clients and
+selective unmounts. The [RPC suite](tests/rpc_tcp_node_test.js) verifies
+the [MOUNT DUMP](https://www.rfc-editor.org/rfc/rfc1813.html#section-5.2.2)
+reply over TCP and UDP after duplicate mounts, a failed mount, directory
+removal, UMNT, UMNTALL and console reset. Records are in memory. There is
+no client expiry. When the complete list exceeds the TCP output buffer or
+the IPv4 UDP payload limit, the dispatcher returns RPC SYSTEM_ERR with
+the original XID. The client can retry a large UDP query over TCP.
 
 The [RPC suite](tests/rpc_tcp_node_test.js) compares portmapper DUMP with
 GETPORT over TCP and UDP on offset ports, including MOUNT v1 and v3.
@@ -112,6 +119,14 @@ sharing or access denial from a file disappearing during deletion, with
 directory attributes before and after the operation.
 
 ## NFSv3 file types and directory operations
+
+`checkCreationAttributes` in the [storage suite](tests/nfs_storage_test.cpp)
+checks CREATE and MKDIR replies and subsequent GETATTR, including invalid
+nanoseconds, client timestamps, size, configured identity and fixed mode.
+It checks GUARDED duplicates and UNCHECKED updates with server time.
+Invalid timestamps fail before creation. Windows creation and timestamp
+updates are separate operations, so an I/O failure during the update can
+leave the new entry in place.
 
 The [storage suite](tests/nfs_storage_test.cpp) checks that GETATTR and
 LOOKUP report regular files as `NF3REG` even when Windows sets only

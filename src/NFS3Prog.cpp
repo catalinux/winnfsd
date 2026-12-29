@@ -427,13 +427,31 @@ static FILETIME NfsTimeToFileTime(const nfstime3 &time)
     return {static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
 }
 
-static nfsstat3 ChangeFileAttributes(HANDLE file, const sattr3 &attrs, DWORD fileFlags)
+static bool ValidTimes(const sattr3 &attrs)
+{
+    return ValidSetTime(attrs.atime.set_it, attrs.atime.atime) &&
+           ValidSetTime(attrs.mtime.set_it, attrs.mtime.mtime);
+}
+
+static nfsstat3 SetRequestedTimes(HANDLE file, const sattr3 &attrs)
 {
     const auto &atime = attrs.atime;
     const auto &mtime = attrs.mtime;
-    if (!ValidSetTime(atime.set_it, atime.atime) || !ValidSetTime(mtime.set_it, mtime.mtime) ||
-        (attrs.size.set_it && ((fileFlags & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                              attrs.size.size > 0x7fffffffffffffffULL))) return NFS3ERR_INVAL;
+    if (atime.set_it == DONT_CHANGE && mtime.set_it == DONT_CHANGE) return NFS3_OK;
+
+    FILETIME now = {};
+    if (atime.set_it == SET_TO_SERVER_TIME || mtime.set_it == SET_TO_SERVER_TIME) GetSystemTimeAsFileTime(&now);
+    const FILETIME access = atime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(atime.atime) : now;
+    const FILETIME modified = mtime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(mtime.mtime) : now;
+    if (!SetFileTime(file, NULL, atime.set_it == DONT_CHANGE ? NULL : &access,
+                     mtime.set_it == DONT_CHANGE ? NULL : &modified)) return FileError(GetLastError());
+    return NFS3_OK;
+}
+
+static nfsstat3 ChangeFileAttributes(HANDLE file, const sattr3 &attrs, DWORD fileFlags)
+{
+    if (!ValidTimes(attrs) || (attrs.size.set_it && ((fileFlags & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        attrs.size.size > 0x7fffffffffffffffULL))) return NFS3ERR_INVAL;
 
     if (attrs.mode.set_it) {
         // Preserve the server's permissive mode policy without rewriting file times.
@@ -447,16 +465,8 @@ static nfsstat3 ChangeFileAttributes(HANDLE file, const sattr3 &attrs, DWORD fil
         info.EndOfFile.QuadPart = static_cast<LONGLONG>(attrs.size.size);
         if (!SetFileInformationByHandle(file, FileEndOfFileInfo, &info, sizeof(info))) return NFS3ERR_IO;
     }
-    if (atime.set_it == DONT_CHANGE && mtime.set_it == DONT_CHANGE) return NFS3_OK;
-
     // Apply requested times after resizing so the resize cannot overwrite mtime.
-    FILETIME now = {};
-    if (atime.set_it == SET_TO_SERVER_TIME || mtime.set_it == SET_TO_SERVER_TIME) GetSystemTimeAsFileTime(&now);
-    const FILETIME access = atime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(atime.atime) : now;
-    const FILETIME modified = mtime.set_it == SET_TO_CLIENT_TIME ? NfsTimeToFileTime(mtime.mtime) : now;
-    if (!SetFileTime(file, NULL, atime.set_it == DONT_CHANGE ? NULL : &access,
-                     mtime.set_it == DONT_CHANGE ? NULL : &modified)) return NFS3ERR_IO;
-    return NFS3_OK;
+    return SetRequestedTimes(file, attrs);
 }
 
 nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
@@ -936,7 +946,8 @@ static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how
     if (how.mode != GUARDED && how.mode != UNCHECKED) return NFS3ERR_INVAL;
 
     const auto &size = how.obj_attributes.size;
-    if (size.set_it && size.size > 0x7fffffffffffffffULL) return NFS3ERR_INVAL;
+    if (!ValidTimes(how.obj_attributes) || (size.set_it && size.size > 0x7fffffffffffffffULL))
+        return NFS3ERR_INVAL;
     DWORD share = FILE_SHARE_READ;
     if (how.mode == UNCHECKED && !size.set_it) share |= FILE_SHARE_WRITE;
     HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, share, NULL,
@@ -953,6 +964,7 @@ static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how
         if (!SetFileInformationByHandle(file, FileEndOfFileInfo, &eof, sizeof(eof)))
             stat = FileError(GetLastError());
     }
+    if (stat == NFS3_OK) stat = SetRequestedTimes(file, how.obj_attributes);
     if (stat == NFS3_OK && !ReadHandleIdentity(file, created)) stat = NFS3ERR_IO;
     if (!CloseHandle(file) && stat == NFS3_OK) stat = NFS3ERR_IO;
     return stat;
@@ -960,7 +972,7 @@ static nfsstat3 CreateRegularFile(const std::string &path, const createhow3 &how
 
 nfsstat3 CNFS3Prog::ProcedureCREATE(void)
 {
-    createhow3 how;
+    createhow3 how = {};
     post_op_fh3 obj;
     post_op_attr obj_attributes;
     wcc_data dir_wcc;
@@ -1030,9 +1042,27 @@ static nfsstat3 NewEntryError(DWORD error)
     }
 }
 
+static nfsstat3 CreateNfsDirectory(const char *path, const sattr3 &attrs)
+{
+    if (!ValidTimes(attrs)) return NFS3ERR_INVAL;
+    if (!MakeDirectory(path, NULL)) return NewEntryError(GetLastError());
+    if (attrs.atime.set_it == DONT_CHANGE && attrs.mtime.set_it == DONT_CHANGE) return NFS3_OK;
+
+    HANDLE raw = CreateFileA(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (raw == INVALID_HANDLE_VALUE) return NewEntryError(GetLastError());
+    NfsFile dir(raw);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(raw, &info)) return FileError(GetLastError());
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return NFS3ERR_STALE;
+    return SetRequestedTimes(raw, attrs);
+}
+
 nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
 {
-    sattr3 attributes;
+    sattr3 attributes = {};
     post_op_fh3 obj = {};
     post_op_attr obj_attributes = {};
     wcc_data dir_wcc = {};
@@ -1047,12 +1077,10 @@ nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
     const char *path = fullPath.c_str();
 
     dir_wcc.before.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.before.attributes);
-    if (MakeDirectory(path, NULL)) {
+    stat = CreateNfsDirectory(path, attributes);
+    if (stat == NFS3_OK) {
         obj.handle_follows = GetFileHandle(path, &obj.handle);
         obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes);
-    } else {
-        // A competing creator may already have populated the name.
-        stat = NewEntryError(GetLastError());
     }
     dir_wcc.after.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.after.attributes);
 

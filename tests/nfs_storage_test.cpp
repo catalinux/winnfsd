@@ -377,6 +377,7 @@ void NfsTestRetryDelay(unsigned delay)
 
 class TestServer : public CRPCServer {
 public:
+    using CRPCServer::Process;
     void call(unsigned procedure, const Bytes &args, unsigned status, unsigned prog = 100003, unsigned version = 3) {
         Bytes input;
         const unsigned xid = 100 + procedure;
@@ -395,6 +396,41 @@ public:
         if (procedure == 1) CHECK(reply.size() == 112 && get(reply, 28) == 2);
     }
 };
+
+static void checkReplyLimits()
+{
+    struct LargeReply : CRPCProg {
+        unsigned size = 0;
+        int Process(IInputStream *, IOutputStream *out, ProcessParam *) override {
+            Bytes data(size);
+            out->Write(data.data(), size);
+            return PRC_OK;
+        }
+    } program;
+    TestServer server;
+    server.Set(100005, &program);
+    CSocketStream stream;
+    char host[] = "127.0.0.1";
+    for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+        const unsigned marker = type == SOCK_STREAM ? 4 : 0;
+        const unsigned limit = marker ? stream.GetBufferSize() : 65504; // largest aligned UDP reply
+        Bytes input;
+        if (marker) word(input, 0x80000028);
+        for (unsigned value : {123u, 0u, 2u, 100005u, 3u, 2u, 0u, 0u, 0u, 0u}) word(input, value);
+        memcpy(stream.GetInput(), input.data(), input.size());
+        for (unsigned extra : {0u, 4u}) {
+            stream.Reset();
+            stream.SetInputSize(static_cast<unsigned>(input.size()));
+            program.size = limit - marker - 24 + extra;
+            CHECK(server.Process(type, &stream, &stream, host) == (extra ? PRC_SYSTEM_ERR : PRC_OK));
+            CHECK(stream.Good() && stream.GetOutputSize() == (extra ? marker + 24 : limit));
+            const Bytes reply(stream.GetOutput(), stream.GetOutput() + stream.GetOutputSize());
+            if (marker) CHECK(get(reply, 0) == 0x80000000u + reply.size() - marker);
+            CHECK(get(reply, marker) == 123 && get(reply, marker + 20) == (extra ? 5u : 0u));
+        }
+    }
+    puts("PASS RPC reply limits: complete reply or SYSTEM_ERR over TCP and UDP");
+}
 
 static void checkIndependentRpc()
 {
@@ -726,6 +762,55 @@ BOOL NfsTestCreateDirectory(const char *path, LPSECURITY_ATTRIBUTES attrs)
     CHECK(CreateDirectoryA(path, attrs));
     SetLastError(ERROR_ACCESS_DENIED);
     return FALSE;
+}
+
+static void checkCreationAttributes()
+{
+    program.SetUserID(1000, 1001);
+    const unsigned when = 1700000000;
+    auto make = [&](unsigned proc, unsigned mode, const char *name, unsigned ns, unsigned status) {
+        Bytes args = entry(name);
+        if (proc == 8) word(args, mode);
+        for (unsigned value : {0600u, 42u, 43u}) {
+            word(args, 1);
+            word(args, value);
+        }
+        word(args, proc == 8);
+        if (proc == 8) word64(args, 7);
+        word(args, 2); word(args, when); word(args, 123456700);
+        word(args, 2); word(args, when + 1); word(args, ns);
+        return request(proc, args, status);
+    };
+    for (unsigned procedure : {8u, 9u}) {
+        const char *name = procedure == 8 ? "timed-file" : "timed-dir";
+        make(procedure, 0, name, 1000000000, 22);
+        request(3, entry(name), 2); // Reject invalid time before creating anything.
+        const auto created = make(procedure, 1, name, 876543200, 0);
+        CHECK(get(created, 4) == 1 && get(created, 8) == 64 && get(created, 76) == 1);
+        CHECK(get(created, 148) == when + 1 && get(created, 152) == 876543200);
+        const auto object = lookup(name);
+        const auto attrs = request(1, object, 0);
+        CHECK(get(attrs, 8) == 0777 && get(attrs, 16) == 1000 && get(attrs, 20) == 1001);
+        CHECK(get(attrs, 64) == when && get(attrs, 68) == 123456700);
+        CHECK(get(attrs, 72) == when + 1 && get(attrs, 76) == 876543200);
+        if (procedure == 8) {
+            CHECK(get64(attrs, 24) == 7);
+            make(8, 1, name, 200, 17); // GUARDED must not touch the existing file.
+            CHECK(get(request(1, object, 0), 76) == 876543200);
+            make(8, 0, name, 300, 0);
+            CHECK(get(request(1, object, 0), 76) == 300);
+            Bytes again = entry(name);
+            word(again, 0); // UNCHECKED, keep size and atime, set mtime from the server clock.
+            for (int i = 0; i < 5; ++i) word(again, 0);
+            word(again, 1);
+            request(8, again, 0);
+            const auto updated = request(1, object, 0);
+            CHECK(get64(updated, 24) == 7 && get(updated, 64) == when && get(updated, 72) > when + 1);
+        }
+        request(procedure == 8 ? 12 : 13, entry(name), 0);
+    }
+    program.SetUserID(0, 0);
+    puts("PASS creation attributes: timestamps, size, fixed mode and ownership, invalid time");
 }
 
 static void checkMkdir()
@@ -1769,6 +1854,7 @@ int main(int argc, char **argv)
 
     checkCrossExportRename();
 #ifdef WINNFSD_RPC_TEST
+    checkReplyLimits();
     checkIndependentRpc();
     checkRenameRetry(false);
     checkRenameRetry(true);
@@ -1825,6 +1911,7 @@ int main(int argc, char **argv)
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
     checkFsstat();
     checkRegularFileType();
+    checkCreationAttributes();
     checkMkdir();
     checkHardLink();
     checkRemovalTypes();

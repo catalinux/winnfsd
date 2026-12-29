@@ -26,8 +26,14 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
+      - name: Generate version from Git revision and tag
+        run: .\scripts\version.ps1
+
       - name: Build WinNFSd (Release)
-        run: msbuild src\WinNFSd.sln /p:Configuration=Release /p:PlatformToolset=v143
+        run: msbuild src\WinNFSd.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /p:WinNFSdStamped=true
+
+      - name: Verify executable version before upload
+        run: .\scripts\version.ps1 -VerifyExe .\src\Release\WinNFSd.exe
 
       - name: Upload WinNFSd.exe artifact
         uses: actions/upload-artifact@v4

@@ -65,6 +65,9 @@ class Run:
 
     def check_startup(self, export):
         self.check_ports()
+        version = self.command("startup-version", [self.exe, "-version"], timeout=15)
+        if "WinNFSd dev [local]" not in version.splitlines() or "Listening on" in version:
+            raise RuntimeError(f"Unexpected version output: {version}")
 
         def rejected(name, args, diagnostic):
             output = self.command("startup-" + name, [self.exe, "-addr", "127.0.0.1", *args],

@@ -1,6 +1,7 @@
 // Microsoft Visual C++ generated resource script.
 
 #include "resource.h"
+#include "Version.h"
 
 #define APSTUDIO_READONLY_SYMBOLS
 /////////////////////////////////////////////////////////////////////////////
@@ -41,13 +42,13 @@ END
 
 /////////////////////////////////////////////////////////////////////////////
 //
-// Version, will be patched automatically during the appveyor build process
+// Version shared with the console banner
 //
 /////////////////////////////////////////////////////////////////////////////
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION WINNFSD_FILE_VERSION
+ PRODUCTVERSION WINNFSD_FILE_VERSION
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -64,12 +65,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WinNFSd"
             VALUE "FileDescription", "NFS server for windows"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", WINNFSD_FILE_TEXT
             VALUE "InternalName", "WinNFSd.exe"
-            VALUE "LegalCopyright", "Copyright (C) YYYY"
+            VALUE "LegalCopyright", "Copyright (C) WinNFSd contributors"
             VALUE "OriginalFilename", "WinNFSd.exe"
             VALUE "ProductName", "WinNFSd"
-            VALUE "ProductVersion", "1.0.0.0-000000"
+            VALUE "ProductVersion", WINNFSD_PRODUCT_TEXT
         END
     END
     BLOCK "VarFileInfo"

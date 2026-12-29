@@ -3,11 +3,9 @@
 
 #include "RPCProg.h"
 #include <map>
+#include <set>
 #include <string>
 #include <mutex>
-
-#define MOUNT_NUM_MAX 100
-#define MOUNT_PATH_MAX 100
 
 enum pathFormats
 {
@@ -23,21 +21,21 @@ class CMountProg : public CRPCProg
 	bool SetPathFile(const char *file);
     bool Export(const char *path, const char *pathAlias);
 	bool Refresh();
-    char *GetClientAddr(int nIndex);
-    int GetMountNumber(void);
+    using Mounts = std::set<std::pair<std::string, std::string>>;
+    Mounts GetMounts();
+    size_t GetMountNumber();
     int Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam);
 	char *FormatPath(const char *pPath, pathFormats format);
 
     protected:
-    int m_nMountNum;
 	char *m_pPathFile;
 	std::map<std::string, std::string> m_PathMap;
-    char *m_pClientAddr[MOUNT_NUM_MAX];
     IInputStream *m_pInStream;
     IOutputStream *m_pOutStream;
 
     void ProcedureNULL(void);
     void ProcedureMNT(void);
+    void ProcedureDUMP(void);
     void ProcedureUMNT(void);
     void ProcedureUMNTALL(void);
     void ProcedureEXPORT(void);
@@ -47,10 +45,10 @@ class CMountProg : public CRPCProg
     ProcessParam *m_pParam;
     int m_nResult;
 	std::recursive_mutex m_mutex;
-	char m_pathBuffer[MAXPATHLEN + 1], m_finalPath[MAXPATHLEN + 1];
-
-	bool GetPath(char **returnPath);
-    char *GetPath(int &pathNumber);
+    Mounts m_mounts;
+    bool ReadMountName(std::string &requested);
+    bool ResolveMountPath(const std::string &requested, std::string &target);
+    void WriteString(const std::string &value);
 	bool ReadPathsFromFile(const char* sFileName);
 };
 

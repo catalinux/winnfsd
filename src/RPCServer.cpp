@@ -24,7 +24,8 @@ enum
     PROG_UNAVAIL = 1,
     PROG_MISMATCH = 2,
     PROC_UNAVAIL = 3,
-    GARBAGE_ARGS = 4
+    GARBAGE_ARGS = 4,
+    SYSTEM_ERR = 5
 };
 
 typedef struct
@@ -118,18 +119,18 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
         nResult = PRC_FAIL;
     }
 
-    const int nPos = nType == SOCK_STREAM ? pOutStream->GetPosition() : 0;
-    if (nType == SOCK_STREAM) {
-        pOutStream->Write(header.header);  //this value will be updated later
-    }
-
-    pOutStream->Write(header.XID);
-    pOutStream->Write(REPLY);
-    if (!mismatch) {
-        pOutStream->Write(MSG_ACCEPTED);
-        pOutStream->Write(0); // AUTH_NONE reply verifier
-        pOutStream->Write(0);
-    }
+    // Each callback owns one record. Keep the XID when replacing an oversized reply.
+    auto writeHeader = [&] {
+        if (nType == SOCK_STREAM) pOutStream->Write(0); // record marker filled below
+        pOutStream->Write(header.XID);
+        pOutStream->Write(REPLY);
+        if (!mismatch) {
+            pOutStream->Write(MSG_ACCEPTED);
+            pOutStream->Write(0); // AUTH_NONE reply verifier
+            pOutStream->Write(0);
+        }
+    };
+    writeHeader();
 
     if (mismatch) {
         pOutStream->Write(MSG_DENIED);
@@ -168,10 +169,18 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
         }
     }
 
+    constexpr int maxUdpPayload = 65535 - 20 - 8; // IPv4 and UDP headers
+    if (!pOutStream->Good() || (nType == SOCK_DGRAM && pOutStream->GetPosition() > maxUdpPayload)) {
+        pOutStream->Reset();
+        writeHeader();
+        pOutStream->Write(SYSTEM_ERR);
+        nResult = PRC_SYSTEM_ERR;
+    }
+
     if (nType == SOCK_STREAM) {
         const int nSize = pOutStream->GetPosition();
-        pOutStream->Seek(nPos, SEEK_SET);  //seek to the position of head
-        header.header = 0x80000000 + nSize - nPos - 4;  //size of output data
+        pOutStream->Seek(0, SEEK_SET);
+        header.header = 0x80000000 + nSize - 4;
         pOutStream->Write(header.header);  //update header
     }
 

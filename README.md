@@ -72,7 +72,7 @@ Usage
 -------------------
 ```
 =====================================================
-WinNFSd 2.2.0
+WinNFSd dev [local]
 Network File System server for Windows
 Copyright (C) 2005 Ming-Yang Kao
 Edited in 2011 by ZeWaren
@@ -81,7 +81,8 @@ Edited in 2014 2015 by Yann Schepens
 Edited in 2016 by Peter Philipp (Cando Image GmbH), Marc Harding
 =====================================================
 
-Usage: WinNFSd.exe [-id <uid> <gid>] [-log on | off] [-pathFile <file>] [-addr <ip>] [export path] [alias path]
+Usage: WinNFSd.exe -version
+       WinNFSd.exe [-id <uid> <gid>] [-log on | off] [-pathFile <file>] [-addr <ip>] [export path] [alias path]
 
 At least one valid directory export is needed
 For example:
@@ -100,6 +101,10 @@ Use "." to export the current directory (works also for -pathFile):
 On Windows> WinNFSd.exe . /exports
 ```
 
+Run `WinNFSd.exe -version` to print the banner and exit without starting
+listeners. Local builds show `dev [local]`. CI builds show the tag or
+`dev` followed by the first seven characters of the Git revision.
+
 WinNFSd validates startup options before opening listeners. Use decimal UID
 and GID values from 0 to 4294967295, `-log on` or `-log off`, and a dotted
 IPv4 address for `-addr`. Omitting `-addr` selects all interfaces.
@@ -110,6 +115,35 @@ export must be present at startup, either in the file or on the command
 line. The `refresh` command and subsequent mount requests pick up newly
 added exports.
 
+The console command `list` and MOUNT `DUMP` report one entry per client
+IPv4 address and normalized mount path. Repeating a mount leaves one entry.
+`UMNT` removes that pair even if the directory has disappeared. `UMNTALL`
+clears the calling address's entries. A disconnected client that skips
+unmounting can remain listed until the server restarts.
+
 Use the console command `reset` to replace the NFS handler and clear its
 directory cache after active requests finish. Existing mounts, file
 handles, UID/GID and logging settings are preserved.
+
+NFSv3 `CREATE` (UNCHECKED and GUARDED) and `MKDIR` apply requested access
+and modification times. Windows stores these in units of 100 ns. Only
+regular files accept a size. EXCLUSIVE creation uses a verifier and takes
+no attributes. WinNFSd reports mode `0777` and the UID/GID configured via
+`-id` (both default to zero). Client mode and owner requests do not change
+Windows permissions or ownership.
+
+Release builds
+--------------
+
+GitHub Actions builds release assets for version tags such as `v2.4.1`
+and `v2.4.1-rc.2`. Both CI configurations generate a header under `build/`
+and check the banner and Windows version metadata before publishing.
+Reproduce the check from a Visual Studio Developer PowerShell prompt
+outside the Windows temporary directory.
+
+```powershell
+$revision = git rev-parse HEAD
+.\scripts\version.ps1 -Revision $revision -Tag v2.4.1
+msbuild src\WinNFSd.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /p:WinNFSdStamped=true
+.\scripts\version.ps1 -Revision $revision -Tag v2.4.1 -VerifyExe .\src\Release\WinNFSd.exe
+```

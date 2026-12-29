@@ -20,7 +20,8 @@ enum
     PRC_OK,
     PRC_FAIL,
     PRC_NOTIMP,
-    PRC_PROG_MISMATCH
+    PRC_PROG_MISMATCH,
+    PRC_SYSTEM_ERR
 };
 
 struct ProcessParam

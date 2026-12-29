@@ -70,6 +70,41 @@ static bool mountPath(CMountProg &program, const char *path, bool expected, std:
     return true;
 }
 
+static bool checkMountRecords(const std::string &root)
+{
+    CMountProg program;
+    if (!program.Export(root.c_str(), "/one") || !program.Export(root.c_str(), "/two")) return false;
+    auto call = [&](unsigned version, unsigned proc, std::string client, const std::string &path) {
+        CSocketStream stream;
+        if (proc == 1 || proc == 3) {
+            const auto size = static_cast<unsigned>(path.size());
+            auto *input = stream.GetInput();
+            const unsigned padded = (size + 3) & ~3u;
+            memset(input, 0, 4 + padded);
+            input[3] = static_cast<unsigned char>(size);
+            memcpy(input + 4, path.data(), size);
+            stream.SetInputSize(4 + padded);
+        }
+        ProcessParam param = {version, proc, &client[0]};
+        if (program.Process(&stream, &stream, &param) != PRC_OK) return false;
+        if (proc == 1) return stream.GetOutputSize() == (version == 1 ? 36u : 76u);
+        return stream.GetOutputSize() == 0;
+    };
+    const std::string a = "127.0.0.1", b = "127.0.0.2";
+    const CMountProg::Mounts remaining = {{a, "/one"}, {b, "/one"}};
+    if (!call(1, 1, a, "/one/") || !call(3, 1, a, "/one") ||
+        !call(3, 1, a, "/two") || !call(3, 1, b, "/one") || program.GetMountNumber() != 3) return false;
+    if (!call(3, 3, a, "/missing") || program.GetMountNumber() != 3 ||
+        !call(1, 3, a, "/two/") || !call(3, 3, a, "/two") || program.GetMounts() != remaining ||
+        !call(3, 4, a, "") || program.GetMountNumber() != 1 ||
+        !call(1, 4, b, "") || program.GetMountNumber()) return false;
+    for (unsigned i = 1; i <= 105; ++i)
+        if (!call(3, 1, "192.0.2." + std::to_string(i), "/one")) return false;
+    if (program.GetMountNumber() != 105) return false;
+    puts("PASS mount records: client and path, duplicates, UMNT, UMNTALL and 105 clients");
+    return true;
+}
+
 static bool checkPathFile(const std::string &root, const std::string &other)
 {
     const auto file = root + "\\paths.txt";
@@ -137,6 +172,7 @@ int main()
     }
     puts("PASS MOUNT v1/v3 EXPORT: empty list and all four XDR padding lengths");
     if (!checkPathFile(first, second)) return 13;
+    if (!checkMountRecords(first)) return 14;
     CMountProg program;
     char *driveRoot = program.FormatPath("D:/", FORMAT_PATH);
     char *unc = program.FormatPath("\\\\server\\share\\folder", FORMAT_PATH);

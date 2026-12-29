@@ -132,6 +132,35 @@ async function checkPortmap() {
  console.log('PASS TCP/UDP portmap DUMP matches GETPORT and configured ports');
 }
 
+async function checkMountRecords(exportPath) {
+ const root=opaque(Buffer.from('/test'));
+ const client=opaque(Buffer.from('127.0.0.1'));
+ const record=name=>Buffer.concat([words(1),client,name]);
+ for (const send of [rpc,udpRpc]) for (const version of [1,3]) {
+  const call=(proc,args=Buffer.alloc(0))=>send(mountPort,100005,version,proc,args);
+  const dump=async (...paths)=>assert.deepStrictEqual(await call(2),Buffer.concat([...paths.map(record),words(0)]));
+  assert.deepStrictEqual(await call(4),Buffer.alloc(0));
+  assert.notEqual((await call(1,opaque(Buffer.from('/missing')))).readUInt32BE(0),0);
+  await dump();
+  for (const name of [root,opaque(Buffer.from('/test/'))]) {
+   assert.equal((await call(1,name)).readUInt32BE(0),0);
+  }
+  await dump(root);
+  const dir=fs.mkdtempSync(path.join(exportPath,'umnt-'));
+  const sub=opaque(Buffer.from('/test/'+path.basename(dir)));
+  assert.equal((await call(1,sub)).readUInt32BE(0),0);
+  await dump(root,sub);
+  fs.rmdirSync(dir);
+  for (let i=0;i<2;++i) {
+   assert.deepStrictEqual(await call(3,sub),Buffer.alloc(0));
+   await dump(root);
+  }
+  assert.deepStrictEqual(await call(4),Buffer.alloc(0));
+  await dump();
+ }
+ console.log('PASS TCP/UDP MOUNT v1/v3 DUMP, duplicate MNT, UMNT after removal and UMNTALL');
+}
+
 async function checkReset(child,filename,expected) {
  const root=await mountExport();
  const handle=await lookupFile(root,filename);
@@ -154,6 +183,9 @@ async function checkReset(child,filename,expected) {
    child.stdin.write('reset\n');
   });
   await send(nfsPort,100003,3,0,Buffer.alloc(0));
+  const mounts=await send(mountPort,100005,3,2,Buffer.alloc(0));
+  assert.deepStrictEqual(mounts,Buffer.concat([words(1),opaque(Buffer.from('127.0.0.1')),
+                                               opaque(Buffer.from('/test')),words(0)]),'reset preserved mount');
   const attrs=await send(nfsPort,100003,3,1,opaque(handle));
   assert.deepStrictEqual(attrs.subarray(16,24),words(1000,1001),'reset preserved UID/GID');
   await checkFileImage(handle,expected,send);
@@ -751,6 +783,7 @@ async function main() {
   await udpRpc(portmapPort,100000,2,0,Buffer.alloc(0));
   await checkVersions();
   await checkPortmap();
+  await checkMountRecords(exportPath);
   await checkReset(child,filename,expected);
   await nfsRead(fixture,expected,path.basename(listing));
   await checkUncLookup(exportPath);

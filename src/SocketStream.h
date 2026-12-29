@@ -24,8 +24,8 @@ class CSocketStream : public IInputStream, public IOutputStream
     void Write8(unsigned __int64 nValue);
     void Seek(int nOffset, int nFrom);
     int GetPosition(void);
-    void Reset(void);
-    bool Good(void) const;
+    void Reset(void) override;
+    bool Good(void) const override;
 
     private:
     unsigned char *m_pInBuffer, *m_pOutBuffer;

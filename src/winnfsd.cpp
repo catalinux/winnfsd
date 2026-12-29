@@ -7,6 +7,7 @@
 #include "MountProg.h"
 #include "ServerSocket.h"
 #include "DatagramSocket.h"
+#include "Version.h"
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -39,7 +40,8 @@ static CMountProg g_MountProg;
 static void printUsage(char *pExe)
 {
     printf("\n");
-    printf("Usage: %s [-id <uid> <gid>] [-log on | off] [-pathFile <file>] [-addr <ip>] [export path] [alias path]\n\n", pExe);
+    printf("Usage: %s -version\n", pExe);
+    printf("       %s [-id <uid> <gid>] [-log on | off] [-pathFile <file>] [-addr <ip>] [export path] [alias path]\n\n", pExe);
     printf("At least one valid directory export is needed\n");
     printf("For example:\n");
     printf("On Windows> %s d:\\work\n", pExe);
@@ -62,7 +64,7 @@ static void printLine(void)
 static void printAbout(void)
 {
     printLine();
-    printf("WinNFSd {{VERSION}} [{{HASH}}]\n");
+    puts(WINNFSD_BANNER);
     printf("Network File System server for Windows\n");
     printf("Copyright (C) 2005 Ming-Yang Kao\n");
     printf("Edited in 2011 by ZeWaren\n");
@@ -79,48 +81,32 @@ static void printHelp(void)
     printf("about: display messages about this program\n");
     printf("help: display help\n");
     printf("log on/off: display log messages or not\n");
-    printf("list: list mounted clients\n");
+    printf("list: show client addresses and mounted paths\n");
     printf("refresh: refresh the mounted folders\n");
     printf("reset: reset NFS request and directory cache state, keeping mounts and file handles\n");
     printf("quit: quit this program\n");
     printLine();
 }
 
-static void printCount(void)
+static void printCount(size_t count)
 {
-    int nNum;
-
-    nNum = g_MountProg.GetMountNumber();
-
-    if (nNum == 0) {
-        printf("There is no client mounted.\n");
-    } else if (nNum == 1) {
-        printf("There is 1 client mounted.\n");
-    } else {
-        printf("There are %d clients mounted.\n", nNum);
-    }
+    printf("%zu active mount%s.\n", count, count == 1 ? "" : "s");
 }
 
 static void printList(void)
 {
-    int i, nNum;
-
+    const auto mounts = g_MountProg.GetMounts();
     printLine();
-    nNum = g_MountProg.GetMountNumber();
-
-    for (i = 0; i < nNum; i++) {
-        char *address = g_MountProg.GetClientAddr(i);
-        if (address) printf("%s\n", address);
-    }
-
-    printCount();
+    for (const auto &mount : mounts)
+        printf("%s %s\n", mount.first.c_str(), mount.second.c_str());
+    printCount(mounts.size());
     printLine();
 }
 
 static void printConfirmQuit(void)
 {
     printf("\n");
-    printCount();
+    printCount(g_MountProg.GetMountNumber());
     printf("Are you sure to quit? (y/N): ");
 }
 
@@ -251,6 +237,7 @@ int main(int argc, char *argv[])
 
     printAbout();
 
+    if (argc == 2 && !_stricmp(argv[1], "-version")) return 0;
     if (argc < 2) {
         char *separator = strrchr(argv[0], '\\');
         printUsage(separator ? separator + 1 : argv[0]);
