@@ -8,8 +8,6 @@
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
-#include <sys/stat.h>
-#include <errno.h>
 #include <limits.h>
 #include "tree.hh"
 
@@ -582,37 +580,53 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
     return ERROR_SUCCESS;
 }
 
+static DWORD RemoveEntry(const char *path, bool directory)
+{
+    if (directory ? RemoveDirectoryA(path) : DeleteFileA(path)) return ERROR_SUCCESS;
+    const DWORD error = GetLastError();
+    if (error != ERROR_ACCESS_DENIED) return error;
+
+    // Keep the retry and any rollback on the same object, even across a rename.
+    HANDLE raw = CreateFileA(path, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return error;
+    NfsFile file(raw);
+    FILE_BASIC_INFO info = {};
+    if (!GetFileInformationByHandleEx(raw, FileBasicInfo, &info, sizeof(info))) return error;
+    const DWORD attrs = info.FileAttributes;
+    if (!(attrs & FILE_ATTRIBUTE_READONLY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        bool(attrs & FILE_ATTRIBUTE_DIRECTORY) != directory) return error;
+
+    FILE_BASIC_INFO change = {};
+    change.FileAttributes = attrs & ~FILE_ATTRIBUTE_READONLY;
+    if (!change.FileAttributes) change.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    if (!SetFileInformationByHandle(raw, FileBasicInfo, &change, sizeof(change))) return error;
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    if (SetFileInformationByHandle(raw, FileDispositionInfo, &disposition, sizeof(disposition)))
+        return ERROR_SUCCESS;
+    const DWORD failure = GetLastError();
+    change.FileAttributes = attrs;
+    if (!SetFileInformationByHandle(raw, FileBasicInfo, &change, sizeof(change))) return GetLastError();
+    return failure;
+}
+
 bool RemoveFile(const char *path)
 {
-	int nMode = 0;
-	nMode |= S_IREAD;
-	nMode |= S_IWRITE;
-	if (!(GetFileAttributesA(path) & FILE_ATTRIBUTE_REPARSE_POINT)) _chmod(path, nMode);
-
-    if (remove(path) == 0){
-        g_FileTable.RemoveItem(path);
-        return true;
-    }
-    return false;
+    if (RemoveEntry(path, false) != ERROR_SUCCESS) return false;
+    g_FileTable.RemoveItem(path);
+    return true;
 }
 
 int RemoveFolder(const char *path)
 {
-	int nMode = 0;
-	unsigned long errorCode = 0;
-	nMode |= S_IREAD;
-	nMode |= S_IWRITE;
-	if (!(GetFileAttributesA(path) & FILE_ATTRIBUTE_REPARSE_POINT)) _chmod(path, nMode);
-
-    if (RemoveDirectory(path) != 0) {
-		std::string directory(path);
-        g_FileTable.RemoveItem((directory + "\\.").c_str());
-        g_FileTable.RemoveItem((directory + "\\..").c_str());
-		g_FileTable.RemoveItem(path);
-        return 0;
-    }
-    errorCode = GetLastError();
-    return errorCode;
+    const DWORD error = RemoveEntry(path, true);
+    if (error) return error;
+    const std::string directory(path);
+    g_FileTable.RemoveItem((directory + "\\.").c_str());
+    g_FileTable.RemoveItem((directory + "\\..").c_str());
+    g_FileTable.RemoveItem(path);
+    return 0;
 }
 
 void RemovePathFromFileTable(char *path)

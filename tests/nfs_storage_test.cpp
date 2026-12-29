@@ -699,6 +699,13 @@ static void checkRemovalTypes()
     checkWcc(request(12, entry("ordinary-dir"), 21)); // ISDIR
     CHECK(GetFileAttributesA(folder.c_str()) == dirAttrs);
     checkWcc(request(12, entry("readonly-file"), 0));
+    const auto child = folder + "\\keep";
+    save(child, "KEEP", 4);
+    CHECK(SetFileAttributesA(folder.c_str(), FILE_ATTRIBUTE_READONLY));
+    checkWcc(request(13, entry("ordinary-dir"), 66)); // NOTEMPTY
+    const DWORD after = GetFileAttributesA(folder.c_str());
+    CHECK(after != INVALID_FILE_ATTRIBUTES && (after & FILE_ATTRIBUTE_READONLY));
+    CHECK(contents(child) == "KEEP" && DeleteFileA(child.c_str()));
     checkWcc(request(13, entry("ordinary-dir"), 0));
     CHECK(GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES);
     CHECK(GetFileAttributesA(folder.c_str()) == INVALID_FILE_ATTRIBUTES);
