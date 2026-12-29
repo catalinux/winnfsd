@@ -21,12 +21,40 @@ in bytes 16–23 of the handle. The server epoch stays in bytes 24–31.
 Both fields fit the 32-byte MOUNT v1 handle. The storage suite also checks
 that GETATTR rejects the previous generation after REMOVE and CREATE.
 
+After a host-side deletion, a missing handle lookup checks the path and
+export again outside the table lock. Retirement requires the same handle
+generation at the same path. A sharing violation or a concurrent rename
+keeps the handle live. The table also samples older slots when new names
+arrive, so files deleted outside NFS need not be requested again. Starting
+at 256 occupied slots, it normally checks one slot per 16 new entries.
+A confirmed deletion accelerates the next 32 probes to at most two per
+addition. This is incremental reclamation, with no background timer or
+hard limit on live handles. The file table test deletes 2,048 unique host
+files and verifies slot reuse while retaining a live sibling.
+
+In a separate local MSVC x64 comparison with `75627aa`, creating,
+acquiring and deleting 20,000 distinct files reached slot 271 instead
+of 20,000. Process private memory was 768 KiB at each 5,000-file sample
+and 6,992 KiB at the baseline endpoint. Both processes held 61 Windows
+handles. Across five alternating runs of 4,096 live files, median cold
+metadata lookup time was 319 ms versus 295 ms on the baseline. Warm
+medians were 287 ms versus 319 ms. These timings varied between runs.
+The extra probes can cost more on a remote share.
+
 ## Directory pagination
 
 `checkIndependentListings` pauses a READDIR scan while READDIRPLUS
 lists another directory. The cache lock protects window lookup, transfer
 of a search handle and publication. Scans run outside that lock. An active
 reply holds its window until it finishes, even if the cache evicts it.
+
+`checkConcurrentScan` pauses a cold scan until a second request joins.
+READDIR and READDIRPLUS share a scan for the same directory, verifier,
+window and restart mode. In the 2,200-file fixture the two late requests
+visit 2,202 native entries in total, down from 4,404. Each reply still
+checks its own size budget and final verifier. Only the first successful
+reply publishes the window. Tests cover a small first reply budget, an
+invalid late cookie and simultaneous first pages.
 
 In the [native storage suite](tests/nfs_storage_test.cpp),
 `checkDirectoryWindows` saves a READDIR cursor beyond entry 2,048 and

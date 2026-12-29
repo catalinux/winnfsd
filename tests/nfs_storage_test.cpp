@@ -31,6 +31,11 @@ static Bytes directory;
 static unsigned flushes;
 static thread_local unsigned directoryScans;
 static thread_local std::function<void()> beforeScan;
+static thread_local HANDLE joinedScan;
+void NfsTestJoinedScan()
+{
+    if (joinedScan) SetEvent(joinedScan);
+}
 static bool slowDirectory;
 ULONGLONG NfsTestDirectoryTicks()
 {
@@ -986,6 +991,41 @@ static void checkIndependentListings()
     puts("PASS READDIRPLUS on another directory during a paused READDIR scan");
 }
 
+// Pause the first scan until the second request either joins it or starts
+// a duplicate scan. Both paths release the first thread without a sleep.
+static void checkConcurrentScan(const std::function<void(unsigned, CNFS3Prog &)> &run,
+                                unsigned expected)
+{
+    CNFS3Prog cold;
+    cold.SetLogOn(false);
+    HANDLE started = CreateEvent(NULL, TRUE, FALSE, NULL);
+    HANDLE joined = CreateEvent(NULL, TRUE, FALSE, NULL);
+    CHECK(started && joined);
+    unsigned scans[2] = {};
+    std::thread first([&] {
+        beforeScan = [&] {
+            if (directoryScans) return;
+            SetEvent(started);
+            CHECK(WaitForSingleObject(joined, 5000) == WAIT_OBJECT_0);
+        };
+        run(16, cold);
+        scans[0] = directoryScans;
+    });
+    CHECK(WaitForSingleObject(started, 5000) == WAIT_OBJECT_0);
+    std::thread second([&] {
+        joinedScan = joined;
+        beforeScan = [&] { if (!directoryScans) SetEvent(joined); };
+        run(17, cold);
+        scans[1] = directoryScans;
+    });
+    first.join();
+    second.join();
+    CloseHandle(started);
+    CloseHandle(joined);
+    printf("Concurrent READDIR/PLUS: %u + %u native entries, expected %u\n", scans[0], scans[1], expected);
+    CHECK(scans[0] + scans[1] == expected);
+}
+
 static void checkDirectoryWindows()
 {
     const std::string path = root + "\\window-pages";
@@ -1056,6 +1096,24 @@ static void checkDirectoryWindows()
     slowDirectory = false;
     puts("PASS READDIR/PLUS: slow metadata yields partial pages with continuous cookies");
     CHECK(directoryScans == beforeResume);
+    checkConcurrentScan(checkTail, work);
+    checkConcurrentScan([&](unsigned proc, CNFS3Prog &target) {
+        if (proc == 16) {
+            // Enough for the fixed fields, but not even one entry. This
+            // caller must not prevent the waiting PLUS reply from publishing.
+            readPage(16, saved, 20, 0, 10005, dir, target);
+        } else {
+            checkTail(17, target);
+            checkTail(16, target);
+        }
+    }, work);
+    checkConcurrentScan([&](unsigned proc, CNFS3Prog &target) {
+        readPage(proc, {cursor.cookie + 1024, cursor.verifier}, 1024, 4096, 10003, dir, target);
+    }, work);
+    checkConcurrentScan([&](unsigned proc, CNFS3Prog &target) {
+        const auto first = readPage(proc, {}, 1024, 4096, 0, dir, target);
+        CHECK(!first.entries.empty() && first.entries.front().name == "." && !first.eof);
+    }, 1024);
     CNFS3Prog cold;
     cold.SetLogOn(false);
     checkTail(17, cold);

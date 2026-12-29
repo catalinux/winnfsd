@@ -124,7 +124,33 @@ int main() {
         memcpy(oldHandle, newHandle, sizeof(oldHandle));
     }
     puts("PASS 2000 handle generations in one slot, old handles remain stale");
-    DeleteFileA(original.c_str());
+    // Sharing violations are temporary. An actual host deletion frees the
+    // slot even without REMOVE, and the next generation must be distinct.
+    file = CreateFileA(original.c_str(), GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE || OpenNfsRead(oldHandle, path)) return 37;
+    CloseHandle(file);
+    if (!GetFilePath(oldHandle, path) || !DeleteFileA(original.c_str()) ||
+        GetFilePath(oldHandle, path)) return 38;
+    if (!copyHandle(moved.c_str(), newHandle)) return 39;
+    const bool recycled = !memcmp(oldHandle, newHandle, sizeof(unsigned)) &&
+                           memcmp(oldHandle, newHandle, 32) && !GetFilePath(oldHandle, path);
+
+    // These names are never looked up again. Measure table growth using the
+    // slot IDs, keeping an unrelated live handle throughout the churn.
+    unsigned peak = 0;
+    for (unsigned i = 0; i < 2048; ++i) {
+        const auto temporary = root + "\\host-" + std::to_string(i);
+        file = CreateFileA(temporary.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE) return 40;
+        CloseHandle(file);
+        unsigned char handle[64];
+        if (!copyHandle(temporary.c_str(), handle) || !DeleteFileA(temporary.c_str())) return 41;
+        unsigned slot;
+        memcpy(&slot, handle, sizeof(slot));
+        if (slot > peak) peak = slot;
+    }
+    printf("External deletion: immediate reuse %d, peak slot %u for 2048 names\n", recycled, peak);
+    if (!recycled || peak >= 512 || !GetFilePath(newHandle, path) || path != moved) return 42;
     DeleteFileA(moved.c_str());
 
     std::atomic<bool> failed(false);

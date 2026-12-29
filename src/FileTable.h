@@ -61,6 +61,12 @@ class CFileTable
     std::vector<unsigned int> m_freeSlots;
     uint64_t m_nextGeneration = 1;
     std::recursive_mutex m_mutex;
+    size_t m_sweepCursor = 0;
+    unsigned m_probeDelay = 0, m_sweepRemaining = 0;
+    unsigned char *FindOrAdd(const char *path, FileIdentityCheck *check = nullptr,
+                             NfsMetadata *opened = nullptr, bool *added = nullptr);
+    void SweepMissing();
+    void RetireMissing(const unsigned char *handle, const std::string &path);
     tree_node_<FILE_ITEM>* AddItem(const char *path);
     tree_node_<FILE_ITEM>* GetItemByID(unsigned int id);
     void InvalidateSubtree(tree_node_<FILE_ITEM>* node);

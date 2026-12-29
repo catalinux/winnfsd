@@ -2,6 +2,7 @@
 #define _NFS3PROG_H_
 
 #include "RPCProg.h"
+#include <future>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -311,6 +312,14 @@ class CNFS3Prog : public CRPCProg
     struct DirectoryCache {
         std::mutex mutex;
         std::list<std::shared_ptr<DirectoryWindow>> windows;
+        // A request owns the window until its final verifier check. If all
+        // replies fail, the unvalidated window must disappear on its own.
+        struct Pending {
+            std::weak_ptr<DirectoryWindow> window;
+            std::shared_future<nfsstat3> loaded;
+            bool restart;
+        };
+        std::list<Pending> pending;
         std::shared_ptr<DirectoryWindow> Get(const std::string &path, fileid3 id, cookieverf3 verifier,
                                             cookie3 cookie, bool &miss, nfsstat3 &status);
         void Publish(const std::shared_ptr<DirectoryWindow> &window, bool restart);

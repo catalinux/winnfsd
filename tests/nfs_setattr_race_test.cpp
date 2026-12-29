@@ -9,9 +9,14 @@
 
 static HANDLE checked, replaced;
 static bool completedDuringOpen;
+static std::string renameBeforeOpen;
 
-void NfsTestBeforeFileOpen(const char *, int)
+void NfsTestBeforeFileOpen(const char *path, int)
 {
+    if (!renameBeforeOpen.empty()) {
+        completedDuringOpen = RenameDirectory(path, renameBeforeOpen.c_str()) == ERROR_SUCCESS;
+        return;
+    }
     SetEvent(checked);
     completedDuringOpen = WaitForSingleObject(replaced, 5000) == WAIT_OBJECT_0;
 }
@@ -181,6 +186,17 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
         intact = intact && replacement && fread(bytes, 1, sizeof(bytes), replacement) == 11 &&
                  strcmp(bytes, "replacement") == 0;
         if (replacement) fclose(replacement);
+    }
+    if (procedure == 6 && replacedOk) {
+        // The old path now yields FILE_NOT_FOUND, but the generation is
+        // still valid at the new path. A late cleanup must preserve it.
+        renameBeforeOpen = root + "\\renamed";
+        std::string resolved;
+        replacedOk = !OpenNfsRead(fresh, resolved) && completedDuringOpen &&
+            GetFilePath(fresh, resolved) && resolved == renameBeforeOpen;
+        DeleteFileA(renameBeforeOpen.c_str());
+        renameBeforeOpen.clear();
+        if (replacedOk) puts("PASS READ: missing old path preserved the renamed handle");
     }
     CloseHandle(checked); CloseHandle(replaced);
     DeleteFileA(file.c_str()); DeleteFileA(old.c_str()); RemoveDirectoryA(root.c_str());

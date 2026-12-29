@@ -1356,10 +1356,9 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
 {
     const cookie3 start = cookie - cookie % kDirectoryWindowEntries;
     cookie3 index = 0;
-    std::shared_ptr<DirectoryWindow> page;
+    std::unique_lock<std::mutex> lock(mutex);
+    DirectoryWindow *previous = nullptr;
     if (cookie) {
-        std::lock_guard<std::mutex> lock(mutex);
-        DirectoryWindow *previous = nullptr;
         for (auto it = windows.begin(); it != windows.end(); ++it) {
             auto &item = **it;
             if (item.directory != id || item.verifier != verifier) continue;
@@ -1375,21 +1374,40 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
             if (item.search && item.start < start && (!previous || previous->start < item.start))
                 previous = &item;
         }
-        if (previous) {
-            // Transfer the lookahead once. Published names remain immutable,
-            // including while another reply uses them after eviction.
-            page = std::make_shared<DirectoryWindow>();
-            page->search = std::move(previous->search);
-            page->next = previous->next;
-            index = previous->start + previous->names.size();
-        }
     }
     miss = true;
-    if (!page) page = std::make_shared<DirectoryWindow>();
+    pending.remove_if([](const Pending &item) { return item.window.expired(); });
+    for (const auto &item : pending) {
+        auto page = item.window.lock();
+        if (!page || page->directory != id || page->verifier != verifier ||
+            page->start != start || item.restart != (cookie == 0)) continue;
+        auto loaded = item.loaded;
+        lock.unlock();
+#ifdef WINNFSD_STORAGE_TEST
+        extern void NfsTestJoinedScan();
+        NfsTestJoinedScan();
+#endif
+        // Share names only. Each caller still applies its own reply budget,
+        // reads attributes and validates the directory after assembly.
+        status = loaded.get();
+        return status == NFS3_OK ? page : nullptr;
+    }
+
+    auto page = std::make_shared<DirectoryWindow>();
     page->directory = id;
     page->verifier = verifier;
     page->start = start;
+    std::promise<nfsstat3> loaded;
+    pending.push_back({page, loaded.get_future().share(), cookie == 0});
+    if (previous) {
+        // Only the scanner consumes the predecessor's lookahead.
+        page->search = std::move(previous->search);
+        page->next = previous->next;
+        index = previous->start + previous->names.size();
+    }
+    lock.unlock();
     status = page->Load(path, index);
+    loaded.set_value(status);
     if (status != NFS3_OK) return {};
     return page;
 }
@@ -1397,8 +1415,12 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
 void CNFS3Prog::DirectoryCache::Publish(const std::shared_ptr<DirectoryWindow> &page, bool restart)
 {
     std::lock_guard<std::mutex> lock(mutex);
-    // Two simultaneous misses may finish in either order. Keep one window
-    // per version and offset. A fresh listing invalidates all older offsets.
+    // The first validated reply publishes for all waiters. A slower reply
+    // must not repeat a restart or put an evicted window back in the cache.
+    auto it = std::find_if(pending.begin(), pending.end(),
+        [&](const Pending &item) { return item.window.lock() == page; });
+    if (it == pending.end()) return;
+    pending.erase(it);
     windows.remove_if([&](const std::shared_ptr<DirectoryWindow> &old) {
         return old->directory == page->directory &&
             (restart || (old->verifier == page->verifier && old->start == page->start));

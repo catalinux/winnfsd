@@ -55,13 +55,16 @@ bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
 }
 
 static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE_INFORMATION &info,
-                            bool readData = false)
+                            bool readData = false, DWORD *openError = nullptr)
 {
     const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | (readData ? 0 : FILE_SHARE_DELETE);
     const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (readData ? 0 : FILE_FLAG_BACKUP_SEMANTICS);
     HANDLE handle = CreateFileA(path, readData ? GENERIC_READ : FILE_READ_ATTRIBUTES,
                                 share, NULL, OPEN_EXISTING, flags, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return {};
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (openError) *openError = GetLastError();
+        return {};
+    }
     NfsFile file(handle);
     if (!ReadIdentity(handle, item, info)) return {};
     return file;
@@ -225,6 +228,16 @@ bool IsNfsPathAllowed(const char *path, bool allowMissing)
 
 unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *check, NfsMetadata *opened)
 {
+    bool added = false;
+    auto *handle = FindOrAdd(path, check, opened, &added);
+    // Only top-level lookups can sweep. Mount and EnsureParents hold the
+    // recursive lock and may still have pointers into the tree.
+    if (added) SweepMissing();
+    return handle;
+}
+
+unsigned char *CFileTable::FindOrAdd(const char *path, FileIdentityCheck *check, NfsMetadata *opened, bool *added)
+{
     if (!path) return NULL;
     FileIdentity identity = {};
 #ifdef WINNFSD_STORAGE_TEST
@@ -256,12 +269,70 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
         node = AddItem(path);
         if (!node) return NULL;
         node->data.identity = identity;
+        if (added) *added = true;
     }
 
     if (opened) *opened = std::move(entry);
 	static thread_local unsigned char snapshot[kHandleSize];
 	memcpy(snapshot, node->data.handle, sizeof(snapshot));
 	return snapshot;
+}
+
+static bool MissingName(DWORD error)
+{
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+void CFileTable::RetireMissing(const unsigned char *handle, const std::string &path)
+{
+    // Probe the entry itself. Sharing violations, permissions and offline
+    // exports must not retire handles. Never hold the table lock during I/O.
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES || !MissingName(GetLastError())) return;
+    const auto root = ExportRootFor(path);
+    FileIdentity identity;
+    if (root.empty() || !ReadFileIdentity(root.c_str(), identity)) return;
+
+    unsigned int id;
+    memcpy(&id, handle, sizeof(id));
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto *node = GetItemByID(id);
+    // During the probe a rename may have preserved the generation, or a
+    // new object may have taken the same slot. Check both name and handle.
+    if (node && !memcmp(handle, node->data.handle, kHandleSize) &&
+        g_FileTree.FindFileItemForPath(path.c_str()) == node) {
+        RemoveItem(path.c_str());
+        // A confirmed host deletion merits a short burst of closer checks.
+        m_probeDelay = 0;
+        m_sweepRemaining = 32;
+    }
+}
+
+void CFileTable::SweepMissing()
+{
+    // Host-side deletes may never cause another request for that name.
+    // Outpace new allocations, but cap the work charged to any one lookup.
+    for (unsigned probe = 0; probe < 2; ++probe) {
+        unsigned char handle[kHandleSize];
+        std::string path;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_mutex);
+            if (m_items.size() - m_freeSlots.size() < 256) return;
+            if (m_probeDelay) {
+                --m_probeDelay;
+                return;
+            }
+            // Avoid two extra metadata calls per file on a cold listing.
+            // Sample once per 16 additions until a missing entry is found.
+            if (m_sweepRemaining) --m_sweepRemaining;
+            else m_probeDelay = 16;
+            if (m_sweepCursor == m_items.size()) m_sweepCursor = 0;
+            auto *node = m_items[m_sweepCursor++];
+            if (!node) continue;
+            memcpy(handle, node->data.handle, sizeof(handle));
+            g_FileTree.GetNodeFullPath(node, path);
+        }
+        RetireMissing(handle, path);
+    }
 }
 
 NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode)
@@ -282,8 +353,12 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
     extern void NfsTestBeforeFileOpen(const char *, int);
     if (mode == OpenMode::Read) NfsTestBeforeFileOpen(path.c_str(), 6);
 #endif
-    entry.file = OpenIdentity(path.c_str(), identity, entry.info, mode == OpenMode::Read);
-    if (!entry) return {};
+    DWORD error = ERROR_SUCCESS;
+    entry.file = OpenIdentity(path.c_str(), identity, entry.info, mode == OpenMode::Read, &error);
+    if (!entry) {
+        if (MissingName(error)) RetireMissing(handle, path);
+        return {};
+    }
     const bool allowed = mode == OpenMode::InternalPath ||
         IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes);
     // Never carry a raw tree node across a blocking open. A retired slot may
@@ -377,7 +452,7 @@ unsigned char *CFileTable::Mount(const char *path)
     // Reattach the existing nodes, retaining their slots and descendants.
     const auto root = ExportRootFor(path, RootSelection::Outermost);
     if (root.empty()) return nullptr;
-    auto *rootHandle = GetHandleByPath(root.c_str());
+    auto *rootHandle = FindOrAdd(root.c_str());
     if (!rootHandle) return nullptr;
     const auto nestedRoots = g_FileTree.RootsUnder(root);
     if (nestedRoots.empty() && root == path) return rootHandle;
@@ -387,7 +462,7 @@ unsigned char *CFileTable::Mount(const char *path)
         g_FileTree.RenameItem(node, nested.c_str());
     }
     if (!EnsureParents(path)) return nullptr;
-    return GetHandleByPath(path);
+    return FindOrAdd(path);
 }
 
 bool CFileTable::EnsureParents(const char *path)
@@ -407,7 +482,7 @@ bool CFileTable::EnsureParents(const char *path)
         missing.push_back(parent);
     }
     for (auto it = missing.rbegin(); it != missing.rend(); ++it)
-        if (!GetHandleByPath(it->c_str())) return false;
+        if (!FindOrAdd(it->c_str())) return false;
     return true;
 }
 
