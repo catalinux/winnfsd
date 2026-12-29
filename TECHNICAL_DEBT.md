@@ -7,9 +7,13 @@ the seek. Portmapper NULL, a mount handle lookup and a separate GETATTR
 must finish before the writer resumes. The registry protects program
 lifetime during dispatch. MOUNT and NFS share a namespace lock so a mount
 cannot observe a rename halfway through its file table update.
-Namespace changes and guarded SETATTR remain exclusive. Directory listings
-share a cursor lock, and RENAME releases the namespace lock during retries
-and rechecks both parents on return.
+Namespace changes and guarded SETATTR remain exclusive. RENAME releases
+the namespace lock during retries and rechecks both parents on return.
+
+The [READ race test](tests/nfs_setattr_race_test.cpp) pauses a request
+between resolving a handle and opening the file. A second thread must be
+able to reuse the slot before READ resumes. The file table checks the full
+handle again after opening so the older request leaves the new slot intact.
 
 The [file table test](tests/file_table_test.cpp) retires and reacquires the
 same live file 2,000 times in one slot. Each reuse changes the generation
@@ -18,6 +22,11 @@ Both fields fit the 32-byte MOUNT v1 handle. The storage suite also checks
 that GETATTR rejects the previous generation after REMOVE and CREATE.
 
 ## Directory pagination
+
+`checkIndependentListings` pauses a READDIR scan while READDIRPLUS
+lists another directory. The cache lock protects window lookup, transfer
+of a search handle and publication. Scans run outside that lock. An active
+reply holds its window until it finishes, even if the cache evicts it.
 
 In the [native storage suite](tests/nfs_storage_test.cpp),
 `checkDirectoryWindows` saves a READDIR cursor beyond entry 2,048 and
@@ -48,6 +57,22 @@ cannot select CP932.
 
 `checkPlusPagination` also covers READDIRPLUS byte limits, EOF, rename
 and handle reuse since `1dea81c`.
+
+## Startup, exports and removal
+
+The [integration runner](tests/run_integration.py) checks missing arguments
+for `-id`, `-addr`, `-log` and `-pathFile` before listener startup. The
+[socket suite](tests/socket_callback_test.cpp) checks that TCP and UDP
+reject ports outside the 16-bit range before conversion.
+
+The [mount suite](tests/mount_policy_test.cpp) compares the full MOUNT
+EXPORT reply for versions 1 and 3, including an empty list, all four XDR
+padding lengths and a single end marker.
+
+`checkRemovalTypes` in the [storage suite](tests/nfs_storage_test.cpp)
+checks that RMDIR on a nonempty read-only directory returns
+`NFS3ERR_NOTEMPTY` and preserves the flag and child data. After removing
+the child, the same request must succeed.
 
 ## Covered since the WRITE mutation experiment
 
