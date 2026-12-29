@@ -145,6 +145,34 @@ cannot select CP932.
 `checkPlusPagination` also covers READDIRPLUS byte limits, EOF, rename
 and handle reuse since `1dea81c`.
 
+## ACCESS cost
+
+The [metadata benchmark](tests/benchmarks/README.md) compared `dbc4450`
+with `66cf08f` on local NTFS, Windows 11 Pro, Core i7-9700F, MSVC 19.44
+x64 `/O2 /MT`. Each cell gives median microseconds per call across
+alternating A/B and B/A runs, with the range of run means in brackets.
+The direct handler used ten pairs of 2,048 calls. TCP used six pairs of
+1,024 sequential calls per case over a persistent loopback connection
+after 256 warm-up calls. Both used 256 previously looked-up files or
+their parent directory. No cache flush, VM or mounted client was involved.
+
+| Request | Direct before | Direct after | TCP before | TCP after |
+| --- | ---: | ---: | ---: | ---: |
+| No bits | 101 [91–119] | 102 [90–181] | 196 [177–205] | 203 [185–212] |
+| Read | 95 [81–126] | 143 [131–193] | 193 [175–202] | 255 [217–283] |
+| All file rights | 100 [90–154] | 153 [129–186] | 190 [159–201] | 260 [254–266] |
+| All directory rights | 92 [84–107] | 139 [119–233] | 169 [148–206] | 250 [245–260] |
+| File, sharing denies write and delete | 100 [92–163] | 338 [311–575] | 194 [158–210] | 445 [412–472] |
+
+Separate instrumented builds counted one Windows open per call before the
+change. With the new checks an empty mask still needs one open. A successful
+combined probe needs two in total. The sharing case needs six attempts
+and three successful file information queries. The old server echoed
+`0x3d` even in that case. The new server returns `0x21` (read and execute).
+Any optimization must preserve partial grants and reject a replacement
+object. The measurements describe individual RPCs. Application impact
+depends on the client's ACCESS frequency and permission cache.
+
 ## Startup, exports and removal
 
 The [integration runner](tests/run_integration.py) checks missing arguments,
@@ -152,7 +180,10 @@ invalid IDs, IPv4 addresses, log values, unknown options and unusable
 exports before listener startup. The [mount suite](tests/mount_policy_test.cpp)
 also checks that unchanged path files are not reparsed, missing directories
 are retried, and same-length edits with restored last-write times are
-detected via the filesystem change time. Manual refresh forces a read. The
+detected when the filesystem change time differs. Two writes can share
+a clock tick. The test sets and verifies the timestamps after closing the
+writer. It also checks that a second edit preserving all four stamp fields
+is picked up by explicit `refresh`. The
 [socket suite](tests/socket_callback_test.cpp) checks that TCP and UDP
 reject ports outside the 16-bit range before conversion.
 

@@ -199,23 +199,60 @@ static bool checkPathFile(const std::string &root, const std::string &other)
 #ifdef WINNFSD_MOUNT_TEST
     if (pathFileReads != 2) return false;
 #endif
-    // Rewrite with the same byte count and preserve the original last-write time.
-    WIN32_FILE_ATTRIBUTE_DATA old;
-    if (!GetFileAttributesExA(file.c_str(), GetFileExInfoStandard, &old)) return false;
-    {
+    // Consecutive writes can fall in the same filesystem clock tick. Control
+    // ChangeTime directly and verify what MNT will see after closing the writer.
+    auto readStamp = [&](FILE_BASIC_INFO &info, LARGE_INTEGER &size) {
+        HANDLE raw = CreateFileA(file.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) return false;
+        NfsFile reader(raw);
+        return GetFileInformationByHandleEx(raw, FileBasicInfo, &info, sizeof(info)) &&
+               GetFileSizeEx(raw, &size);
+    };
+    FILE_BASIC_INFO old;
+    LARGE_INTEGER originalSize;
+    if (!readStamp(old, originalSize)) return false;
+    FILE_BASIC_INFO times = {};
+    times.LastWriteTime = old.LastWriteTime;
+    constexpr LONGLONG ticksPerSecond = 10000000;
+    times.ChangeTime.QuadPart = old.ChangeTime.QuadPart - 2 * ticksPerSecond;
+    auto rewrite = [&](const char *alias) {
         std::ofstream out(file);
         out << "# comment\n" << root << " > /first\n" << other << " > /../invalid\n";
-        out << pending << " > /pending\n" << other << " > /other\n";
-    }
-    HANDLE raw = CreateFileA(file.c_str(), FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (raw == INVALID_HANDLE_VALUE) return false;
-    const bool restored = SetFileTime(raw, NULL, NULL, &old.ftLastWriteTime) != FALSE;
-    CloseHandle(raw);
-    if (!restored || !mountPath(program, "/other", true) || !program.Refresh() || !DeleteFileA(file.c_str())) return false;
+        out << pending << " > /pending\n" << other << " > " << alias << '\n';
+        out.close();
+        if (!out) return false;
+        HANDLE raw = CreateFileA(file.c_str(), FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) return false;
+        NfsFile writer(raw);
+        if (!SetFileInformationByHandle(raw, FileBasicInfo, &times, sizeof(times))) {
+            fprintf(stderr, "Cannot set path-file timestamps for %s (Windows %lu)\n", alias, GetLastError());
+            return false;
+        }
+        writer.reset();
+        FILE_BASIC_INFO actual;
+        LARGE_INTEGER size;
+        if (!readStamp(actual, size)) return false;
+        if (size.QuadPart != originalSize.QuadPart ||
+            actual.CreationTime.QuadPart != old.CreationTime.QuadPart ||
+            actual.LastWriteTime.QuadPart != times.LastWriteTime.QuadPart ||
+            actual.ChangeTime.QuadPart != times.ChangeTime.QuadPart) {
+            fprintf(stderr, "Unexpected path-file stamp for %s (ChangeTime %lld, expected %lld)\n",
+                    alias, actual.ChangeTime.QuadPart, times.ChangeTime.QuadPart);
+            return false;
+        }
+        return true;
+    };
+    // Only ChangeTime differs. A normal MNT must see the new alias.
+    if (!rewrite("/other") || !mountPath(program, "/other", true)) return false;
+    // With all four fields unchanged, explicit refresh must still read the file.
+    if (!rewrite("/force") || !mountPath(program, "/force", false) ||
+        !program.Refresh() || !mountPath(program, "/force", true) || !DeleteFileA(file.c_str())) return false;
 #ifdef WINNFSD_MOUNT_TEST
     if (pathFileReads != 4) return false;
 #endif
-    puts("PASS path file: reuse, delayed directory, automatic reload and forced refresh");
+    puts("PASS path file: reuse, delayed directory, ChangeTime-only reload and identical-stamp refresh");
     return true;
 }
 
