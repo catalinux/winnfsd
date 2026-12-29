@@ -65,6 +65,11 @@ class Run:
 
     def check_startup(self, export):
         self.check_ports()
+        for args in (["-id"], ["-id", "1000"], ["-log"], ["-addr"], ["-pathFile"]):
+            name = "startup-missing" + "-".join(args)
+            output = self.command(name, [self.exe, *args], data=b"quit\n", timeout=15, expected_exit=1)
+            if f"Missing argument for {args[0]}." not in output or "Listening on" in output:
+                raise RuntimeError(f"{name} did not report the missing argument\n{output[-1200:]}")
         for port in self.ports:
             for protocol, kind in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
                 with socket.socket(socket.AF_INET, kind) as blocker:
