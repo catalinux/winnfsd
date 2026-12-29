@@ -70,10 +70,12 @@ static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE
     return file;
 }
 
-static bool ReadFileIdentity(const char *path, FileIdentity &item)
+static bool ReadFileIdentity(const char *path, FileIdentity &item, DWORD *attributes = nullptr)
 {
     BY_HANDLE_FILE_INFORMATION info;
-    return static_cast<bool>(OpenIdentity(path, item, info));
+    auto file = OpenIdentity(path, item, info);
+    if (file && attributes) *attributes = info.dwFileAttributes;
+    return static_cast<bool>(file);
 }
 
 static bool SameFileIndex(const FileIdentity &a, const FileIdentity &b)
@@ -627,15 +629,51 @@ bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle)
     return g_FileTable.MatchesOpenHandle(handle, nativeHandle);
 }
 
+// MoveFileEx cannot replace a directory. Let the filesystem test emptiness
+// and switch names in one operation, even when a host writer is active.
+static DWORD ReplaceDirectory(const char *from, const char *to, const FileIdentity &expected)
+{
+#if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && NTDDI_VERSION >= NTDDI_WIN10_RS1
+    HANDLE raw = CreateFileA(from, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (raw == INVALID_HANDLE_VALUE) return GetLastError();
+    NfsFile source(raw);
+    FileIdentity current;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!ReadIdentity(raw, current, info)) return GetLastError();
+    if (!SameFileIdentity(current, expected) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_FILE_NOT_FOUND;
+
+    const int count = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, to, -1, NULL, 0);
+    if (!count) return GetLastError();
+    const DWORD size = sizeof(FILE_RENAME_INFO) + (count - 1) * sizeof(WCHAR);
+    auto storage = std::make_unique<unsigned char[]>(size);
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(storage.get());
+    rename->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    rename->FileNameLength = (count - 1) * sizeof(WCHAR);
+    if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, to, -1, rename->FileName, count))
+        return GetLastError();
+    if (SetFileInformationByHandle(raw, FileRenameInfoEx, rename, size)) return ERROR_SUCCESS;
+    const DWORD error = GetLastError();
+    if (error == ERROR_DIR_NOT_EMPTY) return ERROR_ALREADY_EXISTS;
+    if (error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_FUNCTION) return ERROR_NOT_SUPPORTED;
+    return error;
+#else
+    return ERROR_NOT_SUPPORTED;
+#endif
+}
+
 unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
                               const std::function<bool(unsigned)> &wait)
 {
     FileIdentity from = {}, to = {};
     // Compare the directory entries themselves, not their symlink targets.
-    if (!ReadFileIdentity(pathFrom, from))
+    DWORD fromAttrs = 0, toAttrs = 0;
+    if (!ReadFileIdentity(pathFrom, from, &fromAttrs))
         return ERROR_FILE_NOT_FOUND;
     DWORD flags = MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING;
-    const bool replacing = ReadFileIdentity(pathTo, to);
+    const bool replacing = ReadFileIdentity(pathTo, to, &toAttrs);
+    bool replaceDirectory = false;
     if (replacing && SameFileIdentity(from, to)) {
         // Two existing directory entries for the same object are a no-op.
         // If only the requested spelling is missing, Windows resolved the
@@ -644,6 +682,12 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
             CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, pathFrom, -1, pathTo, -1) != CSTR_EQUAL)
             return ERROR_SUCCESS;
         flags = MOVEFILE_WRITE_THROUGH;
+    } else if (replacing) {
+        const DWORD kind = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+        const bool fromDir = (fromAttrs & kind) == FILE_ATTRIBUTE_DIRECTORY;
+        const bool toDir = (toAttrs & kind) == FILE_ATTRIBUTE_DIRECTORY;
+        if (fromDir != toDir) return ERROR_ALREADY_EXISTS;
+        replaceDirectory = fromDir;
     }
 
     if (!g_FileTable.EnsureParents(pathTo)) return ERROR_PATH_NOT_FOUND;
@@ -651,13 +695,19 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
     // Windows can briefly deny replacement after the destination was closed.
     // Retry only while both names still refer to the original objects.
     for (DWORD delay = 1; ; delay *= 2) {
+        DWORD error;
+        if (replaceDirectory) {
+            error = ReplaceDirectory(pathFrom, pathTo, from);
+            if (error == ERROR_SUCCESS) break;
+        } else {
 #ifdef WINNFSD_STORAGE_TEST
-        extern BOOL NfsTestMoveFileEx(const char *, const char *, DWORD);
-        if (NfsTestMoveFileEx(pathFrom, pathTo, flags)) break;
+            extern BOOL NfsTestMoveFileEx(const char *, const char *, DWORD);
+            if (NfsTestMoveFileEx(pathFrom, pathTo, flags)) break;
 #else
-        if (MoveFileExA(pathFrom, pathTo, flags)) break;
+            if (MoveFileExA(pathFrom, pathTo, flags)) break;
 #endif
-        const DWORD error = GetLastError();
+            error = GetLastError();
+        }
         if (error != ERROR_ACCESS_DENIED || !replacing || !(flags & MOVEFILE_REPLACE_EXISTING) || delay > 16)
             return error;
         if (wait) {

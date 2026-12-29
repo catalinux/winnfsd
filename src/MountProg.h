@@ -29,28 +29,22 @@ class CMountProg : public CRPCProg
     int Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam);
 	char *FormatPath(const char *pPath, pathFormats format);
 
-    protected:
-	char *m_pPathFile;
-	std::map<std::string, std::string> m_PathMap;
-    IInputStream *m_pInStream;
-    IOutputStream *m_pOutStream;
-
-    void ProcedureNULL(void);
-    void ProcedureMNT(void);
-    void ProcedureDUMP(void);
-    void ProcedureUMNT(void);
-    void ProcedureUMNTALL(void);
-    void ProcedureEXPORT(void);
-    void ProcedureNOIMP(void);
-
     private:
-    ProcessParam *m_pParam;
-    int m_nResult;
-	std::recursive_mutex m_mutex;
+    void ProcedureMNT(IInputStream &in, IOutputStream &out, const ProcessParam &param);
+    void ProcedureDUMP(IOutputStream &out);
+    void ProcedureUMNT(IInputStream &in, const char *client);
+    void ProcedureUMNTALL(const char *client);
+    void ProcedureEXPORT(IOutputStream &out);
+
+    // Keep mount records and published aliases available during filesystem I/O.
+    std::mutex m_mutex;
     Mounts m_mounts;
-    bool ReadMountName(std::string &requested);
+    std::map<std::string, std::string> m_PathMap;
     bool ResolveMountPath(const std::string &requested, std::string &target);
-    void WriteString(const std::string &value);
+
+    // Only path-file operations serialize. They may take m_mutex to publish an alias.
+    std::mutex m_refreshMutex;
+    char *m_pPathFile;
     using PathFileStamp = std::array<long long, 4>;
     PathFileStamp m_pathFileStamp = {};
     bool m_haveStamp = false;

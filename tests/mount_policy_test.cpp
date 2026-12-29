@@ -6,6 +6,9 @@
 #include <string>
 #include <stdlib.h>
 #include <fstream>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <vector>
 
 static bool checkExports(const std::string &path)
@@ -70,7 +73,16 @@ static bool mountPath(CMountProg &program, const char *path, bool expected, std:
     return true;
 }
 
-static bool checkMountRecords(const std::string &root)
+#ifdef WINNFSD_MOUNT_TEST
+static thread_local std::function<void()> beforeResolve;
+
+void NfsTestBeforeResolve(const std::string &)
+{
+    if (beforeResolve) beforeResolve();
+}
+#endif
+
+static bool checkMountRecords(const std::string &root, const std::string &other)
 {
     CMountProg program;
     if (!program.Export(root.c_str(), "/one") || !program.Export(root.c_str(), "/two")) return false;
@@ -91,6 +103,52 @@ static bool checkMountRecords(const std::string &root)
         return stream.GetOutputSize() == 0;
     };
     const std::string a = "127.0.0.1", b = "127.0.0.2";
+#ifdef WINNFSD_MOUNT_TEST
+    // Keep an MNT request suspended while other requests use different
+    // streams, clients and protocol versions on the same program instance.
+    if (!call(1, 1, b, "/two")) return false;
+    const auto paths = root + "\\concurrent-exports.txt";
+    {
+        std::ofstream out(paths);
+        out << other << " > /one\n" << other << " > /three\n";
+    }
+    std::promise<void> blocked, release;
+    auto ready = blocked.get_future(), resume = release.get_future();
+    bool mounted = false, resumed = false;
+    std::string original, added;
+    std::thread slow([&] {
+        bool first = true;
+        beforeResolve = [&] {
+            if (!first) return;
+            first = false;
+            blocked.set_value();
+            resumed = resume.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        };
+        mounted = mountPath(program, "/one", true, &original);
+        beforeResolve = {};
+    });
+    auto dump = [&](bool empty) {
+        CSocketStream stream;
+        char remote[] = "127.0.0.2";
+        ProcessParam param = {1, 2, remote};
+        if (program.Process(&stream, &stream, &param) != PRC_OK) return false;
+        const auto *out = stream.GetOutput();
+        if (empty) return stream.GetOutputSize() == 4 && !memcmp(out, "\0\0\0\0", 4);
+        return stream.GetOutputSize() == 32 && out[3] == 1 &&
+               !memcmp(out + 8, b.data(), b.size()) && !memcmp(out + 24, "/two", 4);
+    };
+    // A concurrent refresh adds a new alias but cannot rebind the one in flight.
+    const bool independent = ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+        dump(false) && call(1, 3, b, "/two") && dump(true) &&
+        program.SetPathFile(paths.c_str()) && program.Refresh() &&
+        mountPath(program, "/three", true, &added) && call(3, 4, a, "") && dump(true);
+    release.set_value();
+    slow.join();
+    if (!independent || !resumed || !mounted || original == added ||
+        program.GetMounts() != CMountProg::Mounts{{a, "/one"}} ||
+        !mountPath(program, "/one", true, &added) || added != original || !call(3, 4, a, "")) return false;
+    puts("PASS MOUNT: DUMP, UMNT, refresh, independent MNT and UMNTALL during paused path resolution");
+#endif
     const CMountProg::Mounts remaining = {{a, "/one"}, {b, "/one"}};
     if (!call(1, 1, a, "/one/") || !call(3, 1, a, "/one") ||
         !call(3, 1, a, "/two") || !call(3, 1, b, "/one") || program.GetMountNumber() != 3) return false;
@@ -101,6 +159,9 @@ static bool checkMountRecords(const std::string &root)
     for (unsigned i = 1; i <= 105; ++i)
         if (!call(3, 1, "192.0.2." + std::to_string(i), "/one")) return false;
     if (program.GetMountNumber() != 105) return false;
+#ifdef WINNFSD_MOUNT_TEST
+    if (!DeleteFileA(paths.c_str())) return false;
+#endif
     puts("PASS mount records: client and path, duplicates, UMNT, UMNTALL and 105 clients");
     return true;
 }
@@ -203,7 +264,7 @@ int main()
     }
     puts("PASS MOUNT v1/v3 EXPORT: empty list and all four XDR padding lengths");
     if (!checkPathFile(first, second)) return 13;
-    if (!checkMountRecords(first)) return 14;
+    if (!checkMountRecords(first, second)) return 14;
     CMountProg program;
     char *driveRoot = program.FormatPath("D:/", FORMAT_PATH);
     char *unc = program.FormatPath("\\\\server\\share\\folder", FORMAT_PATH);

@@ -450,6 +450,37 @@ async function mountExport(alias='/test') {
  return mount.subarray(8,8+mount.readUInt32BE(4));
 }
 
+async function checkDirectoryReplacement(exportPath) {
+ const root=await mountExport();
+ for (const send of [rpc,udpRpc]) {
+  const src=fs.mkdtempSync(path.join(exportPath,'dir-src-'));
+  const dst=fs.mkdtempSync(path.join(exportPath,'dir-dst-'));
+  fs.writeFileSync(path.join(src,'child'),'MOVE',{flag:'wx'});
+  const source=await lookupFile(root,path.basename(src));
+  const child=await lookupFile(source,'child');
+  const target=await lookupFile(root,path.basename(dst));
+  const where=p=>Buffer.concat([opaque(root),opaque(Buffer.from(path.basename(p)))]);
+  const reply=await send(nfsPort,100003,3,14,Buffer.concat([where(src),where(dst)]));
+  const status=reply.readUInt32BE(0);
+  if (exportPath.startsWith('\\\\') && status===10004) {
+   // A redirector without FileRenameInfoEx must leave both names intact.
+   assert.deepStrictEqual(await lookupFile(root,path.basename(src)),source);
+   assert.deepStrictEqual(await lookupFile(root,path.basename(dst)),target);
+   assert.deepStrictEqual(fs.readdirSync(dst),[]);
+   assert.equal(fs.readFileSync(path.join(src,'child'),'utf8'),'MOVE');
+   console.log('PASS UNC RENAME directory: NOTSUPP preserves both directories');
+  } else {
+   assert.equal(status,0,'RENAME over empty directory');
+   assert.equal(fs.existsSync(src),false);
+   assert.deepStrictEqual(await lookupFile(root,path.basename(dst)),source);
+   assert.deepStrictEqual(await lookupFile(source,'child'),child);
+   assert.deepStrictEqual(await send(nfsPort,100003,3,1,opaque(target)),words(70),'replaced handle');
+   assert.equal(fs.readFileSync(path.join(dst,'child'),'utf8'),'MOVE');
+   console.log('PASS RENAME directory: moved child and retired target handle');
+  }
+ }
+}
+
 async function checkUncLookup(exportPath) {
  if (!exportPath.startsWith('\\\\')) return;
  // Keep the child name fixed. Change only the depth of the mounted parent.
@@ -823,6 +854,7 @@ async function main() {
   await checkMountRecords(exportPath);
   await checkReset(child,filename,expected);
   await nfsRead(fixture,expected,path.basename(listing));
+  await checkDirectoryReplacement(exportPath);
   await checkUncLookup(exportPath);
   await checkWriteTransports(exportPath);
   await checkLostWriteReply(exportPath);

@@ -10,6 +10,16 @@ cannot observe a rename halfway through its file table update.
 Namespace changes and guarded SETATTR remain exclusive. RENAME releases
 the namespace lock during retries and rechecks both parents on return.
 
+MOUNT keeps the RPC streams and client address local to each request.
+The registry lock protects the client records and the published aliases.
+MNT copies the longest matching alias before resolving Windows paths
+and getting a handle. It records a successful mount after that work.
+Path-file checks and reloads still serialize with each other under a
+separate lock. Refresh can add aliases but cannot rebind an existing one.
+The [mount suite](tests/mount_policy_test.cpp) pauses path resolution and
+requires DUMP, UMNT, refresh, a second MNT and UMNTALL to finish before
+the first request resumes. It checks both the returned paths and records.
+
 The [READ race test](tests/nfs_setattr_race_test.cpp) pauses a request
 between resolving a handle and opening the file. A second thread must be
 able to reuse the slot before READ resumes. The file table checks the full
@@ -174,6 +184,17 @@ sharing or access denial from a file disappearing during deletion, with
 directory attributes before and after the operation.
 
 ## NFSv3 file types and directory operations
+
+For [RENAME](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.14)
+over an existing directory, Windows checks emptiness and replaces the
+target in a single `FileRenameInfoEx` operation with POSIX semantics.
+The [storage suite](tests/nfs_storage_test.cpp) checks mixed types and
+nonempty targets, both of which return `NFS3ERR_EXIST`. Successful
+replacement preserves the source and child handles and retires the old
+target handle. The [RPC suite](tests/rpc_tcp_node_test.js) verifies the
+result over TCP and UDP. The local SMB redirector tested here rejected
+this operation. In that case WinNFSd returns `NFS3ERR_NOTSUPP` and
+leaves both directories intact. It never removes the target first.
 
 `checkCreationAttributes` in the [storage suite](tests/nfs_storage_test.cpp)
 checks CREATE and MKDIR replies and subsequent GETATTR, including invalid

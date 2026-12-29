@@ -1296,7 +1296,8 @@ nfsstat3 CNFS3Prog::ProcedureRENAME(void)
                    OpenNfsAttributes(target.dir.contents.get(), path) && path == dirToName;
         };
         DWORD error = RenameDirectory(pathFrom, pathTo, wait);
-        if (error != ERROR_SUCCESS) stat = FileError(error);
+        if (error == ERROR_NOT_SUPPORTED) stat = NFS3ERR_NOTSUPP;
+        else if (error != ERROR_SUCCESS) stat = FileError(error);
     }
 
     fromdir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirFromName.c_str(), &fromdir_wcc.after.attributes);

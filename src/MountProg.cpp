@@ -31,10 +31,12 @@ enum
     MNTERR_INVAL = 22
 };
 
-typedef void (CMountProg::*PPROC)(void);
-
 static bool FinalDirectoryPath(const std::string &path, std::string &result)
 {
+#ifdef WINNFSD_MOUNT_TEST
+    extern void NfsTestBeforeResolve(const std::string &);
+    NfsTestBeforeResolve(path);
+#endif
     HANDLE handle = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -65,7 +67,7 @@ CMountProg::~CMountProg()
 
 bool CMountProg::SetPathFile(const char *file)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_refreshMutex);
 	char *formattedFile = FormatPath(file, FORMAT_PATH);
 
 	if (!formattedFile) {
@@ -110,7 +112,6 @@ static bool NormalizeMountPath(std::string &path)
 
 bool CMountProg::Export(const char *path, const char *pathAlias)
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     bool retry;
     return TryExport(path, pathAlias, retry);
 }
@@ -136,8 +137,11 @@ bool CMountProg::TryExport(const char *path, const char *pathAlias, bool &retry)
         else if (alias.compare(0, 4, "\\\\?\\") == 0) alias = "/" + alias.substr(4, 1) + alias.substr(6);
     }
     if (!NormalizeMountPath(alias)) return false;
-    const auto existing = m_PathMap.find(alias);
-    if (existing != m_PathMap.end()) return existing->second == source;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto existing = m_PathMap.find(alias);
+        if (existing != m_PathMap.end()) return existing->second == source;
+    }
 
     std::string resolved;
     if (!FinalDirectoryPath(source, resolved)) {
@@ -145,177 +149,170 @@ bool CMountProg::TryExport(const char *path, const char *pathAlias, bool &retry)
         return false;
     }
     if (resolved.size() > MAXPATHLEN) return false;
-    m_PathMap.emplace(alias, source);
-    printf("Path #%zu is: %s, path alias is: %s\n", m_PathMap.size(), path, alias.c_str());
+    size_t number;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto inserted = m_PathMap.emplace(alias, source);
+        if (!inserted.second) return inserted.first->second == source;
+        number = m_PathMap.size();
+    }
+    printf("Path #%zu is: %s, path alias is: %s\n", number, path, alias.c_str());
     return true;
 }
 
 bool CMountProg::Refresh()
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return RefreshPaths(true);
 }
 
 size_t CMountProg::GetMountNumber()
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
     return m_mounts.size();
 }
 
 CMountProg::Mounts CMountProg::GetMounts()
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
     return m_mounts;
 }
 
-int CMountProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
+int CMountProg::Process(IInputStream *in, IOutputStream *out, ProcessParam *param)
 {
-    if (pParam->nVersion != 1 && pParam->nVersion != 3) {
-        pParam->minVersion = 1;
-        pParam->maxVersion = 3;
+    if (param->nVersion != 1 && param->nVersion != 3) {
+        param->minVersion = 1;
+        param->maxVersion = 3;
         return PRC_PROG_MISMATCH;
     }
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    static PPROC pf[] = { &CMountProg::ProcedureNULL, &CMountProg::ProcedureMNT, &CMountProg::ProcedureDUMP,
-                          &CMountProg::ProcedureUMNT, &CMountProg::ProcedureUMNTALL, &CMountProg::ProcedureEXPORT };
-
-    PrintLog("MOUNT ");
-
-    if (pParam->nProc >= sizeof(pf) / sizeof(PPROC)) {
-        ProcedureNOIMP();
-        PrintLog("\n");
+    switch (param->nProc) {
+    case MOUNTPROC_NULL: PrintLog("MOUNT NULL\n"); break;
+    case MOUNTPROC_MNT: ProcedureMNT(*in, *out, *param); break;
+    case MOUNTPROC_DUMP: ProcedureDUMP(*out); break;
+    case MOUNTPROC_UMNT: ProcedureUMNT(*in, param->pRemoteAddr); break;
+    case MOUNTPROC_UMNTALL: ProcedureUMNTALL(param->pRemoteAddr); break;
+    case MOUNTPROC_EXPORT: ProcedureEXPORT(*out); break;
+    default:
+        PrintLog("MOUNT NOIMP\n");
         return PRC_NOTIMP;
     }
-
-    m_pInStream = pInStream;
-    m_pOutStream = pOutStream;
-    m_pParam = pParam;
-    m_nResult = PRC_OK;
-    (this->*pf[pParam->nProc])();
-    PrintLog("\n");
-
-    return m_nResult;
+    return PRC_OK;
 }
 
-void CMountProg::ProcedureNULL(void)
+static bool ReadMountName(IInputStream &in, std::string &requested)
 {
-    PrintLog("NULL");
+    unsigned long size;
+    if (in.Read(&size) != sizeof(size) || !size || size > MAXPATHLEN) return false;
+    unsigned int padding = (4 - (size & 3)) & 3;
+    requested.resize(size);
+    if (size > in.GetSize() || padding > in.GetSize() - size ||
+        in.Read(&requested[0], size) != size || in.Skip(padding) != padding) return false;
+    return requested.find('\0') == std::string::npos && NormalizeMountPath(requested);
 }
 
-void CMountProg::ProcedureMNT(void)
+void CMountProg::ProcedureMNT(IInputStream &in, IOutputStream &out, const ProcessParam &param)
 {
-    RefreshPaths(false);
+    PrintLog("MOUNT MNT from %s\n", param.pRemoteAddr ? param.pRemoteAddr : "unknown");
     std::string requested, path;
+    if (!param.pRemoteAddr || !ReadMountName(in, requested)) {
+        out.Write(MNTERR_ACCESS);
+        return;
+    }
+    RefreshPaths(false);
+    auto *handle = ResolveMountPath(requested, path) ? GetMountHandle(path.c_str()) : nullptr;
+    if (!handle) {
+        out.Write(MNTERR_ACCESS);
+        return;
+    }
 
-	PrintLog("MNT");
-	PrintLog(" from %s\n", m_pParam->pRemoteAddr ? m_pParam->pRemoteAddr : "unknown");
-
-    bool found = ReadMountName(requested) && ResolveMountPath(requested, path);
-    unsigned char *handle = found ? GetMountHandle(path.c_str()) : NULL;
-	if (handle && m_pParam->pRemoteAddr) {
-		m_pOutStream->Write(MNT_OK); //OK
-
-		if (m_pParam->nVersion == 1) {
-			m_pOutStream->Write(handle, FHSIZE);  //fhandle
-		} else {
-			m_pOutStream->Write(NFS3_FHSIZE);  //length
-			m_pOutStream->Write(handle, NFS3_FHSIZE);  //fhandle
-			m_pOutStream->Write(0);  //flavor
-		}
-
-        m_mounts.emplace(m_pParam->pRemoteAddr, requested);
-	} else {
-		m_pOutStream->Write(MNTERR_ACCESS);  //permission denied
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_mounts.emplace(param.pRemoteAddr, requested);
+    }
+    out.Write(MNT_OK);
+    if (param.nVersion == 1) {
+        out.Write(handle, FHSIZE);
+    } else {
+        out.Write(NFS3_FHSIZE);
+        out.Write(handle, NFS3_FHSIZE);
+        out.Write(0); // No authentication flavors.
     }
 }
 
-void CMountProg::WriteString(const std::string &value)
+static void WriteString(IOutputStream &out, const std::string &value)
 {
     unsigned char zeros[3] = {};
     const auto length = static_cast<unsigned>(value.size());
-    m_pOutStream->Write(length);
-    m_pOutStream->Write(const_cast<char *>(value.c_str()), length);
-    m_pOutStream->Write(zeros, (4 - length % 4) % 4);
+    out.Write(length);
+    out.Write(const_cast<char *>(value.c_str()), length);
+    out.Write(zeros, (4 - length % 4) % 4);
 }
 
-void CMountProg::ProcedureDUMP(void)
+void CMountProg::ProcedureDUMP(IOutputStream &out)
 {
-    PrintLog("DUMP");
+    PrintLog("MOUNT DUMP\n");
+    std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto &mount : m_mounts) {
-        m_pOutStream->Write(1);
-        WriteString(mount.first);
-        WriteString(mount.second);
+        out.Write(1);
+        WriteString(out, mount.first);
+        WriteString(out, mount.second);
     }
-    m_pOutStream->Write(0);
+    out.Write(0);
 }
 
-void CMountProg::ProcedureUMNT(void)
+void CMountProg::ProcedureUMNT(IInputStream &in, const char *client)
 {
-    PrintLog("UMNT");
+    PrintLog("MOUNT UMNT\n");
     // The exported directory may already have disappeared.
     std::string requested;
-    if (ReadMountName(requested) && m_pParam->pRemoteAddr)
-        m_mounts.erase({m_pParam->pRemoteAddr, requested});
+    if (!client || !ReadMountName(in, requested)) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_mounts.erase({client, requested});
 }
 
-void CMountProg::ProcedureEXPORT(void)
+void CMountProg::ProcedureEXPORT(IOutputStream &out)
 {
-	PrintLog("EXPORT");
-
+    PrintLog("MOUNT EXPORT\n");
+    std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto &entry : m_PathMap) {
-        m_pOutStream->Write(1);
-        WriteString(entry.first);
-        m_pOutStream->Write(1);
-        WriteString("*");
-        m_pOutStream->Write(0); // End of this export's groups.
+        out.Write(1);
+        WriteString(out, entry.first);
+        out.Write(1);
+        WriteString(out, "*");
+        out.Write(0); // End of this export's groups.
     }
-    m_pOutStream->Write(0); // End of exports, including the empty list.
+    out.Write(0); // End of exports, including the empty list.
 }
 
-void CMountProg::ProcedureUMNTALL(void)
+void CMountProg::ProcedureUMNTALL(const char *remote)
 {
-    PrintLog("UMNTALL");
-    if (!m_pParam->pRemoteAddr) return;
-    const std::string client(m_pParam->pRemoteAddr);
+    PrintLog("MOUNT UMNTALL\n");
+    if (!remote) return;
+    const std::string client(remote);
+    std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_mounts.lower_bound({client, ""});
     while (it != m_mounts.end() && it->first == client) it = m_mounts.erase(it);
 }
 
-void CMountProg::ProcedureNOIMP(void)
-{
-    PrintLog("NOIMP");
-    m_nResult = PRC_NOTIMP;
-}
-
-bool CMountProg::ReadMountName(std::string &requested)
-{
-    unsigned long size;
-    if (m_pInStream->Read(&size) != sizeof(size) || !size || size > MAXPATHLEN) return false;
-    unsigned int padding = (4 - (size & 3)) & 3;
-    requested.resize(size);
-    if (size > m_pInStream->GetSize() || padding > m_pInStream->GetSize() - size ||
-        m_pInStream->Read(&requested[0], size) != size || m_pInStream->Skip(padding) != padding) return false;
-    return requested.find('\0') == std::string::npos && NormalizeMountPath(requested);
-}
-
 bool CMountProg::ResolveMountPath(const std::string &requested, std::string &target)
 {
-    const std::string *selectedRoot = NULL;
-    std::string selectedAlias;
-    for (const auto &entry : m_PathMap) {
-        const auto &alias = entry.first;
-        if (requested.compare(0, alias.size(), alias) != 0 ||
-            (alias != "/" && requested.size() > alias.size() && requested[alias.size()] != '/')) continue;
-        if (!selectedRoot || alias.size() > selectedAlias.size()) {
-            selectedRoot = &entry.second;
-            selectedAlias = alias;
+    // Published aliases are never rebound. Snapshot the longest match before I/O.
+    std::string selectedRoot;
+    size_t matched = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto &entry : m_PathMap) {
+            const auto &alias = entry.first;
+            if (alias.size() <= matched || requested.compare(0, alias.size(), alias) != 0 ||
+                (alias != "/" && requested.size() > alias.size() && requested[alias.size()] != '/')) continue;
+            selectedRoot = entry.second;
+            matched = alias.size();
         }
     }
-    if (!selectedRoot) return false;
-    std::string suffix = requested.substr(selectedAlias == "/" ? 0 : selectedAlias.size());
+    if (!matched) return false;
+    std::string suffix = requested.substr(matched == 1 ? 0 : matched);
     std::replace(suffix.begin(), suffix.end(), '/', '\\');
     std::string root;
-    if (!FinalDirectoryPath(*selectedRoot, root) || !FinalDirectoryPath(JoinNfsPath(*selectedRoot, suffix), target)) return false;
+    if (!FinalDirectoryPath(selectedRoot, root) || !FinalDirectoryPath(JoinNfsPath(selectedRoot, suffix), target)) return false;
     if (_strnicmp(root.c_str(), target.c_str(), root.size()) != 0 ||
         (target.size() > root.size() && !EndsInPathSeparator(root) && target[root.size()] != '\\') ||
         target.size() > MAXPATHLEN) return false;
@@ -331,9 +328,10 @@ bool CMountProg::ExportLine(const std::string &line, bool &retry)
     return TryExport(line.substr(0, separator).c_str(), line.c_str() + separator + 1, retry);
 }
 
-// Called under m_mutex. Explicit refresh always rereads the file.
+// Explicit refresh always rereads the file.
 bool CMountProg::RefreshPaths(bool force)
 {
+    std::lock_guard<std::mutex> lock(m_refreshMutex);
     if (!m_pPathFile) return false;
     auto readStamp = [&](PathFileStamp &stamp) {
         HANDLE raw = CreateFileA(m_pPathFile, FILE_READ_ATTRIBUTES,
@@ -437,7 +435,7 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 	if (format == FORMAT_PATH) {
 		for (size_t i = 0; i < len; ++i) if (result[i] == '/') result[i] = '\\';
 		if (result[0] == '.') {
-			static char path1[MAXPATHLEN];
+			char path1[MAXPATHLEN];
 			if (!_getcwd(path1, MAXPATHLEN)) { free(result); return NULL; }
 
 			if (result[1] == '\0') {

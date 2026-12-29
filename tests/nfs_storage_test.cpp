@@ -510,6 +510,31 @@ static void checkRenameRetry(bool invalidateParent)
 }
 #endif
 
+static void checkDirectoryReplacement()
+{
+    const auto src = root + "\\rename-src", dst = root + "\\rename-dst";
+    CHECK(CreateDirectoryA(src.c_str(), NULL) && CreateDirectoryA(dst.c_str(), NULL));
+    save(src + "\\child", "MOVE", 4);
+    save(dst + "\\keep", "KEEP", 4);
+    const auto source = lookup("rename-src"), target = lookup("rename-dst");
+    const auto child = handle(src + "\\child");
+    renameEntry("rename-src", "first", 17);
+    renameEntry("first", "rename-dst", 17);
+    renameEntry("rename-src", "rename-dst", 17);
+    CHECK(lookup("rename-src") == source && lookup("rename-dst") == target);
+    CHECK(contents(src + "\\child") == "MOVE" && contents(dst + "\\keep") == "KEEP");
+    CHECK(DeleteFileA((dst + "\\keep").c_str()));
+    renameEntry("rename-src", "rename-dst", 0);
+    request(3, entry("rename-src"), 2);
+    request(1, target, 70);
+    CHECK(lookup("rename-dst") == source && handle(dst + "\\child") == child);
+    request(1, child, 0);
+    CHECK(contents(dst + "\\child") == "MOVE");
+    CHECK(RemoveFile((dst + "\\child").c_str()) == ERROR_SUCCESS);
+    request(13, entry("rename-dst"), 0);
+    puts("PASS RENAME directory: reject mixed types and nonempty target, replace empty target, preserve subtree handles");
+}
+
 static void checkCrossExportRename()
 {
     const auto parent = directory;
@@ -1907,6 +1932,7 @@ int main(int argc, char **argv)
     puts("PASS EXCLUSIVE: process exits before write/publication, retry and competing creator");
 
     checkCrossExportRename();
+    checkDirectoryReplacement();
 #ifdef WINNFSD_RPC_TEST
     checkReplyLimits();
     checkIndependentRpc();
