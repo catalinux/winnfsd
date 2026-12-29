@@ -222,6 +222,29 @@ async function checkVersions() {
  console.log('PASS TCP/UDP RPC_MISMATCH, NFS/MOUNT/PORTMAP PROG_MISMATCH, PROC_UNAVAIL and NFSv3 NULL');
 }
 
+async function checkAccess(root,file,fixture) {
+ for (const send of [rpc,udpRpc]) {
+  async function check(handle,type,requested,expected) {
+   const reply=await send(nfsPort,100003,3,4,Buffer.concat([opaque(handle),words(requested)]));
+   assert.deepStrictEqual(reply.subarray(0,12),words(0,1,type),'ACCESS status and attributes');
+   assert.deepStrictEqual(reply.subarray(92),words(expected),'ACCESS grant for '+requested.toString(16));
+  }
+  await check(root,2,0xffffffff,0x1f);
+  await check(file,1,0xffffffff,0x3d);
+  await check(file,1,0x80000002,0);
+  await check(file,1,0x08,0x08);
+  fs.chmodSync(fixture,0o444);
+  try {
+   await check(file,1,0x0d,1);
+   await check(file,1,0x0c,0);
+  } finally {
+   fs.chmodSync(fixture,0o666);
+  }
+  await check(file,1,0x0d,0x0d);
+ }
+ console.log('PASS TCP/UDP ACCESS file, directory, unknown bits and read-only recovery');
+}
+
 async function checkNfsReplies(root,file) {
  const where=Buffer.concat([opaque(root),opaque(Buffer.from('unused-fifo'))]);
  const fifo=Buffer.concat([where,words(7,0,0,0,0,0,0)]); // NF3FIFO, no attributes set
@@ -749,6 +772,7 @@ async function nfsRead(fixture,expected,listingName) {
   await rpc(nfsPort,100003,3,3,Buffer.concat([opaque(rootHandle),opaque(Buffer.from(name))]),4);
  }
  let fileHandle=await lookupFile(rootHandle,filename);
+ await checkAccess(rootHandle,fileHandle,fixture);
  await checkNfsReplies(rootHandle,fileHandle);
  const read=await rpc(nfsPort,100003,3,6,Buffer.concat([opaque(fileHandle),words(0,0,4096)]));
  assert.equal(read.readUInt32BE(0),0);let pos=4;const hasAttributes=read.readUInt32BE(pos);pos+=4;if(hasAttributes)pos+=84;

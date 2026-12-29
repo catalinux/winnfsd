@@ -119,7 +119,9 @@ In a separate 18,000-file native check, a fresh handler received cookie
 17,800, stopped at 16,384 names, then served READDIRPLUS and a READDIR
 replay with 18,002 names visited in total, including the two dot entries.
 
-The mounted-client check used Ubuntu 22.04.3, Linux 5.15.0-83-generic
+The [Vagrant suite](tests/integration/README.md) runs this regression with
+the Linux kernel client and counts server-side JUKEBOX replies. The
+original mounted-client check used Ubuntu 22.04.3, Linux 5.15.0-83-generic
 and three independent read-only NFSv3 TCP mounts with `hard,nolock,nosharecache`.
 After reading 20,000 of 24,000 names through the first mount, start a
 fresh listing on the second mount. Start another listing on the third

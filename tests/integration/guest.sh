@@ -24,6 +24,111 @@ findmnt -rn -M "$mnt" -o SOURCE,FSTYPE,OPTIONS
 test "$(findmnt -rn -M "$mnt" -o SOURCE,FSTYPE)" = "127.0.0.1:/lab nfs"
 test "$(cat "$mnt/marker")" = "$marker"
 
+uname -sr
+timeout 300 python3 -u - "$mnt" "$opts" "$marker" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import errno
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root, opts, marker = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+src, dst = root / 'src', root / 'dst'
+src.mkdir()
+dst.mkdir()
+child = src / 'child'
+child.write_bytes(b'preserved')
+(dst / 'keep').write_bytes(b'original')
+try:
+    src.rename(dst)
+except OSError as exc:
+    assert exc.errno in (errno.EEXIST, errno.ENOTEMPTY), exc
+else:
+    raise AssertionError('replaced a nonempty directory')
+assert (dst / 'keep').read_bytes() == b'original'
+(dst / 'keep').unlink()
+with child.open('rb') as current:
+    parent, inode = src.stat().st_ino, os.fstat(current.fileno()).st_ino
+    src.rename(dst)
+    assert not src.exists() and dst.stat().st_ino == parent
+    assert (dst / 'child').stat().st_ino == inode
+    assert (dst / 'child').read_bytes() == current.read() == b'preserved'
+print('PASS Linux RENAME')
+
+alias, link = dst / 'alias', dst / 'link'
+os.link(dst / 'child', alias)
+assert alias.stat().st_ino == inode and alias.stat().st_nlink == 2
+(dst / 'child').unlink()
+link.symlink_to('alias')
+assert link.read_bytes() == b'preserved' and link.lstat().st_ino != inode
+alias.unlink()
+assert os.readlink(link) == 'alias' and not link.exists()
+(dst / ('x' * 255)).write_bytes(b'limit')
+assert (dst / ('x' * 255)).read_bytes() == b'limit'
+try:
+    (dst / ('x' * 256)).touch()
+except OSError as exc:
+    assert exc.errno == errno.ENAMETOOLONG, exc
+else:
+    raise AssertionError('accepted an overlong name')
+print('PASS Linux links and names')
+
+def submount(index):
+    source = f'127.0.0.1:/lab/sub-{index}'
+    path = Path.cwd() / f'sub-{index}'
+    path.mkdir()
+    subprocess.run(['sudo', '-n', 'mount', '-t', 'nfs', '-o', opts, source, path], check=True)
+    try:
+        assert (path / 'marker').read_text() == f'{marker}-{index}'
+    finally:
+        subprocess.run(['sudo', '-n', 'umount', path], check=True)
+
+with ThreadPoolExecutor(4) as pool:
+    list(pool.map(submount, range(4)))
+assert (root / 'marker').read_text() == marker
+print('PASS Linux concurrent MOUNT')
+
+# Separate superblocks keep the second and third listings out of the
+# first reader's page cache. Only the server shares directory windows.
+def first_page(path):
+    with os.scandir(path) as entries:
+        next(entries)
+
+def during_retry(path):
+    time.sleep(2)
+    first_page(path)
+
+for mode in ('READDIR', 'READDIRPLUS'):
+    # Linux 5.15 rejects rdirplus=force. Its default client chooses PLUS
+    # when the caller uses entry attributes. The host checks both RPCs.
+    options = f'{opts},ro' + (',nordirplus' if mode == 'READDIR' else '')
+    with ExitStack() as mounts, ThreadPoolExecutor(1) as pool:
+        paths = []
+        for i in range(3):
+            point = Path.cwd() / f'reader-{i}'
+            point.mkdir(exist_ok=True)
+            subprocess.run(['sudo', '-n', 'mount', '-t', 'nfs', '-o', options,
+                            '127.0.0.1:/lab', point], check=True)
+            mounts.callback(subprocess.run, ['sudo', '-n', 'umount', point], check=True)
+            assert (point / 'marker').read_text() == marker
+            paths.append(point / 'large')
+        expected = {f'{i:05d}' for i in range(24000)}
+        with os.scandir(paths[0]) as entries:
+            for count, item in enumerate(entries, 1):
+                expected.remove(item.name)  # Reject duplicates and unexpected names.
+                if mode == 'READDIRPLUS':
+                    assert item.stat().st_size == 0
+                if count == 20000:
+                    first_page(paths[1])
+                    interleaved = pool.submit(during_retry, paths[2])
+            assert not expected, len(expected)
+            interleaved.result()
+        print('PASS Linux listing', mode)
+PY
+
 export WINNFSD=yes HARDLINKS=no CIFS=yes GB2=yes
 export MNTOPTIONS=rw,vers=3,proto=tcp,mountproto=tcp,hard,nolock
 cd cthon

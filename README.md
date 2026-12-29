@@ -135,8 +135,20 @@ no attributes. WinNFSd reports mode `0777` and the UID/GID configured via
 `-id` (both default to zero). Client mode and owner requests do not change
 Windows permissions or ownership.
 
+NFSv3 `ACCESS` reports a subset of the requested rights for the Windows
+account running WinNFSd. It checks the current object and sharing restrictions.
+Directories support lookup, regular files support execution, and read-only
+files omit modify and extend. Reparse points report only read access for
+READLINK. The server does not impersonate client UIDs. Subsequent operations
+still check access when they open the object.
+
 Release builds
 --------------
+
+Use MSBuild with the Visual Studio 2022 C++ tools (v143) and Windows SDK
+for Win32 or x64. The legacy MinGW Makefile has been retired. For a local
+build, run `msbuild src\WinNFSd.sln /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143`
+from a Visual Studio Developer PowerShell prompt.
 
 GitHub Actions builds release assets for version tags such as `v2.4.1`
 and `v2.4.1-rc.2`. Both CI configurations generate a header under `build/`

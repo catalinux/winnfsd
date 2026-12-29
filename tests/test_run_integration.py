@@ -32,6 +32,17 @@ class IntegrationRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "standard UNC"):
             self.run_tests.unc(str(self.base))
 
+    def test_linux_retries_require_one_jukebox_per_procedure(self):
+        log = self.logs / "vagrant-server.log"
+        plain = "[12:34:56] NFS READDIR large  JUKEBOX\n"
+        plus = "[12:34:57] NFS READDIRPLUS large  JUKEBOX\n"
+        for lines in ("", plus, plain, plain * 2 + plus, plain + plus * 2):
+            log.write_text(lines)
+            with self.assertRaisesRegex(RuntimeError, "JUKEBOX"):
+                Run.check_retries(log)
+        log.write_text(plain + plus + "[12:35:02] NFS READDIRPLUS JUKEBOX-test/large  \n")
+        Run.check_retries(log)
+
     def test_failed_guest_is_destroyed_in_its_own_environment(self):
         calls = []
 
@@ -53,6 +64,7 @@ class IntegrationRunnerTests(unittest.TestCase):
         overrides = {"VAGRANT_CWD": "other", "VAGRANT_DOTFILE_PATH": "other"}
         with patch.dict(os.environ, overrides), patch("run_integration.sp.check_output", return_value=b""), \
                 patch.object(Run, "command", side_effect=command), \
+                patch.object(Run, "prepare_guest_export"), \
                 patch.object(Run, "server", return_value=contextlib.nullcontext()):
             with self.assertRaisesRegex(RuntimeError, "No result for Connectathon b"):
                 Run(self.base, self.logs, 30000).vagrant()

@@ -672,6 +672,24 @@ static void checkMetadata()
     const auto none = request(4, noAccess, 0);
     CHECK(none.size() == 96 && get64(none, 60) == id && get(none, 92) == 0);
 
+    auto granted = [](Bytes object, unsigned mask) {
+        word(object, mask);
+        const auto result = request(4, object, 0);
+        CHECK(result.size() == 96 && get(result, 4) == 1);
+        return get(result, 92);
+    };
+    CHECK(granted(file, 0xffffffffu) == 0x3d); // No LOOKUP on files.
+    CHECK(granted(directory, 0xffffffffu) == 0x1f); // No EXECUTE on directories.
+    CHECK(granted(file, 4) == 4 && granted(file, 8) == 8);
+    CHECK(granted(directory, 0x80000020u) == 0);
+    HANDLE reader = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(reader != INVALID_HANDLE_VALUE);
+    CHECK(granted(file, 0x1d) == 1); // Sharing denies writes and deletion, not READ.
+    CHECK(CloseHandle(reader));
+    CHECK(granted(file, 0x1d) == 0x1d);
+    puts("PASS ACCESS: object type, unknown bits, partial grant and recovery");
+
     // Resize after opening the file, with both mtimes in the same second.
     for (unsigned procedure : {1u, 4u, 3u}) {
         save(path, "DATA", 4);
@@ -699,6 +717,12 @@ static void checkMetadata()
         CHECK(DeleteFileA(path.c_str()) && MoveFileA(moved.c_str(), path.c_str()));
     }
     puts("PASS FSINFO and PATHCONF: original file ID and size during host replacement");
+    replaceDuringRequest = true;
+    const auto replaced = request(4, access, 70);
+    CHECK(!replaceDuringRequest && replaced.size() == 8 && get(replaced, 4) == 0);
+    CHECK(DeleteFileA(path.c_str()) && MoveFileA(moved.c_str(), path.c_str()));
+    CHECK(granted(file, 1) == 1);
+    puts("PASS ACCESS: replacement during rights check returns STALE without a grant");
     CHECK(MoveFileA(path.c_str(), moved.c_str()));
     save(path, "NEW", 3);
     CHECK(request(1, file, 70).size() == 4);
@@ -1788,6 +1812,9 @@ static void checkLink(const Bytes &link, const std::string &name)
 {
     CHECK(lookup("symbolic") == link);
     CHECK(get(request(1, link, 0), 4) == 5); // NF3LNK
+    Bytes access = link;
+    word(access, 0xffffffffu);
+    CHECK(get(request(4, access, 0), 92) == 1);
     const auto reply = request(5, link, 0);
     size_t pos = 8 + (get(reply, 4) ? 84 : 0);
     CHECK(get(reply, pos) == name.size() && reply.size() >= pos + 4 + name.size());

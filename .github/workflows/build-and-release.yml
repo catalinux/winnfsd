@@ -3,20 +3,18 @@ name: Build and Release WinNFSd
 on:
   workflow_dispatch:
   push:
-    branches:
-      - master
-      - main
-      - bugfix
-      - bugfix/*
-    tags:
-      - 'v*'
   pull_request:
-    branches:
-      - master
-      - main
 
 jobs:
+  tests:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/integration-pr.yml
+
   build:
+    needs: tests
+    # Non-release tags still run the suites but have no version to stamp.
+    if: github.ref_type != 'tag' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
 
     steps:

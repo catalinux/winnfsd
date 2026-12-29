@@ -598,6 +598,80 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     return stat;
 }
 
+// Probe the validated object under the server's Windows identity. ACCESS is
+// advisory. Each later operation still opens the object with its own rights.
+static uint32 GrantedAccess(const NfsMetadata &entry, const std::string &path,
+                            uint32 requested, nfsstat3 &status)
+{
+    const DWORD flags = entry.info.dwFileAttributes;
+    if (flags & FILE_ATTRIBUTE_REPARSE_POINT) {
+        // READLINK uses the metadata handle. Never probe the link target.
+        return requested & ACCESS3_READ;
+    }
+
+    struct Right { uint32 bits; DWORD access; };
+    const Right file[] = {
+        {ACCESS3_READ, GENERIC_READ},
+        {ACCESS3_MODIFY | ACCESS3_EXTEND, GENERIC_WRITE},
+        {ACCESS3_EXECUTE, FILE_EXECUTE},
+        // RemoveEntry can clear the read-only attribute before deletion.
+        {ACCESS3_DELETE, DWORD(DELETE | ((flags & FILE_ATTRIBUTE_READONLY) ? FILE_WRITE_ATTRIBUTES : 0))}
+    };
+    const Right directory[] = {
+        {ACCESS3_READ, FILE_LIST_DIRECTORY},
+        {ACCESS3_LOOKUP, FILE_TRAVERSE},
+        {ACCESS3_MODIFY, FILE_ADD_FILE | FILE_DELETE_CHILD},
+        {ACCESS3_EXTEND, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY},
+        {ACCESS3_DELETE, FILE_DELETE_CHILD}
+    };
+    auto canOpen = [&](DWORD access) {
+        if (status != NFS3_OK) return false;
+        // ReOpenFile can reject directory handles. Keep the original open
+        // and compare file IDs so a replacement cannot supply the grant.
+        HANDLE raw = CreateFileA(path.c_str(), access | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) {
+            const auto failure = HandleOpenError(GetLastError());
+            if (failure != NFS3ERR_ACCES && failure != NFS3ERR_PERM) status = failure;
+            return false;
+        }
+        NfsFile probe(raw);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(raw, &info)) {
+            status = HandleOpenError(GetLastError());
+            return false;
+        }
+        if (info.dwVolumeSerialNumber != entry.info.dwVolumeSerialNumber ||
+            GetFileID(info) != GetFileID(entry.info)) {
+            status = NFS3ERR_STALE;
+            return false;
+        }
+        return true;
+    };
+    auto grant = [&](const auto &rights) {
+        uint32 candidate = 0;
+        DWORD access = 0;
+        for (auto right : rights) {
+            if (!(requested & right.bits)) continue;
+            candidate |= requested & right.bits;
+            access |= right.access;
+        }
+        // A single reopen handles the common case of all rights granted.
+        if (!access || canOpen(access)) return candidate;
+        uint32 granted = 0;
+        for (auto right : rights) {
+            if ((candidate & right.bits) && right.access != access && canOpen(right.access))
+                granted |= candidate & right.bits;
+        }
+        return granted;
+    };
+    if (flags & FILE_ATTRIBUTE_DIRECTORY) return grant(directory);
+    if (flags & FILE_ATTRIBUTE_READONLY)
+        requested &= ~(ACCESS3_MODIFY | ACCESS3_EXTEND);
+    return grant(file);
+}
+
 nfsstat3 CNFS3Prog::ProcedureACCESS(void)
 {
     nfs_fh3 object;
@@ -607,8 +681,15 @@ nfsstat3 CNFS3Prog::ProcedureACCESS(void)
     PrintLog("ACCESS");
     Read(&object);
     Read(&access);
-    nfsstat3 stat = RequestAttributes(object, obj_attributes.attributes);
-    obj_attributes.attributes_follow = stat == NFS3_OK;
+    std::string path;
+    auto entry = OpenNfsAttributes(object.contents.get(), path);
+    nfsstat3 stat = HandleStatus(entry);
+    if (entry) {
+        PrintLog(" %s ", path.c_str());
+        FillOpenAttributes(entry, obj_attributes.attributes);
+        access = GrantedAccess(entry, path, access, stat);
+        obj_attributes.attributes_follow = stat == NFS3_OK;
+    }
 
     Write(&stat);
     Write(&obj_attributes);

@@ -38,7 +38,7 @@ leave the pre-existing directory intact. The test uses both the long and
 | node | RPC over TCP and UDP, directory pagination, FILE_SYNC across forced restarts, junctions and a second junction run with the CP932 manifest |
 | python | Startup with each TCP and UDP port occupied in turn, listener cleanup, RpcTcpTests against a temporary server and a clean exit on quit |
 | unc | All five native suites with both UNC aliases enabled, followed by the Node RPC suite on that share |
-| vagrant | Four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check on NFSv3 |
+| vagrant | Linux NFSv3 rename, links, name lengths, concurrent mounts, JUKEBOX retries, four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check |
 
 The Node suite resets 30 TCP connections after sending partial portmapper
 requests, then checks that a new NULL call gets a reply. If a connection
@@ -74,6 +74,19 @@ The Vagrant group creates its own headless VirtualBox machine and leaves
 and two loopback SSH forwards to the temporary WinNFSd instance. It verifies
 the mount source, type and a per-run marker before running tests. Only the
 guest installs dependencies. Composer plugins and scripts are disabled.
+
+The runner prepares 24,000 empty files in the temporary export. The guest
+checks replacement of empty and nonempty directories, an open descriptor
+across rename, hard and symbolic links, the 255-byte name limit and four
+parallel submounts with distinct markers.
+
+For each of READDIR and READDIRPLUS, three independent read-only mounts
+list the same large directory. After 20,000 names the second reader starts
+a new listing. The third starts during the first reader's retry delay.
+The first reader must return all 24,000 names exactly once. The runner
+checks `vagrant-server.log` for exactly one JUKEBOX per procedure, so
+skipping the retry path or repeating the stall fails the suite.
+
 Connectathon uses commit dc52579 with WINNFSD=yes, CIFS=yes, HARDLINKS=no
 and GB2=yes. With nolock, Locking exercises local locks only. Read the log
 for the mmap warning, the CIFS open/rename skip and unavailable F_FREESP.
@@ -93,8 +106,11 @@ belonging to that run. Never run cleanup in the original `tests` environment.
 
 ## GitHub Actions
 
-[PR integration](../../.github/workflows/integration-pr.yml) runs two jobs on
-GitHub-hosted Windows for every pull request, regardless of target branch.
+[Build and Release](../../.github/workflows/build-and-release.yml) calls
+[integration](../../.github/workflows/integration-pr.yml) on every push,
+pull request and manual run. Both Windows jobs must pass before the release
+build, artifact upload and any publication for a `v*` tag. Other tags
+run the tests only.
 One runs all five native suites and the concurrent native runner regression.
 The other runs the integration runner unit tests and the Node and Python
 suites. It retains per-command logs and the JSON summary for seven days,

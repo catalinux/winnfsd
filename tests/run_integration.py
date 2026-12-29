@@ -118,10 +118,10 @@ class Run:
                 self.check_ports()
 
     @contextlib.contextmanager
-    def server(self, name, export):
+    def server(self, name, export, *, log_requests=False):
         self.check_ports()
         with (self.logs / f"{name}-server.log").open("wb") as log:
-            proc = sp.Popen([self.exe, "-addr", "127.0.0.1", "-log", "off",
+            proc = sp.Popen([self.exe, "-addr", "127.0.0.1", "-log", "on" if log_requests else "off",
                              "-id", "1000", "1000", export, "/lab"],
                             cwd=self.work, stdin=sp.PIPE, stdout=log, stderr=sp.STDOUT)
             try:
@@ -188,6 +188,31 @@ class Run:
             self.check_ports()
             self.command("node-unc", ["node", "tests/rpc_tcp_node_test.js"], env=env)
 
+    def prepare_guest_export(self, export):
+        for i in range(4):
+            folder = export / f"sub-{i}"
+            folder.mkdir()
+            (folder / "marker").write_text(f"{self.work.name}-{i}", encoding="ascii")
+        # Build on the host. The mounted client must see exactly these names.
+        large = export / "large"
+        large.mkdir()
+        for i in range(24000):
+            (large / f"{i:05d}").touch()
+
+    @staticmethod
+    def check_retries(log):
+        # A complete listing alone could be a cache hit, or hide repeated stalls.
+        counts = {"READDIR": 0, "READDIRPLUS": 0}
+        with log.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.rstrip().endswith(" JUKEBOX"):
+                    for proc in counts:
+                        if f"NFS {proc} " in line:
+                            counts[proc] += 1
+        for proc, count in counts.items():
+            if count != 1:
+                raise RuntimeError(f"Expected one {proc} JUKEBOX, got {count}")
+
     def vagrant(self):
         # Keep the VM metadata available for recovery if destruction fails.
         guest = self.logs / "guest"
@@ -216,22 +241,27 @@ class Run:
             export = self.work / "guest-export"
             export.mkdir()
             (export / "marker").write_text(self.work.name, encoding="ascii")
+            self.prepare_guest_export(export)
             ssh = ["ssh.exe", "-F", config, "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
                    "-o", "ServerAliveInterval=20"]
             for port in self.ports[1:]:
                 ssh += ["-R", f"127.0.0.1:{port}:127.0.0.1:{port}"]
             ssh += ["default", "cat > /tmp/wn-suite.sh && bash /tmp/wn-suite.sh "
                     f"{self.ports[1]} {self.ports[2]} {self.work.name}"]
-            with self.server("vagrant", export):
+            with self.server("vagrant", export, log_requests=True):
                 output = self.command("vagrant-suite", ssh, timeout=2400,
                                       data=(LAB / "guest.sh").read_bytes().replace(b"\r\n", b"\n"))
                 for check in ("Connectathon b", "Connectathon g", "Connectathon s",
-                              "Connectathon l", "Git", "Composer"):
+                              "Connectathon l", "Git", "Composer", "Linux RENAME",
+                              "Linux links and names", "Linux concurrent MOUNT",
+                              "Linux listing READDIR", "Linux listing READDIRPLUS"):
                     if f"PASS {check}" not in output.splitlines():
                         raise RuntimeError(f"No result for {check}")
                 for line in output.splitlines():
                     if "WARNING!" in line or "skipping test" in line or "not available" in line:
                         print("  " + line.strip())
+            self.check_retries(self.logs / "vagrant-server.log")
+            print("  PASS Linux READDIR and READDIRPLUS, one JUKEBOX retry each")
         finally:
             if (guest / ".vagrant/machines/default/virtualbox/id").is_file():
                 vagrant("destroy", "destroy", "-f", "default")
