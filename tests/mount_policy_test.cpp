@@ -105,16 +105,28 @@ static bool checkMountRecords(const std::string &root)
     return true;
 }
 
+#ifdef WINNFSD_MOUNT_TEST
+static unsigned pathFileReads;
+void NfsTestPathFileRead() { ++pathFileReads; }
+#endif
+
 static bool checkPathFile(const std::string &root, const std::string &other)
 {
     const auto file = root + "\\paths.txt";
+    const auto pending = root + "\\pending";
     CMountProg program;
     {
         std::ofstream out(file);
         out << "# comment\n" << root << " > /first\n" << other << " > /../invalid\n";
+        out << pending << " > /pending\n";
     }
     if (!program.SetPathFile(file.c_str()) || !program.Refresh() ||
         !mountPath(program, "/first", true) || !mountPath(program, "/added", false)) return false;
+    if (!mountPath(program, "/pending", false) || !CreateDirectoryA(pending.c_str(), NULL) ||
+        !mountPath(program, "/pending", true) || !RemoveDirectoryA(pending.c_str())) return false;
+#ifdef WINNFSD_MOUNT_TEST
+    if (pathFileReads != 1) return false;
+#endif
     {
         std::ofstream out(file, std::ios::app);
         out << other << " > /added\n";
@@ -122,8 +134,27 @@ static bool checkPathFile(const std::string &root, const std::string &other)
     // MNT automatically refreshes the same file, without restarting the server.
     std::string resolved;
     if (!mountPath(program, "/added", true, &resolved) || resolved.find("-second") == std::string::npos ||
-        !mountPath(program, "/first", true) || !DeleteFileA(file.c_str())) return false;
-    puts("PASS path file: mixed entries and a new export picked up by MOUNT");
+        !mountPath(program, "/first", true)) return false;
+#ifdef WINNFSD_MOUNT_TEST
+    if (pathFileReads != 2) return false;
+#endif
+    // Rewrite with the same byte count and preserve the original last-write time.
+    WIN32_FILE_ATTRIBUTE_DATA old;
+    if (!GetFileAttributesExA(file.c_str(), GetFileExInfoStandard, &old)) return false;
+    {
+        std::ofstream out(file);
+        out << "# comment\n" << root << " > /first\n" << other << " > /../invalid\n";
+        out << pending << " > /pending\n" << other << " > /other\n";
+    }
+    HANDLE raw = CreateFileA(file.c_str(), FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (raw == INVALID_HANDLE_VALUE) return false;
+    const bool restored = SetFileTime(raw, NULL, NULL, &old.ftLastWriteTime) != FALSE;
+    CloseHandle(raw);
+    if (!restored || !mountPath(program, "/other", true) || !program.Refresh() || !DeleteFileA(file.c_str())) return false;
+#ifdef WINNFSD_MOUNT_TEST
+    if (pathFileReads != 4) return false;
+#endif
+    puts("PASS path file: reuse, delayed directory, automatic reload and forced refresh");
     return true;
 }
 

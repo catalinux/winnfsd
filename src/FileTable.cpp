@@ -307,10 +307,22 @@ void CFileTable::RetireMissing(const unsigned char *handle, const std::string &p
     }
 }
 
+static ULONGLONG SweepTicks(bool completed = false)
+{
+#ifdef WINNFSD_TABLE_TEST
+    extern ULONGLONG NfsTestSweepTicks(bool);
+    return NfsTestSweepTicks(completed);
+#else
+    (void)completed;
+    return GetTickCount64();
+#endif
+}
+
 void CFileTable::SweepMissing()
 {
-    // Host-side deletes may never cause another request for that name.
-    // Outpace new allocations, but cap the work charged to any one lookup.
+    // Optional reclamation must not queue other lookups behind a slow share.
+    std::unique_lock<std::mutex> sweep(m_sweepMutex, std::try_to_lock);
+    if (!sweep || SweepTicks() < m_sweepAfter) return;
     for (unsigned probe = 0; probe < 2; ++probe) {
         unsigned char handle[kHandleSize];
         std::string path;
@@ -331,7 +343,15 @@ void CFileTable::SweepMissing()
             memcpy(handle, node->data.handle, sizeof(handle));
             g_FileTree.GetNodeFullPath(node, path);
         }
+        const auto started = SweepTicks();
         RetireMissing(handle, path);
+        const auto finished = SweepTicks(true);
+        if (finished - started >= 32) {
+            // Only defer speculative work. A direct stale-handle check still
+            // validates the name, export root and generation immediately.
+            m_sweepAfter = finished + 1000;
+            return;
+        }
     }
 }
 

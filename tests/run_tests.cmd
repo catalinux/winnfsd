@@ -29,8 +29,8 @@ set "nfs=src\NFS3Prog.cpp %rpc%"
 set "libs=ws2_32.lib shlwapi.lib"
 set /a total=0, passed=0
 if /i "%~1"=="--race-only" goto race
-call :run file_table_test "%files%"
-call :run mount_policy_test "src\MountProg.cpp %rpc%"
+call :run file_table_test "/DWINNFSD_TABLE_TEST %files%"
+call :run mount_policy_test "/DWINNFSD_MOUNT_TEST src\MountProg.cpp %rpc%"
 :race
 call :run nfs_setattr_race_test "/DWINNFSD_RACE_TEST %nfs%"
 call :run nfs_storage_test "/DWINNFSD_STORAGE_TEST /DWINNFSD_RPC_TEST %nfs% src\RPCServer.cpp src\Socket.cpp src\NFSProg.cpp src\PortmapProg.cpp"

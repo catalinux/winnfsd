@@ -300,6 +300,9 @@ class CNFS3Prog : public CRPCProg
         fileid3 directory;
         cookieverf3 verifier;
         cookie3 start;
+        // A nonzero resume position is an unfinished prefix, never a reply window.
+        cookie3 resume = 0;
+        cookie3 NextIndex() const { return resume ? resume : start + names.size(); }
         std::vector<std::string> names;
         bool eof;
         // Keep one lookahead entry with the search that produced it.

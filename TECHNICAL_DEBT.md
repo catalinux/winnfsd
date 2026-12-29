@@ -29,8 +29,13 @@ arrive, so files deleted outside NFS need not be requested again. Starting
 at 256 occupied slots, it normally checks one slot per 16 new entries.
 A confirmed deletion accelerates the next 32 probes to at most two per
 addition. This is incremental reclamation, with no background timer or
-hard limit on live handles. The file table test deletes 2,048 unique host
-files and verifies slot reuse while retaining a live sibling.
+hard limit on live handles. Only one insertion at a time does speculative
+work. Other insertions skip it instead of waiting. A probe lasting at
+least 32 ms suspends speculative work for one second across the table.
+The first lookup still pays for that probe. Direct stale-handle checks
+continue during the pause. The file table test uses an event to finish
+a concurrent insertion while a probe is paused, advances a test clock,
+and verifies slot reuse across 2,048 deletions with a live sibling.
 
 In a separate local MSVC x64 comparison with `75627aa`, creating,
 acquiring and deleting 20,000 distinct files reached slot 271 instead
@@ -50,18 +55,18 @@ reply holds its window until it finishes, even if the cache evicts it.
 
 `checkConcurrentScan` pauses a cold scan until a second request joins.
 READDIR and READDIRPLUS share a scan for the same directory, verifier,
-window and restart mode. In the 2,200-file fixture the two late requests
-visit 2,202 native entries in total, down from 4,404. Each reply still
+window and restart mode. In the 3,300-file fixture the two late requests
+visit 3,302 native entries in total, including the two dot entries. Each reply still
 checks its own size budget and final verifier. Only the first successful
 reply publishes the window. Tests cover a small first reply budget, an
 invalid late cookie and simultaneous first pages.
 
 In the [native storage suite](tests/nfs_storage_test.cpp),
-`checkDirectoryWindows` saves a READDIR cursor beyond entry 2,048 and
+`checkDirectoryWindows` saves a READDIR cursor beyond entry 3,072 and
 lists eight small sibling directories. READDIR and READDIRPLUS must resume
 with the same names, cookies and EOF without another scan. A fresh handler
 reconstructs the prefix once and reuses it on retry. A jump from the first
-window to the third continues at entry 1,024.
+window to the fourth continues at entry 1,024.
 
 On slow storage each file ID can cost a network round trip. Both procedures
 check the elapsed metadata time every 16 entries and return a partial
@@ -71,8 +76,34 @@ the complete sequence of names, cookies and EOF across shortened pages.
 
 The cache retains at most eight open searches and 64 windows of up to
 1,024 names, with an estimated 2 MiB budget for windows and names.
-A cold cookie with no retained window or earlier search still requires
-walking the prefix. In five paired local runs against `f2bacb7`, four
+A cold cookie with no retained window still requires walking the prefix.
+The server checks the elapsed time every 1,024 skipped names. If more
+prefix remains after 250 ms or 16,384 skipped names, it rechecks the
+directory verifier and saves the open search and next name. It returns
+[`NFS3ERR_JUKEBOX`](https://www.rfc-editor.org/rfc/rfc1813.html#section-2.6)
+so the client can retry the same cookie. READDIR and READDIRPLUS can
+resume each other's work. A new listing of the same unchanged directory
+keeps unfinished searches. Only a retry for the same target window can
+consume one. Eviction can still require restarting the prefix.
+A changed verifier takes precedence and returns `NFS3ERR_BAD_COOKIE`.
+The storage suite simulates a slow scan, interleaves a second reader
+between retries and checks that the original request resumes at entry
+2,048. A separate case changes the directory before the checkpoint.
+In a separate 18,000-file native check, a fresh handler received cookie
+17,800, stopped at 16,384 names, then served READDIRPLUS and a READDIR
+replay with 18,002 names visited in total, including the two dot entries.
+
+The mounted-client check used Ubuntu 22.04.3, Linux 5.15.0-83-generic
+and three independent read-only NFSv3 TCP mounts with `hard,nolock,nosharecache`.
+After reading 20,000 of 24,000 names through the first mount, start a
+fresh listing on the second mount. Start another listing on the third
+mount two seconds later, during the kernel's retry delay. Before the
+fix, the third listing discarded the checkpoint, causing a second
+JUKEBOX reply for the same cookie. With the fix, READDIR and READDIRPLUS
+each needed one retry after five seconds, with a new RPC XID and unchanged
+cookie and verifier. Both listings returned all 24,000 names exactly once.
+
+In five paired local runs against `f2bacb7`, four
 resumes at cookie 8,800 in a 9,000-file directory, each after listing
 eight siblings, went from 36,008 extra native entries scanned to zero.
 
@@ -91,9 +122,17 @@ and handle reuse since `1dea81c`.
 The [integration runner](tests/run_integration.py) checks missing arguments,
 invalid IDs, IPv4 addresses, log values, unknown options and unusable
 exports before listener startup. The [mount suite](tests/mount_policy_test.cpp)
-also adds an export to a running server's path file and mounts it. The
+also checks that unchanged path files are not reparsed, missing directories
+are retried, and same-length edits with restored last-write times are
+detected via the filesystem change time. Manual refresh forces a read. The
 [socket suite](tests/socket_callback_test.cpp) checks that TCP and UDP
 reject ports outside the 16-bit range before conversion.
+
+On local NTFS with MSVC x64 `/O2`, ten alternating pairs compared the
+working tree with `84e8522`. For 500 aliases of one directory and 100
+successive MOUNT v3 calls to the same alias after initial registration,
+median time fell from 160.2 ms (137.9–207.3) to 37.0 ms (30.8–88.4).
+This measures direct handler calls and excludes network and VM overhead.
 
 The [mount suite](tests/mount_policy_test.cpp) compares the full MOUNT
 EXPORT reply for versions 1 and 3, including an empty list, all four XDR

@@ -1349,6 +1349,7 @@ static cookieverf3 DirectoryVerifier(const fattr3 &attrs)
 
 static constexpr count3 kDirectoryReplyBytes = 8192;
 static constexpr cookie3 kDirectoryWindowEntries = 1024;
+static constexpr cookie3 kMaxPrefixEntries = 16 * kDirectoryWindowEntries;
 static constexpr size_t kDirectorySearchLimit = 8;
 static constexpr size_t kDirectoryCacheBytes = 2 * 1024 * 1024;
 static constexpr size_t kDirectoryWindowLimit = 64;
@@ -1374,7 +1375,7 @@ void CNFS3Prog::DirectoryCache::Trim()
         if (item.search && ++searches > kDirectorySearchLimit) item.search.reset();
         // A first window without a continuation is cheap to reconstruct.
         // Don't let a stream of short listings evict expensive late cookies.
-        if (count >= kDirectorySearchLimit && !item.start && !item.search) {
+        if (!item.search && (item.resume || (count >= kDirectorySearchLimit && !item.start))) {
             it = windows.erase(it);
             continue;
         }
@@ -1398,16 +1399,19 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
         for (auto it = windows.begin(); it != windows.end(); ++it) {
             auto &item = **it;
             if (item.directory != id || item.verifier != verifier) continue;
+            // Reserve unfinished searches for retries of their target window.
+            if (item.resume && item.start != start) continue;
             if (item.eof && cookie > item.start + item.names.size()) {
                 status = NFS3ERR_BAD_COOKIE;
                 return {};
             }
-            if (item.start == start) {
+            if (!item.resume && item.start == start) {
                 miss = false;
                 windows.splice(windows.begin(), windows, it);
                 return windows.front();
             }
-            if (item.search && item.start < start && (!previous || previous->start < item.start))
+            if (item.search && item.NextIndex() <= start &&
+                (!previous || previous->NextIndex() < item.NextIndex()))
                 previous = &item;
         }
     }
@@ -1439,7 +1443,7 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
         // Only the scanner consumes the predecessor's lookahead.
         page->search = std::move(previous->search);
         page->next = previous->next;
-        index = previous->start + previous->names.size();
+        index = previous->NextIndex();
     }
     lock.unlock();
     status = page->Load(path, index);
@@ -1458,8 +1462,10 @@ void CNFS3Prog::DirectoryCache::Publish(const std::shared_ptr<DirectoryWindow> &
     if (it == pending.end()) return;
     pending.erase(it);
     windows.remove_if([&](const std::shared_ptr<DirectoryWindow> &old) {
-        return old->directory == page->directory &&
-            (restart || (old->verifier == page->verifier && old->start == page->start));
+        if (old->directory != page->directory) return false;
+        // A fresh listing must not discard another reader's JUKEBOX progress.
+        if (restart) return !old->resume || old->verifier != page->verifier;
+        return old->verifier == page->verifier && old->start == page->start;
     });
     windows.push_front(page);
     Trim();
@@ -1470,6 +1476,8 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index
 #ifdef WINNFSD_STORAGE_TEST
     extern void NfsTestDirectoryScan();
 #endif
+    const cookie3 firstIndex = index;
+    const auto scanStart = index < start ? DirectoryTicks() : 0;
     if (!search) {
         // Restart, random cookie or evicted predecessor: reconstruct the position.
         HANDLE first = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &next);
@@ -1486,6 +1494,15 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index
         if (!FindNextFileA(search.get(), &next)) {
             if (GetLastError() != ERROR_NO_MORE_FILES) return NFS3ERR_IO;
             search.reset();
+        } else if (index < start && (index - firstIndex) % kDirectoryWindowEntries == 0 &&
+                   (index - firstIndex >= kMaxPrefixEntries ||
+                    DirectoryTicks() - scanStart >= kDirectoryMetadataMs)) {
+            // Keep the search and lookahead. No entries are exposed until the
+            // requested window is reached and its verifier has been rechecked.
+            resume = index;
+            eof = false;
+            cacheBytes = sizeof(*this);
+            return NFS3_OK;
         }
     }
     eof = !search;
@@ -1546,6 +1563,17 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     bool miss;
     const auto page = m_cache.Get(path, id, verifier, cookie, miss, status);
     if (!page) return failure(status);
+    auto validate = [&]() -> nfsstat3 {
+        dir_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &dir_attributes.attributes, &directory, &status);
+        if (!dir_attributes.attributes_follow) return status;
+        return DirectoryVerifier(dir_attributes.attributes) == verifier ? NFS3_OK : NFS3ERR_BAD_COOKIE;
+    };
+    if (page->resume) {
+        const auto result = validate();
+        if (result != NFS3_OK) return failure(result);
+        m_cache.Publish(page, false);
+        return failure(NFS3ERR_JUKEBOX);
+    }
     const auto &window = *page;
     auto index = static_cast<size_t>(cookie - window.start);
     if (index > window.names.size()) return failure(NFS3ERR_BAD_COOKIE);
@@ -1606,9 +1634,8 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     if (!eof && entries.empty()) return failure(NFS3ERR_TOOSMALL);
 
     // Windows writers can change a directory while a page is being assembled.
-    dir_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &dir_attributes.attributes, &directory, &status);
-    if (!dir_attributes.attributes_follow) return failure(status);
-    if (DirectoryVerifier(dir_attributes.attributes) != verifier) return failure(NFS3ERR_BAD_COOKIE);
+    status = validate();
+    if (status != NFS3_OK) return failure(status);
 
     if (miss) m_cache.Publish(page, restart);
 

@@ -2,10 +2,12 @@
 #define _MOUNTPROG_H_
 
 #include "RPCProg.h"
+#include <array>
 #include <map>
 #include <set>
 #include <string>
 #include <mutex>
+#include <vector>
 
 enum pathFormats
 {
@@ -49,7 +51,13 @@ class CMountProg : public CRPCProg
     bool ReadMountName(std::string &requested);
     bool ResolveMountPath(const std::string &requested, std::string &target);
     void WriteString(const std::string &value);
-	bool ReadPathsFromFile(const char* sFileName);
+    using PathFileStamp = std::array<long long, 4>;
+    PathFileStamp m_pathFileStamp = {};
+    bool m_haveStamp = false;
+    std::vector<std::string> m_pendingPaths;
+    bool RefreshPaths(bool force);
+    bool TryExport(const char *path, const char *alias, bool &retry);
+    bool ExportLine(const std::string &line, bool &retry);
 };
 
 #endif

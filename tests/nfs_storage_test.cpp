@@ -1215,7 +1215,7 @@ static void checkDirectoryWindows()
     const std::string path = root + "\\window-pages";
     CHECK(CreateDirectoryA(path.c_str(), NULL));
     std::vector<std::string> expected;
-    for (unsigned i = 0; i < 2200; ++i) {
+    for (unsigned i = 0; i < 3300; ++i) {
         expected.push_back("entry-" + std::to_string(i));
         save(path + "\\" + expected.back(), "", 0);
     }
@@ -1238,9 +1238,9 @@ static void checkDirectoryWindows()
             listing.push_back(item.name);
         }
         CHECK(listing.size() <= expected.size() + 2);
-        if (!saved.cookie && cursor.cookie > 2048 && !cursor.eof) saved = cursor;
+        if (!saved.cookie && cursor.cookie > 3072 && !cursor.eof) saved = cursor;
     }
-    CHECK(saved.cookie > 2048 && saved.cookie < cursor.cookie);
+    CHECK(saved.cookie > 3072 && saved.cookie < cursor.cookie);
     CHECK(listing.size() == expected.size() + 2 && listing[0] == "." && listing[1] == "..");
     const unsigned work = directoryScans;
     CHECK(work == cursor.cookie); // One native scan per returned name, including dot entries.
@@ -1307,24 +1307,56 @@ static void checkDirectoryWindows()
     for (const auto &name : siblings) request(13, entry(name.c_str()), 0);
     puts("PASS READDIR/PLUS: late cookie survives eight sibling listings, cold replay scans once");
 
+    // A slow prefix scan returns a retryable status without a partial page.
+    // The other procedure must resume the same search instead of starting over.
+    CNFS3Prog slow;
+    slow.SetLogOn(false);
+    const auto beforeSlow = directoryScans;
+    slowDirectory = true;
+    readPage(16, saved, 1024, 4096, 10008, dir, slow);
+    CHECK(directoryScans == beforeSlow + 1024);
+    readPage(17, saved, 1024, 4096, 10008, dir, slow);
+    CHECK(directoryScans == beforeSlow + 2048);
+    // A second client restarts the listing while the first waits to retry.
+    const auto other = readPage(16, {}, 1024, 4096, 0, dir, slow);
+    CHECK(!other.entries.empty() && other.entries.front().name == "." && !other.eof);
+    // A short request for a different window cannot consume the saved search.
+    readPage(16, {2048, other.verifier}, 20, 0, 10005, dir, slow);
+    const auto beforeRetry = directoryScans;
+    checkTail(17, slow);
+    slowDirectory = false;
+    CHECK(directoryScans - beforeRetry == work - 2048);
+    puts("PASS READDIR/PLUS: JUKEBOX retry retains progress across a second listing");
+
     listing.erase(listing.begin(), listing.begin() + 2);
     std::sort(expected.begin(), expected.end());
     std::sort(listing.begin(), listing.end());
     CHECK(listing == expected);
+    const unsigned beforeRestart = directoryScans;
     const auto restart = page({});
     const unsigned restartWork = directoryScans;
-    CHECK(restartWork == beforeResume + work + 1024);
+    CHECK(restartWork == beforeRestart + 1024);
     page({cursor.cookie, restart.verifier});
     const unsigned tailWork = directoryScans;
     CHECK(tailWork - restartWork == work - 1024); // Skip a window using the live lookahead.
     page({cursor.cookie + 1024, restart.verifier}, 10003); // Known EOF outside the cached window.
     CHECK(directoryScans == tailWork);
-    save(path + "\\new", "", 0);
+    // A change during prefix reconstruction wins over a retryable response.
+    CNFS3Prog changed;
+    changed.SetLogOn(false);
+    slowDirectory = true;
+    beforeScan = [&] {
+        if (directoryScans == tailWork) save(path + "\\new", "", 0);
+    };
+    readPage(17, saved, 1024, 4096, 10003, dir, changed);
+    beforeScan = {};
+    slowDirectory = false;
+    CHECK(directoryScans == tailWork + 1024);
     page({5, restart.verifier}, 10003);
     CHECK(DeleteFileA((path + "\\new").c_str()));
     for (const auto &name : expected) CHECK(DeleteFileA((path + "\\" + name).c_str()));
     request(13, entry("window-pages"), 0);
-    printf("PASS READDIR: %u native entries scanned for 2200 files across windows\n", work);
+    printf("PASS READDIR: %u native entries scanned for %zu files across windows\n", work, expected.size());
 }
 
 static void checkRenameDuringScan()

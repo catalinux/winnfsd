@@ -112,8 +112,11 @@ IPv4 address for `-addr`. Omitting `-addr` selects all interfaces.
 An explicit export must be an accessible directory with a valid mount
 alias. With `-pathFile`, invalid entries are skipped. At least one usable
 export must be present at startup, either in the file or on the command
-line. The `refresh` command and subsequent mount requests pick up newly
-added exports.
+line. Each mount checks the path file's size and timestamps and reloads
+it on changes. Directories that were unavailable are retried even when
+the file is unchanged. Use `refresh` to force a reread, for example on
+storage that preserves timestamps across edits. Reloading adds exports
+and keeps existing aliases.
 
 The console command `list` and MOUNT `DUMP` report one entry per client
 IPv4 address and normalized mount path. Repeating a mount leaves one entry.

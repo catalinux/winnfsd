@@ -10,6 +10,22 @@
 
 extern void RemovePathFromFileTable(char *path);
 
+#ifdef WINNFSD_TABLE_TEST
+static ULONGLONG sweepClock;
+static unsigned probes;
+static HANDLE probeStarted, lookupDone;
+static bool overlapped;
+ULONGLONG NfsTestSweepTicks(bool completed)
+{
+    if (completed && ++probes == 1) {
+        SetEvent(probeStarted);
+        overlapped = WaitForSingleObject(lookupDone, 5000) == WAIT_OBJECT_0;
+        sweepClock += 50;
+    }
+    return sweepClock;
+}
+#endif
+
 static bool copyHandle(const char *path, unsigned char (&out)[64]) {
     unsigned char *handle = GetFileHandle(path);
     if (!handle) return false;
@@ -137,19 +153,50 @@ int main() {
 
     // These names are never looked up again. Measure table growth using the
     // slot IDs, keeping an unrelated live handle throughout the churn.
+#ifdef WINNFSD_TABLE_TEST
+    probeStarted = CreateEvent(NULL, TRUE, FALSE, NULL);
+    lookupDone = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!probeStarted || !lookupDone) return 45;
+    const auto concurrent = root + "\\concurrent";
+    if (!CreateDirectoryA(concurrent.c_str(), NULL)) return 46;
+    std::thread lookupDuringProbe([&] {
+        unsigned char handle[64];
+        if (WaitForSingleObject(probeStarted, 10000) == WAIT_OBJECT_0 &&
+            copyHandle(concurrent.c_str(), handle)) SetEvent(lookupDone);
+    });
+#endif
     unsigned peak = 0;
+    int churnError = 0;
     for (unsigned i = 0; i < 2048; ++i) {
+#ifdef WINNFSD_TABLE_TEST
+        if (i == 320) {
+            if (!overlapped || probes != 1) { churnError = 43; break; }
+            sweepClock += 1000;
+        }
+#endif
         const auto temporary = root + "\\host-" + std::to_string(i);
         file = CreateFileA(temporary.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
-        if (file == INVALID_HANDLE_VALUE) return 40;
+        if (file == INVALID_HANDLE_VALUE) { churnError = 40; break; }
         CloseHandle(file);
         unsigned char handle[64];
-        if (!copyHandle(temporary.c_str(), handle) || !DeleteFileA(temporary.c_str())) return 41;
+        if (!copyHandle(temporary.c_str(), handle) || !DeleteFileA(temporary.c_str())) { churnError = 41; break; }
         unsigned slot;
         memcpy(&slot, handle, sizeof(slot));
         if (slot > peak) peak = slot;
     }
+#ifdef WINNFSD_TABLE_TEST
+    SetEvent(probeStarted);
+    lookupDuringProbe.join();
+    CloseHandle(probeStarted);
+    CloseHandle(lookupDone);
+    if (!RemoveDirectoryA(concurrent.c_str())) return 47;
+#endif
+    if (churnError) return churnError;
     printf("External deletion: immediate reuse %d, peak slot %u for 2048 names\n", recycled, peak);
+#ifdef WINNFSD_TABLE_TEST
+    if (probes < 2) return 44;
+    puts("PASS slow sweep: concurrent insertion, extra probes deferred, then reclamation resumed");
+#endif
     if (!recycled || peak >= 512 || !GetFilePath(newHandle, path) || path != moved) return 42;
     DeleteFileA(moved.c_str());
 

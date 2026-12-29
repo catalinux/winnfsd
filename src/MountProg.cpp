@@ -80,6 +80,8 @@ bool CMountProg::SetPathFile(const char *file)
 			free(m_pPathFile);
 		}
 		m_pPathFile = formattedFile;
+        m_haveStamp = false;
+        m_pendingPaths.clear();
 		return true;
 	}
 
@@ -109,6 +111,13 @@ static bool NormalizeMountPath(std::string &path)
 bool CMountProg::Export(const char *path, const char *pathAlias)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    bool retry;
+    return TryExport(path, pathAlias, retry);
+}
+
+bool CMountProg::TryExport(const char *path, const char *pathAlias, bool &retry)
+{
+    retry = false;
     char *formatted = FormatPath(path, FORMAT_PATH);
     if (!formatted) return false;
     const std::string source(formatted);
@@ -131,7 +140,11 @@ bool CMountProg::Export(const char *path, const char *pathAlias)
     if (existing != m_PathMap.end()) return existing->second == source;
 
     std::string resolved;
-    if (!FinalDirectoryPath(source, resolved) || resolved.size() > MAXPATHLEN) return false;
+    if (!FinalDirectoryPath(source, resolved)) {
+        retry = true;
+        return false;
+    }
+    if (resolved.size() > MAXPATHLEN) return false;
     m_PathMap.emplace(alias, source);
     printf("Path #%zu is: %s, path alias is: %s\n", m_PathMap.size(), path, alias.c_str());
     return true;
@@ -139,12 +152,8 @@ bool CMountProg::Export(const char *path, const char *pathAlias)
 
 bool CMountProg::Refresh()
 {
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
-	if (m_pPathFile != NULL) {
-		return ReadPathsFromFile(m_pPathFile);
-	}
-
-	return false;
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    return RefreshPaths(true);
 }
 
 size_t CMountProg::GetMountNumber()
@@ -190,7 +199,7 @@ void CMountProg::ProcedureNULL(void)
 
 void CMountProg::ProcedureMNT(void)
 {
-	Refresh();
+    RefreshPaths(false);
     std::string requested, path;
 
 	PrintLog("MNT");
@@ -310,26 +319,68 @@ bool CMountProg::ResolveMountPath(const std::string &requested, std::string &tar
 }
 
 
-bool CMountProg::ReadPathsFromFile(const char* sFileName)
+bool CMountProg::ExportLine(const std::string &line, bool &retry)
 {
-    std::ifstream pathFile(sFileName);
-    if (!pathFile) {
-        fprintf(stderr, "Can't open file %s.\n", sFileName);
-        return false;
+    const auto separator = line.find('>');
+    if (separator == std::string::npos) return TryExport(line.c_str(), nullptr, retry);
+    return TryExport(line.substr(0, separator).c_str(), line.c_str() + separator + 1, retry);
+}
+
+// Called under m_mutex. Explicit refresh always rereads the file.
+bool CMountProg::RefreshPaths(bool force)
+{
+    if (!m_pPathFile) return false;
+    auto readStamp = [&](PathFileStamp &stamp) {
+        HANDLE raw = CreateFileA(m_pPathFile, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (raw == INVALID_HANDLE_VALUE) return false;
+        NfsFile file(raw);
+        FILE_BASIC_INFO info;
+        LARGE_INTEGER size;
+        if (!GetFileInformationByHandleEx(raw, FileBasicInfo, &info, sizeof(info)) ||
+            !GetFileSizeEx(raw, &size)) return false;
+        // ChangeTime also covers an in-place edit with a restored last-write time.
+        stamp = {info.CreationTime.QuadPart, info.LastWriteTime.QuadPart,
+                 info.ChangeTime.QuadPart, size.QuadPart};
+        return true;
+    };
+    PathFileStamp before;
+    const bool known = readStamp(before);
+    if (!force && known && m_haveStamp && before == m_pathFileStamp) {
+        // A missing export can become accessible without an edit to the file.
+        m_pendingPaths.erase(std::remove_if(m_pendingPaths.begin(), m_pendingPaths.end(),
+            [&](const std::string &line) {
+                bool retry;
+                ExportLine(line, retry);
+                return !retry;
+            }), m_pendingPaths.end());
+        return true;
     }
 
+    m_haveStamp = false;
+    std::ifstream pathFile(m_pPathFile);
+    if (!pathFile) {
+        fprintf(stderr, "Can't open file %s.\n", m_pPathFile);
+        return false;
+    }
+#ifdef WINNFSD_MOUNT_TEST
+    extern void NfsTestPathFileRead();
+    NfsTestPathFileRead();
+#endif
+    m_pendingPaths.clear();
     bool registered = false;
     std::string line;
     while (std::getline(pathFile, line)) {
         const auto first = line.find_first_not_of(" \t");
         if (first == std::string::npos || line[first] == '#' || line.find('\0') != std::string::npos) continue;
-        const auto separator = line.find('>');
-        if (separator == std::string::npos) {
-            if (Export(line.c_str(), nullptr)) registered = true;
-        } else if (line.find('>', separator + 1) == std::string::npos) {
-            if (Export(line.substr(0, separator).c_str(), line.c_str() + separator + 1)) registered = true;
-        }
+        if (line.find('>') != line.rfind('>')) continue;
+        bool retry;
+        if (ExportLine(line, retry)) registered = true;
+        else if (retry) m_pendingPaths.push_back(line);
     }
+    // A concurrent edit or read error must not suppress the next refresh.
+    m_haveStamp = known && pathFile.eof() && !pathFile.bad() &&
+                  readStamp(m_pathFileStamp) && before == m_pathFileStamp;
     return registered;
 }
 
