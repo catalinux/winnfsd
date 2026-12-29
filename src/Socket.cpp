@@ -305,14 +305,12 @@ IOutputStream *CSocket::GetOutputStream(void)
 void CSocket::Run(void)
 {
     std::shared_ptr<State> state = m_state;
-    int nSize, nBytes;
     EnterCriticalSection(&state->m_StateLock);
     SOCKET socket = state->m_Socket;
     LeaveCriticalSection(&state->m_StateLock);
 
-    nSize = sizeof(state->m_RemoteAddr);
-
     for (;;) {
+        int nBytes;
         if (state->m_nType == SOCK_STREAM) {
             unsigned char *input = state->m_SocketStream.GetInput();
             // Share one deadline across the header and every fragment of a record.
@@ -351,15 +349,16 @@ void CSocket::Run(void)
             nBytes = total + 4;
         } else if (state->m_nType == SOCK_DGRAM) {
             sockaddr_in remote;
-            nSize = sizeof(remote);
+            int nSize = sizeof(remote);
             nBytes = recvfrom(socket, (char *)state->m_SocketStream.GetInput(), state->m_SocketStream.GetBufferSize(), 0, (struct sockaddr *)&remote, &nSize);
             if (nBytes > 0) {
                 EnterCriticalSection(&state->m_StateLock);
                 state->m_RemoteAddr = remote;
                 LeaveCriticalSection(&state->m_StateLock);
             }
+        } else {
+            break;
         }
-
 
         if (nBytes > 0) {
             EnterCriticalSection(&state->m_StreamLock);

@@ -34,7 +34,7 @@ call :run mount_policy_test "src\MountProg.cpp %rpc%"
 :race
 call :run nfs_setattr_race_test "/DWINNFSD_RACE_TEST %nfs%"
 call :run nfs_storage_test "/DWINNFSD_STORAGE_TEST /DWINNFSD_RPC_TEST %nfs% src\RPCServer.cpp src\Socket.cpp src\NFSProg.cpp src\PortmapProg.cpp"
-call :run socket_callback_test "/DWINNFSD_RACE_TEST src\Socket.cpp src\SocketStream.cpp src\ServerSocket.cpp"
+call :run socket_callback_test "/DWINNFSD_RACE_TEST src\Socket.cpp src\SocketStream.cpp src\ServerSocket.cpp src\DatagramSocket.cpp"
 
 echo.
 echo %passed%/%total% suites passed

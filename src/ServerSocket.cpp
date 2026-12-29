@@ -40,7 +40,7 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
     unsigned int id;
 
     Close();
-    if (nMaxNum <= 0) return false;
+    if (nMaxNum <= 0 || nPort < 0 || nPort > 65535) return false;
 
     m_nPort = nPort;
     m_nMaxNum = nMaxNum;  //max number of concurrent clients
@@ -52,7 +52,7 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
 
     memset(&localAddr, 0, sizeof(localAddr));
     localAddr.sin_family = AF_INET;
-    localAddr.sin_port = htons(m_nPort);
+    localAddr.sin_port = htons(static_cast<u_short>(m_nPort));
 	localAddr.sin_addr.s_addr = g_sInAddr ? inet_addr(g_sInAddr) : INADDR_ANY;
 	if (localAddr.sin_addr.s_addr == INADDR_NONE) {
 		localAddr.sin_addr.s_addr = INADDR_ANY;

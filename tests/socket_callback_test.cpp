@@ -1,5 +1,6 @@
 #include "../src/Socket.h"
 #include "../src/ServerSocket.h"
+#include "../src/DatagramSocket.h"
 #include <stdio.h>
 #include <vector>
 #include <cstring>
@@ -341,6 +342,14 @@ int main() {
     if (stream.GetPosition() != 1 || stream.GetOutputSize() != 1) return 1;
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
+    for (int port : {-1, 65536}) {
+        CServerSocket tcp;
+        CDatagramSocket udp;
+        if (tcp.Open(port, 1) || udp.Open(port)) {
+            fprintf(stderr, "listener accepted invalid port %d\n", port);
+            return 1;
+        }
+    }
     for (int i = 0; i < 30; ++i) {
         if (!test(SOCK_STREAM, false) || !test(SOCK_STREAM, true) ||
             !test(SOCK_DGRAM, false) || !test(SOCK_DGRAM, true)) {

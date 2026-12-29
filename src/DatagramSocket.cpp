@@ -24,6 +24,7 @@ bool CDatagramSocket::Open(int nPort)
     struct sockaddr_in localAddr;
 
     Close();
+    if (nPort < 0 || nPort > 65535) return false;
 
     m_nPort = nPort;
     m_Socket = socket(AF_INET, SOCK_DGRAM, 0);
@@ -41,7 +42,7 @@ bool CDatagramSocket::Open(int nPort)
 
     memset(&localAddr, 0, sizeof(localAddr));
     localAddr.sin_family = AF_INET;
-    localAddr.sin_port = htons(m_nPort);
+    localAddr.sin_port = htons(static_cast<u_short>(m_nPort));
 	localAddr.sin_addr.s_addr = g_sInAddr ? inet_addr(g_sInAddr) : INADDR_ANY;
 	if (localAddr.sin_addr.s_addr == INADDR_NONE) {
 		localAddr.sin_addr.s_addr = INADDR_ANY;

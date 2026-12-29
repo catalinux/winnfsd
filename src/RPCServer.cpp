@@ -90,7 +90,6 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
 {
     std::shared_lock<std::shared_timed_mutex> lock(m_programs);
     RPC_HEADER header = {};
-    int nPos, nSize;
     ProcessParam param;
     int nResult;
 
@@ -119,8 +118,8 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
         nResult = PRC_FAIL;
     }
 
+    const int nPos = nType == SOCK_STREAM ? pOutStream->GetPosition() : 0;
     if (nType == SOCK_STREAM) {
-        nPos = pOutStream->GetPosition();  //remember current position
         pOutStream->Write(header.header);  //this value will be updated later
     }
 
@@ -170,7 +169,7 @@ int CRPCServer::Process(int nType, IInputStream *pInStream, IOutputStream *pOutS
     }
 
     if (nType == SOCK_STREAM) {
-        nSize = pOutStream->GetPosition();  //remember current position
+        const int nSize = pOutStream->GetPosition();
         pOutStream->Seek(nPos, SEEK_SET);  //seek to the position of head
         header.header = 0x80000000 + nSize - nPos - 4;  //size of output data
         pOutStream->Write(header.header);  //update header
