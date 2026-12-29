@@ -5,6 +5,36 @@
 #include <stdio.h>
 #include <string>
 #include <stdlib.h>
+#include <vector>
+
+static bool checkExports(const std::string &path)
+{
+    CMountProg program;
+    std::vector<unsigned char> expected;
+    auto verify = [&] {
+        for (unsigned version : {1u, 3u}) {
+            CSocketStream stream;
+            char remote[] = "127.0.0.1";
+            ProcessParam param = {version, 5, remote};
+            if (program.Process(&stream, &stream, &param) != PRC_OK ||
+                stream.GetOutputSize() != expected.size() ||
+                memcmp(stream.GetOutput(), expected.data(), expected.size())) return false;
+        }
+        return true;
+    };
+    expected.resize(4); // Empty export list.
+    if (!verify()) return false;
+    expected.clear();
+    for (const std::string alias : {"/a", "/ab", "/abc", "/abcd"}) {
+        program.Export(path.c_str(), alias.c_str());
+        expected.insert(expected.end(), {0,0,0,1, 0,0,0,static_cast<unsigned char>(alias.size())});
+        expected.insert(expected.end(), alias.begin(), alias.end());
+        while (expected.size() % 4) expected.push_back(0);
+        expected.insert(expected.end(), {0,0,0,1, 0,0,0,1, '*',0,0,0, 0,0,0,0});
+    }
+    expected.insert(expected.end(), 4, 0);
+    return verify();
+}
 
 static bool mountPath(CMountProg &program, const char *path, bool expected, std::string *resolved = NULL,
                       unsigned char *handle = NULL)
@@ -78,6 +108,11 @@ int main()
     std::string prefix = std::string(cwd) + "\\build-codex\\mount-policy-" + std::to_string(GetCurrentProcessId());
     std::string first = prefix + "-first", second = prefix + "-second";
     if (!CreateDirectoryA(first.c_str(), NULL) || !CreateDirectoryA(second.c_str(), NULL)) return 2;
+    if (!checkExports(first)) {
+        puts("MOUNT EXPORT: unexpected list terminator or XDR padding");
+        return 12;
+    }
+    puts("PASS MOUNT v1/v3 EXPORT: empty list and all four XDR padding lengths");
     CMountProg program;
     char *driveRoot = program.FormatPath("D:/", FORMAT_PATH);
     char *unc = program.FormatPath("\\\\server\\share\\folder", FORMAT_PATH);

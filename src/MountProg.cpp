@@ -252,28 +252,20 @@ void CMountProg::ProcedureEXPORT(void)
 {
 	PrintLog("EXPORT");
 
-	for (auto const &exportedPath : m_PathMap) {
-		const char* path = exportedPath.first.c_str();
-		int length = strlen(path);
-		// dirpath
-		m_pOutStream->Write(1);
-		m_pOutStream->Write(length);
-		m_pOutStream->Write(const_cast<char*>(path), length);
-		int fillBytes = (length % 4);
-		if (fillBytes > 0) {
-			fillBytes = 4 - fillBytes;
-			m_pOutStream->Write(".", fillBytes);
-		}
-		// groups
-		m_pOutStream->Write(1);
-		m_pOutStream->Write(1);
-		m_pOutStream->Write("*", 1);
-		m_pOutStream->Write("...", 3);
-		m_pOutStream->Write(0);
-	}
-
-	m_pOutStream->Write(0);
-	m_pOutStream->Write(0);
+    auto writeString = [&](const char *bytes, unsigned length) {
+        unsigned char zeros[3] = {};
+        m_pOutStream->Write(length);
+        m_pOutStream->Write(const_cast<char *>(bytes), length);
+        m_pOutStream->Write(zeros, (4 - length % 4) % 4);
+    };
+    for (const auto &entry : m_PathMap) {
+        m_pOutStream->Write(1);
+        writeString(entry.first.c_str(), static_cast<unsigned>(entry.first.size()));
+        m_pOutStream->Write(1);
+        writeString("*", 1);
+        m_pOutStream->Write(0); // End of this export's groups.
+    }
+    m_pOutStream->Write(0); // End of exports, including the empty list.
 }
 
 void CMountProg::ProcedureUMNTALL(void)
