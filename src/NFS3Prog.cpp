@@ -5,7 +5,6 @@
 static_assert(sizeof(FILE_ITEM::handle) == NFS3_FHSIZE, "File table and NFS handle sizes must match");
 #include <string.h>
 #include <io.h>
-#include <direct.h>
 #include <assert.h>
 #include <algorithm>
 #include <deque>
@@ -1008,12 +1007,35 @@ nfsstat3 CNFS3Prog::ProcedureCREATE(void)
     return stat;
 }
 
+#ifdef WINNFSD_STORAGE_TEST
+extern BOOL NfsTestCreateDirectory(const char *, LPSECURITY_ATTRIBUTES);
+extern BOOL NfsTestCreateHardLink(const char *, const char *, LPSECURITY_ATTRIBUTES);
+static const auto MakeDirectory = NfsTestCreateDirectory;
+static const auto MakeHardLink = NfsTestCreateHardLink;
+#else
+static const auto MakeDirectory = CreateDirectoryA;
+static const auto MakeHardLink = CreateHardLinkA;
+#endif
+
+static nfsstat3 NewEntryError(DWORD error)
+{
+    switch (error) {
+    // MKDIR and LINK already resolved the parent and any source handle.
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return NFS3ERR_STALE;
+    case ERROR_DIRECTORY: return NFS3ERR_NOTDIR;
+    case ERROR_FILENAME_EXCED_RANGE: return NFS3ERR_NAMETOOLONG;
+    case ERROR_TOO_MANY_LINKS: return NFS3ERR_MLINK;
+    case ERROR_NOT_SUPPORTED: case ERROR_INVALID_FUNCTION: return NFS3ERR_NOTSUPP;
+    default: return FileError(error);
+    }
+}
+
 nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
 {
     sattr3 attributes;
-    post_op_fh3 obj;
-    post_op_attr obj_attributes;
-    wcc_data dir_wcc;
+    post_op_fh3 obj = {};
+    post_op_attr obj_attributes = {};
+    wcc_data dir_wcc = {};
     nfsstat3 stat;
 
     PrintLog("MKDIR");
@@ -1024,28 +1046,15 @@ nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
     if (stat != NFS3_OK) return WriteDirectoryFailure(stat);
     const char *path = fullPath.c_str();
 
-    dir_wcc.before.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.before.attributes);
-
-    int result = _mkdir(path);
-
-    if (result == 0) {
-        stat = NFS3_OK;
+    dir_wcc.before.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.before.attributes);
+    if (MakeDirectory(path, NULL)) {
         obj.handle_follows = GetFileHandle(path, &obj.handle);
         obj_attributes.attributes_follow = GetFileAttributesForNFS(path, &obj_attributes.attributes);
-    } else if (errno == EEXIST) {
-        PrintLog("Directory already exists.");
-        stat = NFS3ERR_EXIST;
-    } else if (errno == ENOENT) {
-        stat = NFS3ERR_NOENT;
     } else {
-        stat = CheckFile(path);
-
-        if (stat != NFS3_OK) {
-            stat = NFS3ERR_IO;
-        }
+        // A competing creator may already have populated the name.
+        stat = NewEntryError(GetLastError());
     }
-
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
+    dir_wcc.after.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.after.attributes);
 
     Write(&stat);
 
@@ -1263,8 +1272,8 @@ nfsstat3 CNFS3Prog::ProcedureLINK(void)
     post_op_attr obj_attributes = {};
     wcc_data dir_wcc = {};
 
-    bool validHandle = GetPath(path);
-    const char* cStr = validHandle ? path.c_str() : NULL;
+    nfs_fh3 source;
+    const bool validHandle = GetPath(path, &source);
     nfsstat3 stat = ReadDirectory(dirName, linkPath);
     if (!validHandle) stat = NFS3ERR_STALE;
     if (stat != NFS3_OK) {
@@ -1273,16 +1282,15 @@ nfsstat3 CNFS3Prog::ProcedureLINK(void)
         Write(&dir_wcc);
         return stat;
     }
-    if (!CreateHardLink(linkPath.c_str(), cStr, NULL)) stat = NFS3ERR_IO;
-    if (stat == NFS3_OK) {
-        obj_attributes.attributes_follow = GetFileAttributesForNFS(cStr, &obj_attributes.attributes);
-
-        if (!obj_attributes.attributes_follow) {
-            stat = NFS3ERR_IO;
-        }
+    dir_wcc.before.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.before.attributes);
+    if (MakeHardLink(linkPath.c_str(), path.c_str(), NULL)) {
+        // Post-op attributes are optional even when the link was created.
+        obj_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &obj_attributes.attributes, &source);
+    } else {
+        stat = NewEntryError(GetLastError());
     }
 
-    dir_wcc.after.attributes_follow = GetFileAttributesForNFS((char*)dirName.c_str(), &dir_wcc.after.attributes);
+    dir_wcc.after.attributes_follow = GetFileAttributesForNFS(dirName.c_str(), &dir_wcc.after.attributes);
 
     Write(&stat);
     Write(&obj_attributes);
@@ -2044,6 +2052,9 @@ nfsstat3 CNFS3Prog::ReadParent(std::string &dirName, std::string &fullPath,
 
     directory = OpenNfsAttributes(request.dir.contents.get(), dirName);
     if (!directory) return NFS3ERR_STALE;
+    // A validated directory junction can be traversed even though GETATTR
+    // reports the reparse point itself as NF3LNK.
+    if (!(directory.info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return NFS3ERR_NOTDIR;
     // An unmatched shell glob reaches NFS as a literal name. After validating
     // the parent, report absence without ever passing a pattern to Win32.
     if ((m_pParam->nProc == NFSPROC3_LOOKUP || m_pParam->nProc == NFSPROC3_REMOVE) &&
@@ -2219,8 +2230,7 @@ void CNFS3Prog::FillAttributes(fattr3 *pAttr, const BY_HANDLE_FILE_INFORMATION &
 {
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) pAttr->type = NF3LNK;
     else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) pAttr->type = NF3DIR;
-    else if (info.dwFileAttributes & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL)) pAttr->type = NF3REG;
-    else pAttr->type = 0;
+    else pAttr->type = NF3REG; // ARCHIVE and NORMAL are optional on regular files.
 
     pAttr->mode = 0;
 

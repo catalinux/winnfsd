@@ -12,6 +12,7 @@
 #include <process.h>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <winioctl.h>
 #ifdef WINNFSD_RPC_TEST
@@ -697,6 +698,104 @@ BOOL NfsTestDeleteFile(const char *path)
     }
     if (deleteFault == DeleteFault::Disappeared) CHECK(DeleteFileA(path));
     return DeleteFileA(path);
+}
+
+static void checkRegularFileType()
+{
+    const auto path = root + "\\plain-attrs";
+    save(path, "DATA", 4);
+    for (DWORD flags : {FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_HIDDEN}) {
+        CHECK(SetFileAttributesA(path.c_str(), flags));
+        const DWORD actual = GetFileAttributesA(path.c_str());
+        CHECK((actual & flags) && !(actual & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL)));
+        const auto reply = request(3, entry("plain-attrs"), 0);
+        CHECK(get(reply, 4) == 64 && get(reply, 72) == 1 && get(reply, 76) == 1);
+        const Bytes file(reply.begin() + 4, reply.begin() + 72);
+        CHECK(get(request(1, file, 0), 4) == 1); // NF3REG
+    }
+    CHECK(SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+    request(12, entry("plain-attrs"), 0);
+    puts("PASS GETATTR/LOOKUP: read-only and hidden files without ARCHIVE are regular");
+}
+
+static bool competingMkdir;
+BOOL NfsTestCreateDirectory(const char *path, LPSECURITY_ATTRIBUTES attrs)
+{
+    if (!competingMkdir) return CreateDirectoryA(path, attrs);
+    // Another creator won. Its directory cannot prove our operation succeeded.
+    CHECK(CreateDirectoryA(path, attrs));
+    SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+static void checkMkdir()
+{
+    auto args = entry("new-dir");
+    for (int i = 0; i < 6; ++i) word(args, 0); // No attributes requested.
+    competingMkdir = true;
+    const auto denied = request(9, args, 13);
+    competingMkdir = false;
+    CHECK(denied.size() == 120 && get(denied, 4) == 1 && get(denied, 32) == 1);
+    CHECK(request(9, args, 17).size() == 120); // EXIST
+    request(13, entry("new-dir"), 0);
+
+    const auto created = request(9, args, 0);
+    CHECK(created.size() == 280 && get(created, 4) == 1 && get(created, 8) == 64);
+    CHECK(Bytes(created.begin() + 8, created.begin() + 76) == lookup("new-dir"));
+    CHECK(get(created, 76) == 1 && get(created, 80) == 2); // NF3DIR
+    CHECK(get(created, 164) == 1 && get(created, 192) == 1);
+    request(13, entry("new-dir"), 0);
+    puts("PASS MKDIR: competing creator, duplicate, success handle and directory WCC");
+}
+
+static DWORD hardLinkError;
+static bool unlinkSourceAfterLink;
+BOOL NfsTestCreateHardLink(const char *name, const char *source, LPSECURITY_ATTRIBUTES attrs)
+{
+    if (hardLinkError) {
+        SetLastError(hardLinkError);
+        return FALSE;
+    }
+    if (!CreateHardLinkA(name, source, attrs)) return FALSE;
+    if (unlinkSourceAfterLink) CHECK(DeleteFileA(source));
+    return TRUE;
+}
+
+static void checkHardLink()
+{
+    save(root + "\\link-source", "DATA", 4);
+    const auto source = lookup("link-source");
+    auto args = source;
+    const auto dest = entry("link-dest");
+    args.insert(args.end(), dest.begin(), dest.end());
+    const auto linked = request(15, args, 0);
+    const auto alias = lookup("link-dest");
+    CHECK(get64(request(1, source, 0), 56) == get64(request(1, alias, 0), 56));
+    const auto duplicate = request(15, args, 17);
+    CHECK(lookup("link-dest") == alias);
+    CHECK(linked.size() == 208 && get(linked, 4) == 1 && get(linked, 16) == 2);
+    CHECK(get(linked, 92) == 1 && get(linked, 120) == 1);
+    CHECK(duplicate.size() == 124 && get(duplicate, 4) == 0 &&
+          get(duplicate, 8) == 1 && get(duplicate, 36) == 1);
+    request(12, dest, 0);
+    for (const auto &failure : {std::pair<DWORD, unsigned>{ERROR_ACCESS_DENIED, 13},
+                                {ERROR_NOT_SAME_DEVICE, 18}, {ERROR_DISK_FULL, 28},
+                                {ERROR_TOO_MANY_LINKS, 31}, {ERROR_NOT_SUPPORTED, 10004}}) {
+        hardLinkError = failure.first;
+        CHECK(request(15, args, failure.second).size() == 124);
+    }
+    hardLinkError = ERROR_SUCCESS;
+    request(3, dest, 2);
+    // The operation succeeded even if the source name vanished before
+    // the server could read the optional post-operation attributes.
+    unlinkSourceAfterLink = true;
+    const auto unlinked = request(15, args, 0);
+    unlinkSourceAfterLink = false;
+    CHECK(unlinked.size() == 124 && get(unlinked, 4) == 0);
+    CHECK(contents(root + "\\link-dest") == "DATA");
+    request(1, source, 70);
+    request(12, dest, 0);
+    puts("PASS LINK: hard link identity, duplicate, Win32 errors and directory WCC");
 }
 
 static void checkRemovalTypes()
@@ -1725,6 +1824,9 @@ int main(int argc, char **argv)
     }
     puts("PASS CREATE: unavailable post-op identity in all modes and EXCLUSIVE replay");
     checkFsstat();
+    checkRegularFileType();
+    checkMkdir();
+    checkHardLink();
     checkRemovalTypes();
     checkReadRanges();
     checkMetadata();

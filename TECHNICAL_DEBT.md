@@ -111,6 +111,25 @@ the child, the same request must succeed. REMOVE also distinguishes a
 sharing or access denial from a file disappearing during deletion, with
 directory attributes before and after the operation.
 
+## NFSv3 file types and directory operations
+
+The [storage suite](tests/nfs_storage_test.cpp) checks that GETATTR and
+LOOKUP report regular files as `NF3REG` even when Windows sets only
+READONLY or HIDDEN. The [RPC suite](tests/rpc_tcp_node_test.js) uses a
+regular file as a parent over TCP and UDP and checks `NFS3ERR_NOTDIR`
+for LOOKUP, CREATE, MKDIR, SYMLINK, REMOVE, RMDIR, both sides of RENAME
+and LINK. A stale parent still returns `NFS3ERR_STALE`. A validated
+directory junction remains traversable even though its own type is a
+link. See [RFC 1813 §3.3.3](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.3).
+
+`checkMkdir` simulates a failed creation while another creator supplies
+the name. The reply must preserve the failure and only include directory
+cache consistency data. `checkHardLink` checks duplicate names, injected
+Windows errors, the shared file ID and a successful link whose source
+name disappears before optional attributes can be read. Both tests check
+the encoded reply layouts for [MKDIR](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.9)
+and [LINK](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.15).
+
 ## Covered since the WRITE mutation experiment
 
 The [Node suite](tests/rpc_tcp_node_test.js) checks a middle overwrite

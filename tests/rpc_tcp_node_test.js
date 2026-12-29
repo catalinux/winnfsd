@@ -182,7 +182,24 @@ async function checkVersions() {
 async function checkNfsReplies(root,file) {
  const where=Buffer.concat([opaque(root),opaque(Buffer.from('unused-fifo'))]);
  const fifo=Buffer.concat([where,words(7,0,0,0,0,0,0)]); // NF3FIFO, no attributes set
+ const name=opaque(Buffer.from('child'));
+ const badParent=Buffer.concat([opaque(file),name]);
+ const attrs=words(0,0,0,0,0,0);
  for (const send of [rpc,udpRpc]) {
+  // A live regular file is not a directory. Keep STALE for invalid handles.
+  const lookup=await send(nfsPort,100003,3,3,badParent);
+  assert.deepStrictEqual(lookup.subarray(0,12),words(20,1,1),'LOOKUP NOTDIR and parent attributes');
+  assert.equal(lookup.length,92);
+  for (const [proc,args,absent] of [
+   [8,Buffer.concat([badParent,words(0),attrs]),2], [9,Buffer.concat([badParent,attrs]),2],
+   [10,Buffer.concat([badParent,attrs,name]),2], [12,badParent,2], [13,badParent,2],
+   [14,Buffer.concat([badParent,where]),4], [14,Buffer.concat([where,badParent]),4],
+   [15,Buffer.concat([opaque(file),badParent]),3]
+  ]) {
+   const reply=await send(nfsPort,100003,3,proc,args);
+   assert.deepStrictEqual(reply,words(20,...Array(absent).fill(0)),'NOTDIR procedure '+proc);
+  }
+  await send(nfsPort,100003,3,9,badParent,4); // Still decode the missing attributes.
   const mknod=await send(nfsPort,100003,3,11,fifo);
   assert.deepStrictEqual(mknod,words(10004,0,0),'MKNOD NOTSUPP and empty directory WCC');
   await send(nfsPort,100003,3,11,fifo.subarray(0,-4),4);
@@ -199,7 +216,7 @@ async function checkNfsReplies(root,file) {
    assert(stat.readBigUInt64BE(108)<=stat.readBigUInt64BE(100),'available bytes exceed free bytes');
   }
  }
- console.log('PASS TCP/UDP MKNOD failure, READLINK on regular file and FSSTAT on file and directory');
+ console.log('PASS TCP/UDP NOTDIR for file parents, MKNOD failure, READLINK and FSSTAT');
 }
 
 async function staleDirectoryReplies(stale, rootHandle, fileHandle) {
