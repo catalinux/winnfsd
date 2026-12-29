@@ -13,8 +13,7 @@
 #include <limits.h>
 #include "tree.hh"
 
-#define FHSIZE 32
-#define NFS3_FHSIZE 64
+static constexpr size_t kHandleSize = sizeof(FILE_ITEM::handle);
 
 // The file table is process-local. Never let a slot from an older instance
 // resolve in this one, even if the same slot number is allocated again.
@@ -262,7 +261,7 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
     }
 
     if (opened) *opened = std::move(entry);
-	static thread_local unsigned char snapshot[NFS3_FHSIZE];
+	static thread_local unsigned char snapshot[kHandleSize];
 	memcpy(snapshot, node->data.handle, sizeof(snapshot));
 	return snapshot;
 }
@@ -275,7 +274,7 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         auto *node = GetItemByID(id);
-        if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0) return {};
+        if (!node || memcmp(handle, node->data.handle, kHandleSize) != 0) return {};
         path.clear();
         g_FileTree.GetNodeFullPath(node, path);
     }
@@ -293,7 +292,7 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
     // already hold a newer generation, which this call must leave untouched.
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     auto *node = GetItemByID(id);
-    if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0) return {};
+    if (!node || memcmp(handle, node->data.handle, kHandleSize) != 0) return {};
     if (!SameFileIdentity(node->data.identity, identity)) {
         if (g_FileTree.FindFileItemForPath(path.c_str()) == node) RemoveItem(path.c_str());
         return {};
@@ -313,7 +312,7 @@ bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle)
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         auto *node = GetItemByID(id);
-        if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0 ||
+        if (!node || memcmp(handle, node->data.handle, kHandleSize) != 0 ||
             !SameFileIdentity(node->data.identity, identity)) return false;
         g_FileTree.GetNodeFullPath(node, requested);
     }
@@ -336,12 +335,11 @@ tree_node_<FILE_ITEM>* CFileTable::AddItem(const char *path)
         id = static_cast<unsigned int>(m_items.size());
         m_items.push_back(nullptr);
     }
-    unsigned char *handle = new unsigned char[NFS3_FHSIZE]();
+    m_items[id] = g_FileTree.AddItem(path);
+    auto *handle = m_items[id]->data.handle;
     memcpy(handle, &id, sizeof(id));
     memcpy(handle + NFS_GENERATION_OFFSET, &generation, sizeof(generation));
     memcpy(handle + NFS_EPOCH_OFFSET, &epoch, sizeof(epoch));
-    g_FileTree.AddItem(path, handle);
-    m_items[id] = g_FileTree.FindFileItemForPath(path);
     return m_items[id];
 }
 
@@ -352,13 +350,11 @@ tree_node_<FILE_ITEM>* CFileTable::GetItemByID(unsigned int id)
 
 void CFileTable::InvalidateSubtree(tree_node_<FILE_ITEM>* node)
 {
-    if (node->data.handle) {
-        unsigned int id;
-        memcpy(&id, node->data.handle, sizeof(id));
-        if (GetItemByID(id) == node) {
-            m_items[id] = nullptr;
-            m_freeSlots.push_back(id);
-        }
+    unsigned int id;
+    memcpy(&id, node->data.handle, sizeof(id));
+    if (GetItemByID(id) == node) {
+        m_items[id] = nullptr;
+        m_freeSlots.push_back(id);
     }
     for (auto *child = node->first_child; child; child = child->next_sibling)
         InvalidateSubtree(child);
@@ -371,7 +367,7 @@ bool CFileTable::RemoveItem(const char *path)
     auto *node = g_FileTree.FindFileItemForPath(path);
     if (!node) return false;
     InvalidateSubtree(node);
-    g_FileTree.RemoveItem(path);
+    g_FileTree.RemoveItem(node);
     return true;
 }
 
@@ -530,7 +526,7 @@ NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle)
     NfsMetadata entry;
     auto *snapshot = g_FileTable.GetHandleByPath(path, nullptr, &entry);
     if (!snapshot) return {};
-    memcpy(handle, snapshot, NFS3_FHSIZE);
+    memcpy(handle, snapshot, kHandleSize);
     return entry;
 }
 

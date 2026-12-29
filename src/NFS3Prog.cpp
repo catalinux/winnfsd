@@ -2,6 +2,7 @@
 #include "NFSProg.h"
 #include "FileTable.h"
 #include "conv.h"
+static_assert(sizeof(FILE_ITEM::handle) == NFS3_FHSIZE, "File table and NFS handle sizes must match");
 #include <string.h>
 #include <io.h>
 #include <direct.h>
@@ -126,29 +127,15 @@ enum
     EXCLUSIVE = 2
 };
 
-opaque::opaque()
-{
-    length = 0;
-    contents = NULL;
-}
-
 opaque::opaque(uint32 len)
 {
-    contents = NULL;
     SetSize(len);
-}
-
-opaque::~opaque()
-{
-    delete[] contents;
 }
 
 void opaque::SetSize(uint32 len)
 {
-    delete[] contents;
+    contents = std::make_unique<unsigned char[]>(len);
     length = len;
-    contents = new unsigned char[length];
-    memset(contents, 0, length);
 }
 
 void opaque::SetActualLength(uint32 len)
@@ -177,13 +164,13 @@ void filename3::SetSize(uint32 len)
 {
     opaque::SetSize(len + 1);
     length = len;
-    name = (char *)contents;
+    name = reinterpret_cast<char *>(contents.get());
 }
 
 void filename3::Set(const char *str)
 {
-    SetSize(strlen(str));
-    strcpy_s(name, (strlen(str) + 1), str);
+    SetSize(static_cast<uint32>(strlen(str)));
+    strcpy_s(name, length + 1, str);
 }
 
 nfspath3::nfspath3() : opaque()
@@ -199,13 +186,13 @@ void nfspath3::SetSize(uint32 len)
 {
     opaque::SetSize(len + 1);
     length = len;
-    path = (char *)contents;
+    path = reinterpret_cast<char *>(contents.get());
 }
 
 void nfspath3::Set(char *str)
 {
-    SetSize(strlen(str));
-    strcpy_s(path, (strlen(str) + 1), str);
+    SetSize(static_cast<uint32>(strlen(str)));
+    strcpy_s(path, length + 1, str);
 }
 
 typedef nfsstat3(CNFS3Prog::*PPROC)(void);
@@ -484,10 +471,10 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
 
     PrintLog("SETATTR");
     bool validHandle = GetPath(path, &requestHandle);
-    const char* cStr = validHandle ? path.c_str() : NULL;
+    const char* cStr = path.c_str();
     Read(&new_attributes);
     Read(&guard);
-    stat = CheckFile(cStr);
+    stat = validHandle ? CheckFile(cStr) : NFS3ERR_STALE;
 #ifdef WINNFSD_RACE_TEST
     if (stat == NFS3_OK) NfsTestBeforeFileOpen(cStr, NFSPROC3_SETATTR);
 #endif
@@ -511,7 +498,7 @@ nfsstat3 CNFS3Prog::ProcedureSETATTR(void)
             std::unique_ptr<void, decltype(&CloseHandle)> closeFile(file, CloseHandle);
             BY_HANDLE_FILE_INFORMATION info;
             auto &before = obj_wcc.before.attributes;
-            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(file))) stat = NFS3ERR_STALE;
+            if (!IsExpectedOpenFile(requestHandle.contents.get(), reinterpret_cast<intptr_t>(file))) stat = NFS3ERR_STALE;
             else if (!QueryFileAttributes(file, info, before)) stat = NFS3ERR_IO;
             else {
                 obj_wcc.before.attributes_follow = true;
@@ -549,7 +536,7 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
         NfsTestBeforeFileOpen(path, NFSPROC3_LOOKUP);
 #endif
         // LookupNfsAttributes validates the opened child before caching its handle.
-        auto file = LookupNfsAttributes(path, object.contents);
+        auto file = LookupNfsAttributes(path, object.contents.get());
         if (!file) stat = NFS3ERR_IO;
         else {
             PrintLog(" %s ", path);
@@ -633,18 +620,18 @@ static nfsstat3 ReadNfsLink(const REPARSE_DATA_BUFFER *buffer, DWORD bytes, nfsp
 
 static nfsstat3 ReadLinkTarget(HANDLE file, const char *path, nfspath3 &data)
 {
-    alignas(REPARSE_DATA_BUFFER) unsigned char storage[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    auto storage = std::make_unique<unsigned char[]>(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
     DWORD bytes = 0;
 #ifdef WINNFSD_STORAGE_TEST
     extern BOOL NfsTestReadReparse(HANDLE, void *, DWORD, DWORD *);
-    const BOOL ok = NfsTestReadReparse(file, storage, sizeof(storage), &bytes);
+    const BOOL ok = NfsTestReadReparse(file, storage.get(), MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &bytes);
 #else
     const BOOL ok = DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0,
-                                    storage, sizeof(storage), &bytes, NULL);
+                                    storage.get(), MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &bytes, NULL);
 #endif
     const size_t header = FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer);
     if (!ok || bytes < header) return NFS3ERR_IO;
-    const auto *reparse = reinterpret_cast<const REPARSE_DATA_BUFFER *>(storage);
+    const auto *reparse = reinterpret_cast<const REPARSE_DATA_BUFFER *>(storage.get());
     if (reparse->ReparseDataLength != bytes - header) return NFS3ERR_IO;
     if (reparse->ReparseTag == IO_REPARSE_TAG_NFS) return ReadNfsLink(reparse, bytes, data);
 
@@ -675,7 +662,7 @@ nfsstat3 CNFS3Prog::ProcedureREADLINK(void)
     nfs_fh3 object;
     Read(&object);
     std::string path;
-    auto entry = OpenNfsAttributes(object.contents, path);
+    auto entry = OpenNfsAttributes(object.contents.get(), path);
     post_op_attr symlink_attributes = {};
     nfspath3 data;
     nfsstat3 stat = NFS3ERR_STALE;
@@ -716,11 +703,11 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
     Read(&offset);
     Read(&count);
     count = (std::min)(count, TransferLimit(*m_pParam));
-    auto file = OpenNfsRead(requestHandle.contents, path);
+    auto file = OpenNfsRead(requestHandle.contents.get(), path);
     stat = NFS3_OK;
     if (!file) {
         // Distinguish stale handles from access errors and validate link targets separately.
-        if (!OpenNfsAttributes(requestHandle.contents, path)) stat = NFS3ERR_STALE;
+        if (!OpenNfsAttributes(requestHandle.contents.get(), path)) stat = NFS3ERR_STALE;
         else stat = CheckFile(path.c_str());
     }
     if (stat == NFS3ERR_STALE) PrintLog(" File handle is invalid ");
@@ -733,7 +720,7 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
         if (target == INVALID_HANDLE_VALUE) stat = FileError(GetLastError());
         else {
             file.reset(target);
-            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(target)))
+            if (!IsExpectedOpenFile(requestHandle.contents.get(), reinterpret_cast<intptr_t>(target)))
                 stat = NFS3ERR_STALE;
         }
     }
@@ -744,7 +731,7 @@ nfsstat3 CNFS3Prog::ProcedureREAD(void)
         DWORD bytes = 0;
         // Read only the requested range. A host writer may lock the very next byte.
         if (!SetFilePointerEx(file.get(), position, NULL, FILE_BEGIN) ||
-            !ReadFile(file.get(), data.contents, count, &bytes, NULL)) {
+            !ReadFile(file.get(), data.contents.get(), count, &bytes, NULL)) {
             stat = NFS3ERR_IO;
         } else {
             count = bytes;
@@ -848,7 +835,7 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) stat = FileError(GetLastError());
         else {
-            if (!IsExpectedOpenFile(requestHandle.contents, reinterpret_cast<intptr_t>(file)))
+            if (!IsExpectedOpenFile(requestHandle.contents.get(), reinterpret_cast<intptr_t>(file)))
                 stat = NFS3ERR_STALE;
             else if (count) {
                 LARGE_INTEGER position;
@@ -856,7 +843,7 @@ nfsstat3 CNFS3Prog::ProcedureWRITE(void)
                 if (!SetFilePointerEx(file, position, NULL, FILE_BEGIN)) stat = FileError(GetLastError());
                 else {
                     DWORD completed = 0;
-                    stat = WriteAndFlush(file, data.contents, count, &completed);
+                    stat = WriteAndFlush(file, data.contents.get(), count, &completed);
                     if (stat == NFS3_OK) count = completed;
                 }
             }
@@ -1250,8 +1237,8 @@ nfsstat3 CNFS3Prog::ProcedureRENAME(void)
             m_pParam->retryDelay(delay);
             // Another request could have moved either parent during the wait.
             std::string path;
-            return OpenNfsAttributes(source.dir.contents, path) && path == dirFromName &&
-                   OpenNfsAttributes(target.dir.contents, path) && path == dirToName;
+            return OpenNfsAttributes(source.dir.contents.get(), path) && path == dirFromName &&
+                   OpenNfsAttributes(target.dir.contents.get(), path) && path == dirToName;
         };
         DWORD error = RenameDirectory(pathFrom, pathTo, wait);
         if (error != ERROR_SUCCESS) stat = FileError(error);
@@ -1540,7 +1527,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         const std::string child = JoinNfsPath(path, name);
         constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
         if (plus && remaining >= handleBytes) {
-            auto file = LookupNfsAttributes(child.c_str(), entry.object.handle.contents);
+            auto file = LookupNfsAttributes(child.c_str(), entry.object.handle.contents.get());
             if (file) {
                 entry.fileid = GetFileID(file.info);
                 entry.object.handle_follows = true;
@@ -1600,7 +1587,7 @@ nfsstat3 CNFS3Prog::ProcedureFSSTAT(void)
     nfs_fh3 object;
     Read(&object);
     std::string path;
-    auto entry = OpenNfsAttributes(object.contents, path);
+    auto entry = OpenNfsAttributes(object.contents.get(), path);
     post_op_attr obj_attributes = {};
     ULARGE_INTEGER available = {}, total = {}, freeBytes = {};
     nfsstat3 stat = NFS3ERR_STALE;
@@ -1848,6 +1835,7 @@ void CNFS3Prog::Read(diropargs3 *pDir)
 
 void CNFS3Prog::Read(opaque *pOpaque)
 {
+    if (!pOpaque) throw __LINE__;
     uint32 len, byte;
 
     Read(&len);
@@ -1859,9 +1847,10 @@ void CNFS3Prog::Read(opaque *pOpaque)
         (dynamic_cast<nfspath3 *>(pOpaque) && len > MAXPATHLEN)) {
         throw __LINE__;
     }
-    pOpaque->SetSize(len);
+    // A file handle is already allocated at its fixed wire length.
+    if (!dynamic_cast<nfs_fh3 *>(pOpaque)) pOpaque->SetSize(len);
 
-    if (m_pInStream->Read(pOpaque->contents, len) < len) {
+    if (m_pInStream->Read(pOpaque->contents.get(), len) < len) {
         throw __LINE__;
     }        
     if (dynamic_cast<nfs_fh3 *>(pOpaque)) {
@@ -1939,7 +1928,7 @@ void CNFS3Prog::Write(opaque *pOpaque)
     uint32 len, byte;
 
     Write(&pOpaque->length);
-    m_pOutStream->Write(pOpaque->contents, pOpaque->length);
+    m_pOutStream->Write(pOpaque->contents.get(), pOpaque->length);
     len = pOpaque->length & 3;
 
     if (len != 0) {
@@ -2005,8 +1994,8 @@ bool CNFS3Prog::GetPath(std::string &path, nfs_fh3 *handle)
     nfs_fh3 object;
 
     Read(&object);
-    if (handle) memcpy(handle->contents, object.contents, object.length);
-    bool valid = static_cast<bool>(OpenNfsAttributes(object.contents, path));
+    if (handle) memcpy(handle->contents.get(), object.contents.get(), object.length);
+    bool valid = static_cast<bool>(OpenNfsAttributes(object.contents.get(), path));
     if (valid) {
         PrintLog(" %s ", path.c_str());
     } else {
@@ -2030,7 +2019,7 @@ nfsstat3 CNFS3Prog::ReadParent(std::string &dirName, std::string &fullPath,
     std::string name(request.name.name, request.name.length);
     if (!ValidNfsComponent(name, GetACP())) throw __LINE__;
 
-    directory = OpenNfsAttributes(request.dir.contents, dirName);
+    directory = OpenNfsAttributes(request.dir.contents.get(), dirName);
     if (!directory) return NFS3ERR_STALE;
     // An unmatched shell glob reaches NFS as a literal name. After validating
     // the parent, report absence without ever passing a pattern to Win32.
@@ -2093,7 +2082,7 @@ bool CNFS3Prog::GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCh
 		PrintLog("no filehandle(path %s)", path);
 		return false;
 	}
-    auto err = memcpy_s(pObject->contents, NFS3_FHSIZE, handle, pObject->length);
+    auto err = memcpy_s(pObject->contents.get(), NFS3_FHSIZE, handle, pObject->length);
 	if (err != 0) {
 		PrintLog(" err %d ", err);
 		return false;
@@ -2156,7 +2145,7 @@ static nfsstat3 ReadFileAttributes(const char *path, const nfs_fh3 *expected,
         const auto status = FileError(GetLastError());
         return expected && status == NFS3ERR_NOENT ? NFS3ERR_STALE : status;
     }
-    if (expected && !IsExpectedOpenFile(expected->contents, reinterpret_cast<intptr_t>(file))) {
+    if (expected && !IsExpectedOpenFile(expected->contents.get(), reinterpret_cast<intptr_t>(file))) {
         CloseHandle(file);
         return NFS3ERR_STALE;
     }
@@ -2185,7 +2174,7 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
 nfsstat3 CNFS3Prog::RequestAttributes(const nfs_fh3 &object, fattr3 &attrs)
 {
     std::string path;
-    auto file = OpenNfsAttributes(object.contents, path);
+    auto file = OpenNfsAttributes(object.contents.get(), path);
     if (!file) return NFS3ERR_STALE;
     PrintLog(" %s ", path.c_str());
     FillOpenAttributes(file, attrs);

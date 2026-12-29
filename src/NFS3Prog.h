@@ -32,12 +32,12 @@ typedef uint64 writeverf3;
 class opaque
 {
     public:
-    uint32 length;
-    unsigned char *contents;
+    uint32 length = 0;
+    std::unique_ptr<unsigned char[]> contents;
 
-    opaque();
+    opaque() = default;
     opaque(uint32 len);
-    virtual ~opaque();
+    virtual ~opaque() = default;
     virtual void SetSize(uint32 len);
     virtual void SetActualLength(uint32 len);
 };

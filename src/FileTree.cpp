@@ -36,75 +36,40 @@ static size_t ChildOffset(const std::string &parent)
 	return parent.size() + (EndsInPathSeparator(parent) ? 0 : 1);
 }
 
-static void FreeNodeContents(tree_node_<FILE_ITEM>* node)
+static void UnindexSubtree(FileNode *node)
 {
-	childrenByName.erase(node);
-	for (tree_node_<FILE_ITEM>* child = node->first_child; child; child = child->next_sibling)
-		FreeNodeContents(child);
-	delete[] node->data.path;
-	delete[] node->data.handle;
+    childrenByName.erase(node);
+    for (auto *child = node->first_child; child; child = child->next_sibling)
+        UnindexSubtree(child);
 }
 
-
-FILE_ITEM CFileTree::AddItem(const char *absolutePath, unsigned char* handle)
+FileNode* CFileTree::AddItem(const char *absolutePath)
 {
-	FILE_ITEM item = {};
-	item.handle = handle;
+    FILE_ITEM item;
+    if (auto *parent = findParentNodeFromRootForPath(absolutePath)) {
+        const std::string path(absolutePath);
+        item.path = path.substr(PathSeparator(path) + 1);
+        auto child = filesTree.append_child(tree<FILE_ITEM>::iterator_base(parent), item);
+        childrenByName[parent].emplace(item.path, child.node);
+        return child.node;
+    }
 
-	// If the tree is empty just add the new path as node on the top level.
-	if (filesTree.empty()) {
-		item.path = new char[strlen(absolutePath) + 1];
-		strcpy_s(item.path, (strlen(absolutePath) + 1), absolutePath);
-		item.nPathLen = strlen(item.path);
-
-		filesTree.set_head(item);
-		topNode = filesTree.begin();
-	}
-	else {
-		// Check if the requested path belongs to an already registered parent node.
-		std::string sPath(absolutePath);
-		tree_node_<FILE_ITEM>* parentNode = findParentNodeFromRootForPath(absolutePath);
-		std::string splittedPath = sPath.substr(PathSeparator(sPath) + 1);
-		//printf("spl %s %s\n", splittedPath.c_str(), absolutePath);
-		item.path = new char[splittedPath.length() + 1];
-		strcpy_s(item.path, (splittedPath.length() + 1), splittedPath.c_str());
-		item.nPathLen = (unsigned int)splittedPath.length();
-		// If a parent was found use th parent.
-		if (parentNode) {
-			auto child = filesTree.append_child(tree<FILE_ITEM>::iterator_base(parentNode), item);
-			childrenByName[parentNode].emplace(splittedPath, child.node);
-		} else {
-			// Node wasn't found - most likely a new root - add it to the top level.
-			//printf("No parent node found for %s. Adding new sibbling.", absolutePath);
-			delete[] item.path;
-			item.path = new char[strlen(absolutePath) + 1];
-			strcpy_s(item.path, (strlen(absolutePath) + 1), absolutePath);
-			item.nPathLen = strlen(item.path);
-			
-			filesTree.insert(tree<FILE_ITEM>::iterator_base(topNode), item);
-			topNode = filesTree.begin();
-		}
-	}
-
-	DisplayTree(topNode.node, 0);
-
-	return item;
+    item.path = absolutePath;
+    if (filesTree.empty()) {
+        filesTree.set_head(item);
+        topNode = filesTree.begin();
+    } else {
+        topNode = filesTree.insert(topNode, item);
+    }
+    return topNode.node;
 }
 
-void CFileTree::RemoveItem(const char *absolutePath)
+void CFileTree::RemoveItem(FileNode *node)
 {
-	tree_node_<FILE_ITEM>* node = findNodeFromRootWithPath(absolutePath);
-	if (node != NULL) {
-		UnindexChild(node);
-		FreeNodeContents(node);
-		filesTree.erase(tree<FILE_ITEM>::iterator(node));
-		topNode = filesTree.empty() ? tree<FILE_ITEM>::iterator() : filesTree.begin();
-	}
-	else {
-		//printf("Do not find node for path : %s\n", absolutePath);
-	}
-
-	DisplayTree(topNode.node, 0);
+    UnindexChild(node);
+    UnindexSubtree(node);
+    filesTree.erase(tree<FILE_ITEM>::iterator(node));
+    topNode = filesTree.empty() ? tree<FILE_ITEM>::iterator() : filesTree.begin();
 }
 
 std::vector<FileNode*> CFileTree::RootsUnder(const std::string &parent)
@@ -121,29 +86,17 @@ void CFileTree::RenameItem(FileNode* node, const char *absolutePathTo)
 
 	if (parentNode != NULL && node != NULL) {
 		bool temporaryChild = !parentNode->first_child;
-		if (temporaryChild) {
-			FILE_ITEM emptyItem = {};
-			emptyItem.nPathLen = 0;
-			emptyItem.path = new char[1]();
-			filesTree.append_child(tree<FILE_ITEM>::iterator_base(parentNode), emptyItem);
-		}
+		if (temporaryChild)
+			filesTree.append_child(tree<FILE_ITEM>::iterator_base(parentNode), FILE_ITEM{});
 		tree<FILE_ITEM>::iterator firstChild = filesTree.begin(parentNode);
 		UnindexChild(node);
 		filesTree.move_after(firstChild, tree<FILE_ITEM>::iterator(node));
-		if (temporaryChild) {
-			delete[] firstChild->path;
-			filesTree.erase(firstChild);
-		}
+		if (temporaryChild) filesTree.erase(firstChild);
 
-		std::string sPath(absolutePathTo);
-		std::string splittedPath = sPath.substr(PathSeparator(sPath) + 1);
-		delete[] node->data.path;
-		node->data.path = new char[splittedPath.length() + 1];
-		strcpy_s(node->data.path, (splittedPath.length() + 1), splittedPath.c_str());
-		node->data.nPathLen = (unsigned int)splittedPath.length();
-		childrenByName[parentNode].emplace(splittedPath, node);
+		const std::string path(absolutePathTo);
+		node->data.path = path.substr(PathSeparator(path) + 1);
+		childrenByName[parentNode].emplace(node->data.path, node);
 	}
-	DisplayTree(topNode.node, 0);
 }
 
 tree_node_<FILE_ITEM>* CFileTree::FindFileItemForPath(const char *absolutePath)
@@ -210,27 +163,8 @@ void CFileTree::GetNodeFullPath(tree_node_<FILE_ITEM>* node, std::string &path)
 	tree_node_<FILE_ITEM>* parentNode = node->parent;
 	while (parentNode != NULL)
 	{
-		if (*parentNode->data.path && !EndsInPathSeparator(parentNode->data.path)) path.insert(0, "\\");
+		if (!parentNode->data.path.empty() && !EndsInPathSeparator(parentNode->data.path)) path.insert(0, "\\");
 		path.insert(0, parentNode->data.path);
 		parentNode = parentNode->parent;
-	}
-}
-
-void DisplayTree(tree_node_<FILE_ITEM>* node, int level)
-{
-	if (CFileTree::debug) {
-		printf("\n\n\n<<<<<<<<<<<<<<<<<<<<<DISPLAY tree \n\n\n");
-		tree<FILE_ITEM>::sibling_iterator  sib2 = filesTree.begin(node);
-		tree<FILE_ITEM>::sibling_iterator  end2 = filesTree.end(node);
-		while (sib2 != end2) {
-			for (int i = 0; i < level; i++) {
-				printf("  ");
-			}
-			if (tree<FILE_ITEM>::number_of_children(sib2) > 1) {
-				DisplayTree(sib2.node, (level + 1));
-			}
-			++sib2;
-		}
-		printf("\n\n\n<<<<<<<<<<<<<<<<<<<<<End tree \n\n\n");
 	}
 }

@@ -6,9 +6,8 @@
 class CFileTree
 {
 	public:
-		bool static const debug = false;
-		FILE_ITEM AddItem(const char *absolutePath, unsigned char *handle);
-		void RemoveItem(const char *absolutePath);
+		tree_node_<FILE_ITEM>* AddItem(const char *absolutePath);
+		void RemoveItem(tree_node_<FILE_ITEM>* node);
 		std::vector<tree_node_<FILE_ITEM>*> RootsUnder(const std::string &parent);
 		void RenameItem(tree_node_<FILE_ITEM>* node, const char *absolutePathTo);
 
@@ -21,6 +20,5 @@ class CFileTree
 		tree_node_<FILE_ITEM>* findNodeWithPathFromNode(const char *path, tree_node_<FILE_ITEM>* node);
 		tree_node_<FILE_ITEM>* findParentNodeFromRootForPath(const char *path);
 };
-extern void DisplayTree(tree_node_<FILE_ITEM>* node, int level);
 
 #endif

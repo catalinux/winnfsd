@@ -25,13 +25,11 @@ struct FileIdentityCheck
     bool changed;
 };
 
-typedef struct
-{
-    char *path;
-    unsigned int nPathLen;
-    unsigned char *handle;
-    FileIdentity identity;
-} FILE_ITEM;
+struct FILE_ITEM {
+    std::string path;
+    unsigned char handle[64] = {};
+    FileIdentity identity = {};
+};
 
 struct CloseNfsFile {
     void operator()(void *file) const;
