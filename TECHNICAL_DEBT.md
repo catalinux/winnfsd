@@ -173,6 +173,58 @@ Any optimization must preserve partial grants and reject a replacement
 object. The measurements describe individual RPCs. Application impact
 depends on the client's ACCESS frequency and permission cache.
 
+### Reusing the identity open
+
+The optimized handler asks for the predicted rights on the identity open.
+The file table stores an attribute hint, never a grant. Validated ACCESS
+requests refresh the hint even without an intervening LOOKUP. ACCESS recomputes
+the mask from the open object and checks the resolved name after sampling
+attributes. If the mask or name differs, it probes the path again and
+compares file IDs. A sharing conflict can still leave read and execute
+available. Separate instrumented builds counted one Windows open instead
+of two for full grants, and four attempts instead of six for the shared
+file. Both versions returned `0x21` for that file.
+
+Compared with `db69041`, the following measurements used the same Windows
+host and the same direct and TCP workloads as above. These runs predate
+the hint refresh for read-only transitions and used stable attributes.
+Times are medians of batch means in microseconds per call. The paired
+change is the median of the percentage changes within alternating A/B
+and B/A pairs.
+
+| Workload | Before | Optimized | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Direct, no bits | 72.7 | 76.8 | +1.8% | 3/10 |
+| Direct, read | 120.8 | 83.0 | −31.2% | 10/10 |
+| Direct, all file rights | 121.9 | 82.4 | −30.8% | 10/10 |
+| Direct, all directory rights | 112.1 | 69.8 | −32.1% | 10/10 |
+| Direct, shared file | 250.6 | 167.5 | −32.0% | 10/10 |
+| TCP, no bits | 141.2 | 137.4 | −1.7% | 3/6 |
+| TCP, read | 202.6 | 149.6 | −24.7% | 6/6 |
+| TCP, all file rights | 215.0 | 140.2 | −24.1% | 6/6 |
+| TCP, all directory rights | 182.7 | 133.3 | −23.3% | 6/6 |
+| TCP, shared file | 334.6 | 261.6 | −21.8% | 6/6 |
+| Linux, write allowed | 667 | 655 | −7.0% | 24/32 |
+| Linux, write denied by sharing | 775 | 690 | −10.4% | 27/32 |
+
+The empty mask still needs one open. Its direct median increased by
+4.1 µs and the TCP result went the other way. For Linux, comparing the
+two medians directly gives −1.9% and −11.0%. The paired column compares
+adjacent batches to limit the effect of changes in host load.
+
+The mounted client was Ubuntu 22.04.3, kernel 5.15.0-83-generic, in a
+two-vCPU VirtualBox VM using NAT. Both servers exported local NTFS files
+over NFSv3/TCP with separate ports and `nosharecache,nolock` mounts.
+After one warm-up pair, each round used a fresh non-root effective UID
+and 128 paths per case. The client primed paths with `stat` and checked
+the parent outside the timer. It timed `os.access(..., W_OK, effective_ids=True)`
+and verified every result. An immediate read-permission pass succeeded
+in both cases. Kernel `/proc/self/mountstats` deltas showed exactly 128
+ACCESS calls per write-check batch, no retransmissions or other RPCs,
+and zero RPCs for the repeat passes. Cached checks took roughly 1–2 µs.
+These results measure permission checks on warm paths. A workload served
+by the Linux permission cache sees little benefit.
+
 ## Startup, exports and removal
 
 The [integration runner](tests/run_integration.py) checks missing arguments,

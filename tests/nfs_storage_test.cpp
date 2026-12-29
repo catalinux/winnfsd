@@ -641,7 +641,7 @@ static void checkMetadata()
 {
     const auto path = root + "\\metadata";
     save(path, "DATA", 4);
-    const auto file = lookup("metadata");
+    auto file = lookup("metadata");
     HANDLE native = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 NULL, OPEN_EXISTING, 0, NULL);
     BY_HANDLE_FILE_INFORMATION info;
@@ -686,8 +686,34 @@ static void checkMetadata()
                                 nullptr, OPEN_EXISTING, 0, nullptr);
     CHECK(reader != INVALID_HANDLE_VALUE);
     CHECK(granted(file, 0x1d) == 1); // Sharing denies writes and deletion, not READ.
+    CHECK(granted(file, 0x3d) == 0x21);
+    CHECK(granted(file, 0x2d) == 0x21);
+    CHECK(granted(file, 0x0c) == 0);
     CHECK(CloseHandle(reader));
+    HANDLE exclusive = CreateFileA(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(exclusive != INVALID_HANDLE_VALUE);
+    CHECK(granted(file, 0x3d) == 0);
+    CHECK(CloseHandle(exclusive));
     CHECK(granted(file, 0x1d) == 0x1d);
+    // Observe the next open's prediction without a LOOKUP refreshing it.
+    auto checkHint = [&](bool readOnly) {
+        DWORD observed = INVALID_FILE_ATTRIBUTES;
+        NfsAccessProbe probe{
+            [&](DWORD hint) { observed = hint; return DWORD(0); },
+            [](NfsMetadata &) {}
+        };
+        std::string name;
+        CHECK(OpenNfsAttributes(file.data() + 4, name, &probe));
+        CHECK(observed != INVALID_FILE_ATTRIBUTES);
+        CHECK(bool(observed & FILE_ATTRIBUTE_READONLY) == readOnly);
+    };
+    CHECK(SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_READONLY));
+    CHECK(granted(file, 0x2d) == 0x21);
+    checkHint(true);
+    CHECK(SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CHECK(granted(file, 0x2d) == 0x2d);
+    checkHint(false);
+    CHECK(lookup("metadata") == file);
     puts("PASS ACCESS: object type, unknown bits, partial grant and recovery");
 
     // Resize after opening the file, with both mtimes in the same second.

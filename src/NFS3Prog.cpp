@@ -598,32 +598,52 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     return stat;
 }
 
-// Probe the validated object under the server's Windows identity. ACCESS is
-// advisory. Each later operation still opens the object with its own rights.
-static uint32 GrantedAccess(const NfsMetadata &entry, const std::string &path,
-                            uint32 requested, nfsstat3 &status)
+struct AccessPlan
 {
-    const DWORD flags = entry.info.dwFileAttributes;
+    struct Right { uint32 bits; DWORD access; };
+    Right rights[5] = {};
+    unsigned count = 0;
+    uint32 bits = 0;
+    DWORD mask = 0;
+};
+
+static AccessPlan PlanAccess(DWORD flags, uint32 requested)
+{
+    AccessPlan plan;
+    auto add = [&](uint32 bits, DWORD access) {
+        bits &= requested;
+        if (!bits) return;
+        plan.rights[plan.count++] = {bits, access};
+        plan.bits |= bits;
+        plan.mask |= access;
+    };
     if (flags & FILE_ATTRIBUTE_REPARSE_POINT) {
         // READLINK uses the metadata handle. Never probe the link target.
-        return requested & ACCESS3_READ;
-    }
-
-    struct Right { uint32 bits; DWORD access; };
-    const Right file[] = {
-        {ACCESS3_READ, GENERIC_READ},
-        {ACCESS3_MODIFY | ACCESS3_EXTEND, GENERIC_WRITE},
-        {ACCESS3_EXECUTE, FILE_EXECUTE},
+        plan.bits = requested & ACCESS3_READ;
+    } else if (flags & FILE_ATTRIBUTE_DIRECTORY) {
+        add(ACCESS3_READ, FILE_LIST_DIRECTORY);
+        add(ACCESS3_LOOKUP, FILE_TRAVERSE);
+        add(ACCESS3_MODIFY, FILE_ADD_FILE | FILE_DELETE_CHILD);
+        add(ACCESS3_EXTEND, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY);
+        add(ACCESS3_DELETE, FILE_DELETE_CHILD);
+    } else {
+        add(ACCESS3_READ, GENERIC_READ);
+        if (!(flags & FILE_ATTRIBUTE_READONLY)) add(ACCESS3_MODIFY | ACCESS3_EXTEND, GENERIC_WRITE);
+        add(ACCESS3_EXECUTE, FILE_EXECUTE);
         // RemoveEntry can clear the read-only attribute before deletion.
-        {ACCESS3_DELETE, DWORD(DELETE | ((flags & FILE_ATTRIBUTE_READONLY) ? FILE_WRITE_ATTRIBUTES : 0))}
-    };
-    const Right directory[] = {
-        {ACCESS3_READ, FILE_LIST_DIRECTORY},
-        {ACCESS3_LOOKUP, FILE_TRAVERSE},
-        {ACCESS3_MODIFY, FILE_ADD_FILE | FILE_DELETE_CHILD},
-        {ACCESS3_EXTEND, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY},
-        {ACCESS3_DELETE, FILE_DELETE_CHILD}
-    };
+        add(ACCESS3_DELETE, DELETE | ((flags & FILE_ATTRIBUTE_READONLY) ? FILE_WRITE_ATTRIBUTES : 0));
+    }
+    return plan;
+}
+
+// ACCESS is advisory. Each later operation still opens the object with its own rights.
+static uint32 GrantedAccess(const NfsMetadata &entry, const std::string &path,
+                            uint32 requested, const NfsAccessProbe &initial, nfsstat3 &status)
+{
+    const auto plan = PlanAccess(entry.info.dwFileAttributes, requested);
+    if (!plan.mask) return plan.bits;
+    const bool checked = initial.sameName && initial.attempted == plan.mask;
+    if (checked && initial.opened == plan.mask) return plan.bits;
     auto canOpen = [&](DWORD access) {
         if (status != NFS3_OK) return false;
         // ReOpenFile can reject directory handles. Keep the original open
@@ -649,27 +669,15 @@ static uint32 GrantedAccess(const NfsMetadata &entry, const std::string &path,
         }
         return true;
     };
-    auto grant = [&](const auto &rights) {
-        uint32 candidate = 0;
-        DWORD access = 0;
-        for (auto right : rights) {
-            if (!(requested & right.bits)) continue;
-            candidate |= requested & right.bits;
-            access |= right.access;
-        }
-        // A single reopen handles the common case of all rights granted.
-        if (!access || canOpen(access)) return candidate;
-        uint32 granted = 0;
-        for (auto right : rights) {
-            if ((candidate & right.bits) && right.access != access && canOpen(right.access))
-                granted |= candidate & right.bits;
-        }
-        return granted;
-    };
-    if (flags & FILE_ATTRIBUTE_DIRECTORY) return grant(directory);
-    if (flags & FILE_ATTRIBUTE_READONLY)
-        requested &= ~(ACCESS3_MODIFY | ACCESS3_EXTEND);
-    return grant(file);
+    if (!checked && canOpen(plan.mask)) return plan.bits;
+    uint32 granted = 0;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const auto right = plan.rights[i];
+        if ((checked && (initial.opened & right.access) == right.access) ||
+            (right.access != plan.mask && canOpen(right.access)))
+            granted |= right.bits;
+    }
+    return granted;
 }
 
 nfsstat3 CNFS3Prog::ProcedureACCESS(void)
@@ -682,12 +690,15 @@ nfsstat3 CNFS3Prog::ProcedureACCESS(void)
     Read(&object);
     Read(&access);
     std::string path;
-    auto entry = OpenNfsAttributes(object.contents.get(), path);
+    NfsAccessProbe probe{
+        [access](DWORD hint) { return PlanAccess(hint, access).mask; },
+        [&](NfsMetadata &file) { FillOpenAttributes(file, obj_attributes.attributes); }
+    };
+    auto entry = OpenNfsAttributes(object.contents.get(), path, &probe);
     nfsstat3 stat = HandleStatus(entry);
     if (entry) {
         PrintLog(" %s ", path.c_str());
-        FillOpenAttributes(entry, obj_attributes.attributes);
-        access = GrantedAccess(entry, path, access, stat);
+        access = GrantedAccess(entry, path, access, probe, stat);
         obj_attributes.attributes_follow = stat == NFS3_OK;
     }
 

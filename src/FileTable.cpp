@@ -55,7 +55,8 @@ bool ReadHandleIdentity(HANDLE handle, FileIdentity &item)
 }
 
 static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE_INFORMATION &info,
-                            CFileTable::OpenMode mode = CFileTable::OpenMode::Attributes, DWORD *openError = nullptr)
+                            CFileTable::OpenMode mode = CFileTable::OpenMode::Attributes, DWORD *openError = nullptr,
+                            NfsAccessProbe *probe = nullptr)
 {
 #ifdef WINNFSD_STORAGE_TEST
     extern DWORD NfsTestOpenError(const char *);
@@ -68,7 +69,27 @@ static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE
     const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | (read || link ? 0 : FILE_SHARE_DELETE);
     const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (read ? 0 : FILE_FLAG_BACKUP_SEMANTICS);
     const DWORD access = read ? GENERIC_READ : FILE_READ_ATTRIBUTES | (link ? FILE_READ_DATA : 0);
-    HANDLE handle = CreateFileA(path, access, share, NULL, OPEN_EXISTING, flags, NULL);
+    const DWORD extra = probe ? probe->attempted : 0;
+    HANDLE handle = CreateFileA(path, access | extra, share, NULL, OPEN_EXISTING, flags, NULL);
+    if (probe) probe->opened = extra;
+    if (handle == INVALID_HANDLE_VALUE && extra) {
+        const DWORD error = GetLastError();
+        // A shared reader often allows read/execute but not write/delete.
+        // Use that smaller open for identity too, if it succeeds.
+        if (error == ERROR_SHARING_VIOLATION && (extra & GENERIC_READ) &&
+            (extra & (GENERIC_WRITE | DELETE))) {
+            probe->opened = extra & (GENERIC_READ | FILE_EXECUTE);
+            handle = CreateFileA(path, access | probe->opened, share, NULL, OPEN_EXISTING, flags, NULL);
+        }
+        if (handle == INVALID_HANDLE_VALUE) {
+            // Retry unexpected errors on the validated object. A denied
+            // probe still allows metadata and individual rights checks.
+            if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)
+                probe->attempted = 0;
+            probe->opened = 0;
+            handle = CreateFileA(path, access, share, NULL, OPEN_EXISTING, flags, NULL);
+        }
+    }
     if (handle == INVALID_HANDLE_VALUE) {
         if (openError) *openError = GetLastError();
         return {};
@@ -181,7 +202,8 @@ static std::string ExportRootFor(const std::string &requested, RootSelection sel
     return root;
 }
 
-static bool IsOpenPathAllowed(HANDLE file, const std::string &requested, DWORD *failure = nullptr)
+static bool IsOpenPathAllowed(HANDLE file, const std::string &requested, DWORD *failure = nullptr,
+                              NfsAccessProbe *probe = nullptr)
 {
     const auto root = ExportRootFor(requested);
     if (root.empty()) return false;
@@ -191,6 +213,7 @@ static bool IsOpenPathAllowed(HANDLE file, const std::string &requested, DWORD *
         if (failure) *failure = error;
         return false;
     }
+    if (probe) probe->sameName = resolved == requested;
     return IsPathUnder(root, resolved);
 }
 
@@ -250,10 +273,11 @@ bool IsNfsPathAllowed(const char *path, bool allowMissing)
     return CheckNfsPath(path, allowMissing, error);
 }
 
-static bool IsEntryAllowed(HANDLE file, const std::string &path, DWORD attributes, DWORD &error)
+static bool IsEntryAllowed(HANDLE file, const std::string &path, DWORD attributes, DWORD &error,
+                           NfsAccessProbe *probe = nullptr)
 {
     // The metadata handle names the link itself. Also check its target.
-    return IsOpenPathAllowed(file, path, &error) &&
+    return IsOpenPathAllowed(file, path, &error, probe) &&
         (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT) || CheckNfsPath(path.c_str(), false, error));
 }
 
@@ -303,6 +327,7 @@ unsigned char *CFileTable::FindOrAdd(const char *path, FileIdentityCheck *check,
         if (added) *added = true;
     }
 
+    node->data.attributesHint = entry.info.dwFileAttributes;
     if (opened) *opened = std::move(entry);
 	static thread_local unsigned char snapshot[kHandleSize];
 	memcpy(snapshot, node->data.handle, sizeof(snapshot));
@@ -386,15 +411,18 @@ void CFileTable::SweepMissing()
     }
 }
 
-NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode)
+NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode,
+                                     NfsAccessProbe *probe)
 {
     if (!handle) return {};
     unsigned int id;
     memcpy(&id, handle, sizeof(id));
+    DWORD hint = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         auto *node = GetItemByID(id);
         if (!node || memcmp(handle, node->data.handle, kHandleSize) != 0) return {};
+        hint = node->data.attributesHint;
         path.clear();
         g_FileTree.GetNodeFullPath(node, path);
     }
@@ -405,13 +433,17 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
     if (mode == OpenMode::Read) NfsTestBeforeFileOpen(path.c_str(), 6);
     if (mode == OpenMode::LinkSource) NfsTestBeforeFileOpen(path.c_str(), 15);
 #endif
-    entry.file = OpenIdentity(path.c_str(), identity, entry.info, mode, &entry.error);
+    if (probe) probe->attempted = probe->desired(hint);
+    entry.file = OpenIdentity(path.c_str(), identity, entry.info, mode, &entry.error, probe);
     if (!entry) {
         if (MissingName(entry.error)) RetireMissing(handle, path);
         return entry;
     }
+    // Sample before resolving the name so a rename during the sample forces
+    // ACCESS to recheck the original path. No attributes escape on failure.
+    if (probe) probe->sample(entry);
     const bool allowed = mode == OpenMode::InternalPath ||
-        IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes, entry.error);
+        IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes, entry.error, probe);
     // Never carry a raw tree node across a blocking open. A retired slot may
     // already hold a newer generation, which this call must leave untouched.
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -426,6 +458,9 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
         failed.error = entry.error;
         return failed;
     }
+    // A long-lived handle may see read-only changes without another LOOKUP.
+    if (probe && node->data.attributesHint != entry.info.dwFileAttributes)
+        node->data.attributesHint = entry.info.dwFileAttributes;
     return entry;
 }
 
@@ -640,9 +675,9 @@ bool GetFilePath(unsigned char *handle, std::string &filePath)
     return static_cast<bool>(g_FileTable.OpenByHandle(handle, filePath, CFileTable::OpenMode::InternalPath));
 }
 
-NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path)
+NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path, NfsAccessProbe *probe)
 {
-    return g_FileTable.OpenByHandle(handle, path, CFileTable::OpenMode::Attributes);
+    return g_FileTable.OpenByHandle(handle, path, CFileTable::OpenMode::Attributes, probe);
 }
 
 NfsMetadata OpenNfsLinkSource(unsigned char *handle, std::string &path)

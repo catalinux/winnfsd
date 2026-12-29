@@ -29,6 +29,7 @@ struct FILE_ITEM {
     std::string path;
     unsigned char handle[64] = {};
     FileIdentity identity = {};
+    DWORD attributesHint = 0; // Only predicts the desired access for the next open.
 };
 
 struct CloseNfsFile {
@@ -48,12 +49,23 @@ struct NfsMetadata {
     }
 };
 
+// ACCESS can request rights on the identity open. Only reuse that result
+// when the actual rights match and the name still matches after sampling.
+struct NfsAccessProbe {
+    std::function<DWORD(DWORD)> desired;
+    std::function<void(NfsMetadata &)> sample;
+    DWORD attempted = 0;
+    DWORD opened = 0;
+    bool sameName = false;
+};
+
 class CFileTable
 {
     public:
     unsigned char *GetHandleByPath(const char *path, FileIdentityCheck *check = nullptr, NfsMetadata *opened = nullptr);
     enum class OpenMode { InternalPath, Attributes, Read, LinkSource };
-    NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode);
+    NfsMetadata OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode,
+                             NfsAccessProbe *probe = nullptr);
     bool MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle, DWORD *error);
     bool RemoveItem(const char *path);
     unsigned char *Mount(const char *path);
@@ -95,7 +107,7 @@ bool ReadHandleIdentity(void *handle, FileIdentity &identity);
 extern unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check = nullptr);
 unsigned char *GetMountHandle(const char *path);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
-NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path);
+NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path, NfsAccessProbe *probe = nullptr);
 NfsMetadata OpenNfsLinkSource(unsigned char *handle, std::string &path);
 NfsFile OpenNfsRead(unsigned char *handle, std::string &path);
 NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle);
