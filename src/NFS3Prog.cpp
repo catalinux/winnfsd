@@ -227,15 +227,32 @@ void CNFS3Prog::SetUserID(unsigned int nUID, unsigned int nGID)
 
 int CNFS3Prog::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
-    // A rename may yield while waiting to retry. Keep its stream pointers
-    // and result separate from the next request and the directory cache.
-    if (pParam->nProc == NFSPROC3_RENAME && pParam->retryDelay) {
-        CNFS3Prog request;
-        request.SetUserID(m_nUID, m_nGID);
-        request.SetLogOn(m_bLogOn);
-        return request.ProcessRequest(pInStream, pOutStream, pParam);
+    const unsigned proc = pParam->nProc;
+    if (proc == NFSPROC3_READDIR || proc == NFSPROC3_READDIRPLUS) {
+        std::lock_guard<std::mutex> listing(m_listing);
+        std::shared_lock<std::shared_timed_mutex> names(NfsNamespaceMutex());
+        return ProcessRequest(pInStream, pOutStream, pParam);
     }
-    return ProcessRequest(pInStream, pOutStream, pParam);
+
+    // Every overlapping call owns its stream pointers, arguments and result.
+    CNFS3Prog request;
+    request.SetUserID(m_nUID, m_nGID);
+    request.SetLogOn(m_bLogOn);
+    if (proc == NFSPROC3_SETATTR || (proc >= NFSPROC3_CREATE && proc <= NFSPROC3_LINK)) {
+        std::unique_lock<std::shared_timed_mutex> names(NfsNamespaceMutex());
+        if (proc != NFSPROC3_RENAME) return request.ProcessRequest(pInStream, pOutStream, pParam);
+
+        ProcessParam rename = *pParam;
+        rename.retryDelay = [&](unsigned delay) {
+            names.unlock();
+            if (pParam->retryDelay) pParam->retryDelay(delay);
+            else Sleep(delay);
+            names.lock();
+        };
+        return request.ProcessRequest(pInStream, pOutStream, &rename);
+    }
+    std::shared_lock<std::shared_timed_mutex> names(NfsNamespaceMutex());
+    return request.ProcessRequest(pInStream, pOutStream, pParam);
 }
 
 int CNFS3Prog::ProcessRequest(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
@@ -1236,10 +1253,6 @@ nfsstat3 CNFS3Prog::ProcedureRENAME(void)
     
     if (stat == NFS3_OK) {
         auto wait = [&](unsigned delay) {
-            if (!m_pParam->retryDelay) {
-                Sleep(delay);
-                return true;
-            }
             m_pParam->retryDelay(delay);
             // Another request could have moved either parent during the wait.
             std::string path;
@@ -1318,7 +1331,42 @@ static cookieverf3 DirectoryVerifier(const fattr3 &attrs)
 
 static constexpr count3 kDirectoryReplyBytes = 8192;
 static constexpr cookie3 kDirectoryWindowEntries = 1024;
-static constexpr size_t kDirectoryWindowLimit = 8;
+static constexpr size_t kDirectorySearchLimit = 8;
+static constexpr size_t kDirectoryCacheBytes = 2 * 1024 * 1024;
+static constexpr size_t kDirectoryWindowLimit = 64;
+
+// Each file ID can require another round trip to a network share. Yield a
+// partial page between batches instead of holding the listing lock for seconds.
+static constexpr size_t kDirectoryBatch = 16;
+static constexpr ULONGLONG kDirectoryMetadataMs = 250;
+#ifdef WINNFSD_STORAGE_TEST
+extern ULONGLONG NfsTestDirectoryTicks();
+static const auto DirectoryTicks = NfsTestDirectoryTicks;
+#else
+static const auto DirectoryTicks = GetTickCount64;
+#endif
+
+// An exhausted search is cheap to close but its names may cost a long prefix
+// scan to recover. Budget open searches separately from replayable names.
+void CNFS3Prog::TrimDirectoryCache()
+{
+    size_t searches = 0, bytes = 0, windows = 0;
+    for (auto it = m_directoryWindows.begin(); it != m_directoryWindows.end(); ) {
+        if (it->search && ++searches > kDirectorySearchLimit) it->search.reset();
+        // A first window without a continuation is cheap to reconstruct.
+        // Don't let a stream of short listings evict expensive late cookies.
+        if (windows >= kDirectorySearchLimit && !it->start && !it->search) {
+            it = m_directoryWindows.erase(it);
+            continue;
+        }
+        bytes += it->cacheBytes;
+        if (++windows > kDirectoryWindowLimit || bytes > kDirectoryCacheBytes) {
+            m_directoryWindows.erase(it, m_directoryWindows.end());
+            break;
+        }
+        ++it;
+    }
+}
 
 nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, DirectoryWindow *previous)
 {
@@ -1327,10 +1375,11 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, DirectoryWind
 #endif
     cookie3 index = 0;
     if (previous && previous->search) {
-        // The last FindNextFile already read the first entry of this window.
+        // Resume at the nearest retained lookahead, including for a jump
+        // across more than one window.
         search = std::move(previous->search);
         next = previous->next;
-        index = start;
+        index = previous->start + previous->names.size();
     } else {
         // Restart, random cookie or evicted predecessor: reconstruct the position.
         HANDLE first = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &next);
@@ -1350,6 +1399,8 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, DirectoryWind
         }
     }
     eof = !search;
+    cacheBytes = sizeof(*this) + names.capacity() * sizeof(std::string);
+    for (const auto &name : names) cacheBytes += name.capacity() + 1;
     return index < start ? NFS3ERR_BAD_COOKIE : NFS3_OK;
 }
 
@@ -1413,7 +1464,8 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
             if (!sameVersion(*it)) continue;
             if (it->eof && cookie > it->start + it->names.size()) return failure(NFS3ERR_BAD_COOKIE);
             if (it->start == start) cached = it;
-            if (it->start + kDirectoryWindowEntries == start) previous = &*it;
+            if (it->search && it->start < start && (!previous || previous->start < it->start))
+                previous = &*it;
         }
     }
     DirectoryWindow loaded = {id, verifier, start, {}, false};
@@ -1436,7 +1488,10 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     // Leave room for progress before reserving space for optional directory attributes.
     const bool includeDirectoryAttributes = remaining >= fattrBytes + firstEntryBytes;
     if (includeDirectoryAttributes) remaining -= fattrBytes;
+    const auto metadataStart = DirectoryTicks();
     while (index < window.names.size()) {
+        if (!entries.empty() && entries.size() % kDirectoryBatch == 0 &&
+            DirectoryTicks() - metadataStart >= kDirectoryMetadataMs) break;
         const auto &name = window.names[index];
         const count3 entryBytes = encodedEntrySize(name);
         const count3 required = entryBytes + plusFlags;
@@ -1487,7 +1542,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         // A fresh listing must observe the directory again, even if its reported times match.
         if (restart) m_directoryWindows.remove_if([id](const DirectoryWindow &old) { return old.directory == id; });
         m_directoryWindows.push_front(std::move(loaded));
-        if (m_directoryWindows.size() > kDirectoryWindowLimit) m_directoryWindows.pop_back();
+        TrimDirectoryCache();
     } else {
         m_directoryWindows.splice(m_directoryWindows.begin(), m_directoryWindows, cached);
     }
@@ -1792,7 +1847,7 @@ void CNFS3Prog::Read(opaque *pOpaque)
     }        
     if (dynamic_cast<nfs_fh3 *>(pOpaque)) {
         for (unsigned int i = sizeof(unsigned int); i < len; ++i)
-            if ((i < NFS_EPOCH_OFFSET || i >= NFS_EPOCH_OFFSET + sizeof(uint64_t)) &&
+            if ((i < NFS_GENERATION_OFFSET || i >= NFS_EPOCH_OFFSET + sizeof(uint64_t)) &&
                 pOpaque->contents[i] != 0) throw __LINE__;
     }
 

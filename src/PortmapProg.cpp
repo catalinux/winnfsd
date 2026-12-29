@@ -45,11 +45,13 @@ CPortmapProg::~CPortmapProg()
 
 void CPortmapProg::Set(unsigned long nProg, unsigned long nPort)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_nPortTable[nProg - MIN_PROG_NUM] = nPort;  //set port for program
 }
 
 int CPortmapProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
     static PPROC pf[] = {
         &CPortmapProg::ProcedureNULL, &CPortmapProg::ProcedureSET, &CPortmapProg::ProcedureUNSET,
         &CPortmapProg::ProcedureGETPORT, &CPortmapProg::ProcedureDUMP, &CPortmapProg::ProcedureCALLIT

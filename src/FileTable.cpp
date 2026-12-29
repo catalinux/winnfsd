@@ -307,12 +307,23 @@ bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle)
 tree_node_<FILE_ITEM>* CFileTable::AddItem(const char *path)
 {
     const uint64_t epoch = NfsServerEpoch();
-    if (!epoch || m_items.size() >= UINT_MAX) return NULL;
-    unsigned int id = static_cast<unsigned int>(m_items.size());
+    if (!epoch) return NULL;
+    unsigned int id;
+    uint64_t generation = 0;
+    if (!m_freeSlots.empty()) {
+        if (!m_nextGeneration) return NULL; // Never wrap back to a previously issued handle.
+        id = m_freeSlots.back();
+        m_freeSlots.pop_back();
+        generation = m_nextGeneration++;
+    } else {
+        if (m_items.size() >= UINT_MAX) return NULL;
+        id = static_cast<unsigned int>(m_items.size());
+        m_items.push_back(nullptr);
+    }
     unsigned char *handle = new unsigned char[NFS3_FHSIZE]();
     memcpy(handle, &id, sizeof(id));
+    memcpy(handle + NFS_GENERATION_OFFSET, &generation, sizeof(generation));
     memcpy(handle + NFS_EPOCH_OFFSET, &epoch, sizeof(epoch));
-    m_items.push_back(NULL);
     g_FileTree.AddItem(path, handle);
     m_items[id] = g_FileTree.FindFileItemForPath(path);
     return m_items[id];
@@ -328,7 +339,10 @@ void CFileTable::InvalidateSubtree(tree_node_<FILE_ITEM>* node)
     if (node->data.handle) {
         unsigned int id;
         memcpy(&id, node->data.handle, sizeof(id));
-        if (GetItemByID(id) == node) m_items[id] = NULL;
+        if (GetItemByID(id) == node) {
+            m_items[id] = nullptr;
+            m_freeSlots.push_back(id);
+        }
     }
     for (auto *child = node->first_child; child; child = child->next_sibling)
         InvalidateSubtree(child);
@@ -464,8 +478,16 @@ unsigned char *GetFileHandle(const char *path, FileIdentityCheck *check)
     return g_FileTable.GetHandleByPath(path, check);
 }
 
+std::shared_timed_mutex &NfsNamespaceMutex()
+{
+    static std::shared_timed_mutex names;
+    return names;
+}
+
 unsigned char *GetMountHandle(const char *path)
 {
+    // Never install a mount between a filesystem rename and its tree update.
+    std::shared_lock<std::shared_timed_mutex> names(NfsNamespaceMutex());
     return g_FileTable.Mount(path);
 }
 

@@ -1,15 +1,43 @@
 # Technical debt
 
-All seven items from this review have regression coverage. No items from
-the review remain open.
+## RPC concurrency and handle lifetime
+
+[`checkIndependentRpc`](tests/nfs_storage_test.cpp) pauses WRITE after
+the seek. Portmapper NULL, a mount handle lookup and a separate GETATTR
+must finish before the writer resumes. The registry protects program
+lifetime during dispatch. MOUNT and NFS share a namespace lock so a mount
+cannot observe a rename halfway through its file table update.
+Namespace changes and guarded SETATTR remain exclusive. Directory listings
+share a cursor lock, and RENAME releases the namespace lock during retries
+and rechecks both parents on return.
+
+The [file table test](tests/file_table_test.cpp) retires and reacquires the
+same live file 2,000 times in one slot. Each reuse changes the generation
+in bytes 16–23 of the handle. The server epoch stays in bytes 24–31.
+Both fields fit the 32-byte MOUNT v1 handle. The storage suite also checks
+that GETATTR rejects the previous generation after REMOVE and CREATE.
 
 ## Directory pagination
 
 In the [native storage suite](tests/nfs_storage_test.cpp),
-`checkDirectoryWindows` saves a READDIR cursor beyond entry 1,024 and
-lists eight other directories to evict the cached windows. Resuming must
-trigger a new scan. Both the resume and a retry from the same cursor must
-reproduce the uninterrupted listing's names, cookies and EOF.
+`checkDirectoryWindows` saves a READDIR cursor beyond entry 2,048 and
+lists eight small sibling directories. READDIR and READDIRPLUS must resume
+with the same names, cookies and EOF without another scan. A fresh handler
+reconstructs the prefix once and reuses it on retry. A jump from the first
+window to the third continues at entry 1,024.
+
+On slow storage each file ID can cost a network round trip. Both procedures
+check the elapsed metadata time every 16 entries and return a partial
+page once it reaches 250 ms. This is a soft budget. An individual Windows
+call can take longer. The native test advances a simulated clock and checks
+the complete sequence of names, cookies and EOF across shortened pages.
+
+The cache retains at most eight open searches and 64 windows of up to
+1,024 names, with an estimated 2 MiB budget for windows and names.
+A cold cookie with no retained window or earlier search still requires
+walking the prefix. In five paired local runs against `f2bacb7`, four
+resumes at cookie 8,800 in a 9,000-file directory, each after listing
+eight siblings, went from 36,008 extra native entries scanned to zero.
 
 `checkCp932Pagination` tests READDIRPLUS with three-, four- and five-byte
 names ending in the CP932 character whose last byte is `0x5c`. A `dircount`

@@ -33,7 +33,7 @@ call :run file_table_test "%files%"
 call :run mount_policy_test "src\MountProg.cpp %rpc%"
 :race
 call :run nfs_setattr_race_test "/DWINNFSD_RACE_TEST %nfs%"
-call :run nfs_storage_test "/DWINNFSD_STORAGE_TEST /DWINNFSD_RPC_TEST %nfs% src\RPCServer.cpp src\Socket.cpp"
+call :run nfs_storage_test "/DWINNFSD_STORAGE_TEST /DWINNFSD_RPC_TEST %nfs% src\RPCServer.cpp src\Socket.cpp src\NFSProg.cpp src\PortmapProg.cpp"
 call :run socket_callback_test "/DWINNFSD_RACE_TEST src\Socket.cpp src\SocketStream.cpp src\ServerSocket.cpp"
 
 echo.
@@ -63,7 +63,8 @@ rem Relink the same storage test with Japanese ANSI encoding for this process on
 echo [RUN] %1 --cp932
 link /nologo /manifest:embed /manifestinput:tests\cp932.manifest /out:"%out%\cp932.exe" ^
     "%out%\nfs_storage_test.obj" "%out%\NFS3Prog.obj" "%out%\FileTable.obj" "%out%\FileTree.obj" ^
-    "%out%\conv.obj" "%out%\RPCProg.obj" "%out%\SocketStream.obj" "%out%\RPCServer.obj" "%out%\Socket.obj" %libs%
+    "%out%\conv.obj" "%out%\RPCProg.obj" "%out%\SocketStream.obj" "%out%\RPCServer.obj" "%out%\Socket.obj" ^
+    "%out%\NFSProg.obj" "%out%\PortmapProg.obj" %libs%
 if not "%errorlevel%"=="0" goto failed
 call :execute cp932 --cp932
 if not "%errorlevel%"=="0" goto failed

@@ -28,7 +28,7 @@ struct ProcessParam
     unsigned int nVersion;
     unsigned int nProc;
     char *pRemoteAddr;
-    // Only handlers with request-local state may yield the dispatch lock.
+    // NFS RENAME releases the namespace lock while waiting to retry.
     std::function<void(unsigned)> retryDelay;
     bool datagram = false;
     // Returned by the program only for PRC_PROG_MISMATCH.

@@ -4,6 +4,7 @@
 #include "RPCProg.h"
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -303,11 +304,14 @@ class CNFS3Prog : public CRPCProg
         // Keep one lookahead entry with the search that produced it.
         std::unique_ptr<void, decltype(&FindClose)> search{nullptr, FindClose};
         WIN32_FIND_DATAA next = {};
+        size_t cacheBytes = 0;
 
         nfsstat3 Load(const std::string &path, DirectoryWindow *previous);
     };
-    // RPC dispatch serializes cursor transfers. Eviction closes abandoned searches.
+    // Only listings share cursors.
+    std::mutex m_listing;
     std::list<DirectoryWindow> m_directoryWindows;
+    void TrimDirectoryCache();
 
     bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
     nfsstat3 ReadParent(std::string &dirName, std::string &fullPath,

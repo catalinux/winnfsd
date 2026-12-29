@@ -6,6 +6,7 @@
 #include "RPCProg.h"
 #include <windows.h>
 #include <mutex>
+#include <shared_mutex>
 
 #define PROG_NUM 10
 
@@ -20,7 +21,8 @@ class CRPCServer : public ISocketListener
 
     protected:
     CRPCProg *m_pProgTable[PROG_NUM];
-    std::mutex m_dispatch;
+    // A registration and its logging configuration stay valid for all in-flight calls.
+    std::shared_timed_mutex m_programs;
 
     int Process(int nType, IInputStream *pInStream, IOutputStream *pOutStream, char *pRemoteAddr);
 };

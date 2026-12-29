@@ -8,6 +8,7 @@
 #include "tree.hh"
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdint.h>
 #include <windows.h>
 
@@ -57,17 +58,22 @@ class CFileTable
     void RenameFile(const char *pathFrom, const char *pathTo, const FileIdentity &source);
 
     private:
-    // The slot index belongs to the opaque handle, not the NFS fileid. Deleted slots must never be reused.
+    // The table grows with peak live handles. Reusing an index requires a fresh generation.
     std::vector<tree_node_<FILE_ITEM>*> m_items;
+    std::vector<unsigned int> m_freeSlots;
+    uint64_t m_nextGeneration = 1;
     std::recursive_mutex m_mutex;
     tree_node_<FILE_ITEM>* AddItem(const char *path);
     tree_node_<FILE_ITEM>* GetItemByID(unsigned int id);
     void InvalidateSubtree(tree_node_<FILE_ITEM>* node);
 };
 
-// Preserve the legacy slot and reserved bytes in the first 32 bytes.
+// Both the 32-byte MOUNT v1 and 64-byte NFSv3 handles carry the complete identity.
+constexpr unsigned int NFS_GENERATION_OFFSET = 16;
 constexpr unsigned int NFS_EPOCH_OFFSET = 24;
 uint64_t NfsServerEpoch();
+// MOUNT and NFS share one path tree. Lock the namespace before the table.
+std::shared_timed_mutex &NfsNamespaceMutex();
 std::string JoinNfsPath(const std::string &directory, const std::string &child);
 extern bool FileExists(const char *path);
 bool ResolveFileName(std::string &path);

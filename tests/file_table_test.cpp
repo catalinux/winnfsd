@@ -110,6 +110,20 @@ int main() {
     CloseHandle(file);
     if (GetFilePath(newHandle, path) || !copyHandle(original.c_str(), oldHandle) ||
         !memcmp(oldHandle, newHandle, 64)) return 17;
+    // Keep the host file alive while repeatedly retiring its table entry.
+    // The slot should be recycled immediately, with every prior handle stale.
+    unsigned char firstGeneration[64];
+    memcpy(firstGeneration, oldHandle, sizeof(oldHandle));
+    for (unsigned i = 0; i < 2000; ++i) {
+        RemovePathFromFileTable(&original[0]);
+        if (!copyHandle(original.c_str(), newHandle) ||
+            memcmp(oldHandle, newHandle, sizeof(unsigned)) ||
+            !memcmp(oldHandle, newHandle, 32) ||
+            GetFilePath(firstGeneration, path) || GetFilePath(oldHandle, path) ||
+            !GetFilePath(newHandle, path) || path != original) return 36;
+        memcpy(oldHandle, newHandle, sizeof(oldHandle));
+    }
+    puts("PASS 2000 handle generations in one slot, old handles remain stale");
     DeleteFileA(original.c_str());
     DeleteFileA(moved.c_str());
 

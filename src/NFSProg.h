@@ -7,15 +7,12 @@
 class CNFSProg : public CRPCProg
 {
     public:
-    CNFSProg();
-    ~CNFSProg();
     void SetUserID(unsigned int nUID, unsigned int nGID);
     int Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam);
     void SetLogOn(bool bLogOn);
 
     private:
-    unsigned int m_nUID, m_nGID;
-    CNFS3Prog *m_pNFS3Prog;
+    CNFS3Prog m_nfs3;
 };
 
 #endif

@@ -2,6 +2,7 @@
 #define _PORTMAPPROG_H_
 
 #include "RPCProg.h"
+#include <mutex>
 
 #define PORT_NUM 10
 
@@ -35,6 +36,7 @@ class CPortmapProg : public CRPCProg
     void ProcedureCALLIT(void);
 
     private:
+    std::mutex m_mutex;
     ProcessParam *m_pParam;
     int m_nResult;
 

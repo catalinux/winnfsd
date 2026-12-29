@@ -16,6 +16,8 @@
 #include <winioctl.h>
 #ifdef WINNFSD_RPC_TEST
 #include "../src/RPCServer.h"
+#include "../src/NFSProg.h"
+#include "../src/PortmapProg.h"
 #endif
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -28,6 +30,14 @@ static std::string root;
 static Bytes directory;
 static unsigned flushes;
 static unsigned directoryScans;
+static bool slowDirectory;
+ULONGLONG NfsTestDirectoryTicks()
+{
+    if (!slowDirectory) return GetTickCount64();
+    static ULONGLONG ticks;
+    return ticks += 300;
+}
+
 static thread_local unsigned pathResolutions;
 
 void NfsTestResolveOpenPath()
@@ -188,14 +198,14 @@ static Bytes handle(const std::string &path)
     return b;
 }
 
-static Bytes request(unsigned procedure, const Bytes &args, unsigned expected)
+static Bytes request(unsigned procedure, const Bytes &args, unsigned expected, CNFS3Prog &target = program)
 {
     CSocketStream stream;
     memcpy(stream.GetInput(), args.data(), args.size());
     stream.SetInputSize((unsigned)args.size());
     char remote[] = "127.0.0.1";
     ProcessParam param = {3, procedure, remote};
-    CHECK(program.Process(&stream, &stream, &param) == PRC_OK);
+    CHECK(target.Process(&stream, &stream, &param) == PRC_OK);
     Bytes result(stream.GetOutput(), stream.GetOutput() + stream.GetOutputSize());
     if (get(result, 0) != expected)
         fprintf(stderr, "procedure %u: expected %u, got %u\n", procedure, expected, get(result, 0));
@@ -359,10 +369,10 @@ void NfsTestRetryDelay(unsigned delay)
 
 class TestServer : public CRPCServer {
 public:
-    void call(unsigned procedure, const Bytes &args, unsigned status) {
+    void call(unsigned procedure, const Bytes &args, unsigned status, unsigned prog = 100003, unsigned version = 3) {
         Bytes input;
         const unsigned xid = 100 + procedure;
-        for (unsigned value : {xid, 0u, 2u, 100003u, 3u, procedure, 0u, 0u, 0u, 0u})
+        for (unsigned value : {xid, 0u, 2u, prog, version, procedure, 0u, 0u, 0u, 0u})
             word(input, value);
         input.insert(input.end(), args.begin(), args.end());
         CSocketStream stream;
@@ -371,10 +381,51 @@ public:
         char host[] = "127.0.0.1";
         CHECK(Process(SOCK_DGRAM, &stream, &stream, host) == PRC_OK);
         const Bytes reply(stream.GetOutput(), stream.GetOutput() + stream.GetOutputSize());
-        CHECK(get(reply, 0) == xid && get(reply, 20) == 0 && get(reply, 24) == status);
+        CHECK(get(reply, 0) == xid && get(reply, 20) == 0);
+        if (procedure == 0) { CHECK(reply.size() == 24); return; }
+        CHECK(get(reply, 24) == status);
         if (procedure == 1) CHECK(reply.size() == 112 && get(reply, 28) == 2);
     }
 };
+
+static void checkIndependentRpc()
+{
+    CNFSProg nfs;
+    CPortmapProg portmap;
+    TestServer server;
+    server.Set(100003, &nfs);
+    server.Set(100000, &portmap);
+    server.SetLogOn(false);
+    const auto path = root + "\\dispatch";
+    save(path, "old", 3);
+    Bytes args = lookup("dispatch");
+    word64(args, 0); word(args, 3); word(args, 2); blob(args, "new", 3);
+    HANDLE ready = CreateEvent(NULL, TRUE, FALSE, NULL);
+    HANDLE release = CreateEvent(NULL, TRUE, FALSE, NULL);
+    CHECK(ready && release);
+    bool concurrent = false;
+    std::thread writer([&] {
+        beforeWrite = [&] {
+            SetEvent(ready);
+            concurrent = WaitForSingleObject(release, 5000) == WAIT_OBJECT_0;
+        };
+        server.call(7, args, 0);
+    });
+    const bool waiting = WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0;
+    if (waiting) {
+        server.call(0, {}, 0, 100000, 2);
+        const auto mounted = GetMountHandle(root.c_str());
+        CHECK(mounted && !memcmp(mounted, directory.data() + 4, NFS3_FHSIZE));
+        server.call(1, directory, 0);
+    }
+    SetEvent(release);
+    writer.join();
+    CloseHandle(ready);
+    CloseHandle(release);
+    CHECK(waiting && concurrent && contents(path) == "new");
+    request(12, entry("dispatch"), 0);
+    puts("PASS RPC: portmapper NULL, mount handle and NFS GETATTR complete during a paused WRITE");
+}
 
 static void checkRenameRetry(bool invalidateParent)
 {
@@ -797,7 +848,8 @@ struct DirectoryPage {
 // Both replies encode the same names and cookies. Only READDIRPLUS adds
 // per-entry attributes and handles, and a separate budget for directory data.
 static DirectoryPage readPage(unsigned proc, const DirectoryPage &cursor, unsigned count,
-                              unsigned maxcount, unsigned status, const Bytes &dir = directory)
+                              unsigned maxcount, unsigned status, const Bytes &dir = directory,
+                              CNFS3Prog &target = program)
 {
     const bool plus = proc == 17;
     Bytes args = dir;
@@ -805,7 +857,7 @@ static DirectoryPage readPage(unsigned proc, const DirectoryPage &cursor, unsign
     word64(args, cursor.verifier);
     word(args, count);
     if (plus) word(args, maxcount);
-    const auto reply = request(proc, args, status);
+    const auto reply = request(proc, args, status, target);
     CHECK(get(reply, 4) <= 1);
     size_t pos = 8 + (get(reply, 4) ? 84 : 0);
     if (status) {
@@ -870,7 +922,7 @@ static void checkDirectoryWindows()
     const std::string path = root + "\\window-pages";
     CHECK(CreateDirectoryA(path.c_str(), NULL));
     std::vector<std::string> expected;
-    for (unsigned i = 0; i < 1100; ++i) {
+    for (unsigned i = 0; i < 2200; ++i) {
         expected.push_back("entry-" + std::to_string(i));
         save(path + "\\" + expected.back(), "", 0);
     }
@@ -879,7 +931,7 @@ static void checkDirectoryWindows()
     checkDotEntries(directory, directory);
     checkDotEntries(dir, directory);
     auto page = [&](const DirectoryPage &cursor, unsigned status = 0) {
-        // Keep the 78 entries in the second window spread across several replies.
+        // Spread the last window across several replies.
         return readPage(16, cursor, 1024, 0, status, dir);
     };
     directoryScans = 0;
@@ -893,17 +945,16 @@ static void checkDirectoryWindows()
             listing.push_back(item.name);
         }
         CHECK(listing.size() <= expected.size() + 2);
-        if (!saved.cookie && cursor.cookie > 1024 && !cursor.eof) saved = cursor;
+        if (!saved.cookie && cursor.cookie > 2048 && !cursor.eof) saved = cursor;
     }
-    CHECK(saved.cookie > 1024 && saved.cookie < cursor.cookie);
+    CHECK(saved.cookie > 2048 && saved.cookie < cursor.cookie);
     CHECK(listing.size() == expected.size() + 2 && listing[0] == "." && listing[1] == "..");
     const unsigned work = directoryScans;
     CHECK(work == cursor.cookie); // One native scan per returned name, including dot entries.
     page({5, cursor.verifier}); // Previous windows remain usable for a retried request.
     CHECK(directoryScans == work);
 
-    // Keep eight distinct siblings alive to displace both cached windows
-    // without changing the directory that supplied the saved cookie.
+    // Busy short listings used to evict the expensive late window.
     std::vector<std::string> siblings;
     for (unsigned i = 0; i < 8; ++i) {
         siblings.push_back("evict-" + std::to_string(i));
@@ -912,12 +963,13 @@ static void checkDirectoryWindows()
         const auto other = readPage(16, {}, 4096, 0, 0, lookup(name.c_str()));
         CHECK(other.eof && other.entries.size() == 2);
     }
-    auto checkTail = [&]() {
+    auto checkTail = [&](unsigned proc, CNFS3Prog &target) {
         auto next = saved;
         size_t index = static_cast<size_t>(saved.cookie);
         while (!next.eof) {
-            next = page(next);
+            next = readPage(proc, next, 1024, 4096, 0, dir, target);
             CHECK(!next.entries.empty());
+            if (slowDirectory) CHECK(next.entries.size() <= 16 && (next.eof || next.entries.size() == 16));
             for (const auto &item : next.entries) {
                 CHECK(index < listing.size() && item.name == listing[index]);
                 CHECK(item.cookie == index + 1);
@@ -927,13 +979,22 @@ static void checkDirectoryWindows()
         CHECK(index == listing.size());
     };
     const unsigned beforeResume = directoryScans;
-    checkTail();
-    const unsigned afterResume = directoryScans;
-    CHECK(afterResume > beforeResume); // The saved window really was evicted.
-    checkTail();
-    CHECK(directoryScans == afterResume);
+    checkTail(16, program);
+    checkTail(17, program);
+    slowDirectory = true;
+    checkTail(16, program);
+    checkTail(17, program);
+    slowDirectory = false;
+    puts("PASS READDIR/PLUS: slow metadata yields partial pages with continuous cookies");
+    CHECK(directoryScans == beforeResume);
+    CNFS3Prog cold;
+    cold.SetLogOn(false);
+    checkTail(17, cold);
+    CHECK(directoryScans == beforeResume + work); // One cold reconstruction.
+    checkTail(16, cold);
+    CHECK(directoryScans == beforeResume + work);
     for (const auto &name : siblings) request(13, entry(name.c_str()), 0);
-    puts("PASS READDIR: resume and retry beyond 1024 after eviction of all eight windows");
+    puts("PASS READDIR/PLUS: late cookie survives eight sibling listings, cold replay scans once");
 
     listing.erase(listing.begin(), listing.begin() + 2);
     std::sort(expected.begin(), expected.end());
@@ -941,18 +1002,18 @@ static void checkDirectoryWindows()
     CHECK(listing == expected);
     const auto restart = page({});
     const unsigned restartWork = directoryScans;
-    CHECK(restartWork > afterResume);
+    CHECK(restartWork == beforeResume + work + 1024);
     page({cursor.cookie, restart.verifier});
     const unsigned tailWork = directoryScans;
-    CHECK(tailWork > restartWork); // A later window from the old scan was discarded.
+    CHECK(tailWork - restartWork == work - 1024); // Skip a window using the live lookahead.
     page({cursor.cookie + 1024, restart.verifier}, 10003); // Known EOF outside the cached window.
     CHECK(directoryScans == tailWork);
     save(path + "\\new", "", 0);
     page({5, restart.verifier}, 10003);
     CHECK(DeleteFileA((path + "\\new").c_str()));
     for (const auto &name : expected) CHECK(DeleteFileA((path + "\\" + name).c_str()));
-    CHECK(RemoveDirectoryA(path.c_str()));
-    printf("PASS READDIR: %u native entries scanned for 1100 files across windows\n", work);
+    request(13, entry("window-pages"), 0);
+    printf("PASS READDIR: %u native entries scanned for 2200 files across windows\n", work);
 }
 
 static void checkRenameDuringScan()
@@ -1052,7 +1113,10 @@ static void checkPlusPagination()
     create("new", 1, 0);
     request(1, first.handle, 70);
     const auto replacement = lookup("new");
-    CHECK(replacement != first.handle);
+    CHECK(get(replacement, 4) == get(first.handle, 4)); // Reused slot.
+    CHECK(memcmp(replacement.data() + 4 + NFS_GENERATION_OFFSET,
+                 first.handle.data() + 4 + NFS_GENERATION_OFFSET, sizeof(uint64_t)) != 0);
+    request(1, replacement, 0);
     writeData(replacement, 2, 0);
     CHECK(contents(path + "\\new") == "DATA" && lookup(last.name.c_str()) == last.handle);
     request(12, entry("new"), 0);
@@ -1479,6 +1543,7 @@ int main(int argc, char **argv)
 
     checkCrossExportRename();
 #ifdef WINNFSD_RPC_TEST
+    checkIndependentRpc();
     checkRenameRetry(false);
     checkRenameRetry(true);
     puts("PASS RPC GETATTR during RENAME retry, independent replies and stale parent rejection");
