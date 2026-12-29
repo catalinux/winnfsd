@@ -29,7 +29,8 @@ static CNFS3Prog program;
 static std::string root;
 static Bytes directory;
 static unsigned flushes;
-static unsigned directoryScans;
+static thread_local unsigned directoryScans;
+static thread_local std::function<void()> beforeScan;
 static bool slowDirectory;
 ULONGLONG NfsTestDirectoryTicks()
 {
@@ -111,6 +112,7 @@ static std::string renameOnScan;
 
 void NfsTestDirectoryScan()
 {
+    if (beforeScan) beforeScan();
     ++directoryScans;
     if (!renameOnScan.empty() && directoryScans == 2) {
         // The first name is already buffered. Change the directory outside NFS.
@@ -917,6 +919,35 @@ static DirectoryPage readPlus(const DirectoryPage &cursor, unsigned dircount, un
     return readPage(17, cursor, dircount, maxcount, status);
 }
 
+static void checkIndependentListings()
+{
+    const auto path = root + "\\independent";
+    CHECK(CreateDirectoryA(path.c_str(), NULL));
+    const auto child = lookup("independent");
+    HANDLE started = CreateEvent(NULL, TRUE, FALSE, NULL);
+    HANDLE resume = CreateEvent(NULL, TRUE, FALSE, NULL);
+    CHECK(started && resume);
+    bool concurrent = false;
+    std::thread listing([&] {
+        beforeScan = [&] {
+            if (directoryScans) return;
+            SetEvent(started);
+            concurrent = WaitForSingleObject(resume, 5000) == WAIT_OBJECT_0;
+        };
+        const auto page = readPage(16, {}, 4096, 0, 0, child);
+        CHECK(page.eof && page.entries.size() == 2);
+    });
+    const bool waiting = WaitForSingleObject(started, 5000) == WAIT_OBJECT_0;
+    if (waiting) CHECK(!readPlus({}, 4096, 4096).entries.empty());
+    SetEvent(resume);
+    listing.join();
+    CloseHandle(started);
+    CloseHandle(resume);
+    request(13, entry("independent"), 0);
+    CHECK(waiting && concurrent);
+    puts("PASS READDIRPLUS on another directory during a paused READDIR scan");
+}
+
 static void checkDirectoryWindows()
 {
     const std::string path = root + "\\window-pages";
@@ -1603,6 +1634,7 @@ int main(int argc, char **argv)
     checkMetadata();
     checkTimestampPrecision();
     checkGuardedSetattr();
+    checkIndependentListings();
     checkDirectoryWindows();
     checkPlusPagination();
     checkRenameDuringScan();

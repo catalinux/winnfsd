@@ -8,11 +8,12 @@
 #include <thread>
 
 static HANDLE checked, replaced;
+static bool completedDuringOpen;
 
 void NfsTestBeforeFileOpen(const char *, int)
 {
     SetEvent(checked);
-    WaitForSingleObject(replaced, INFINITE);
+    completedDuringOpen = WaitForSingleObject(replaced, 5000) == WAIT_OBJECT_0;
 }
 
 static bool writeFile(const std::string &path, const char *contents)
@@ -108,12 +109,21 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     }
     checked = CreateEvent(NULL, TRUE, FALSE, NULL);
     replaced = CreateEvent(NULL, TRUE, FALSE, NULL);
+    completedDuringOpen = false;
+    unsigned char fresh[NFS3_FHSIZE] = {};
     bool replacedOk = false;
     constexpr unsigned lookupTime = 1700000000;
     std::thread worker([&]() {
         if (WaitForSingleObject(checked, 5000) == WAIT_OBJECT_0)
             replacedOk = MoveFileA(file.c_str(), old.c_str()) &&
                 (procedure == 3 || (junction ? MoveFileA(prepared.c_str(), file.c_str()) : writeFile(file, "replacement")));
+        if (procedure == 6 && replacedOk) {
+            // Rebind the slot while READ is paused between resolving and opening.
+            // The late open must neither read the replacement nor evict its handle.
+            auto *current = GetFileHandle(file.c_str());
+            replacedOk = current != nullptr;
+            if (current) memcpy(fresh, current, sizeof(fresh));
+        }
         if (procedure == 3 && replacedOk) {
             // Make the directory change observable even on a coarse clock.
             HANDLE parent = CreateFileA(root.c_str(), FILE_WRITE_ATTRIBUTES,
@@ -131,6 +141,13 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     ProcessParam param = { 3, (unsigned int)procedure, remote };
     int result = program.Process(&stream, &stream, &param);
     worker.join();
+    if (procedure == 6) {
+        std::string path;
+        if (!completedDuringOpen || !GetFilePath(fresh, path) || path != file) {
+            fprintf(stderr, "READ blocked concurrent handle replacement or retired the new slot\n");
+            replacedOk = false;
+        } else puts("PASS READ: concurrent rebinding completed before open and preserved the new handle");
+    }
     const unsigned char *output = stream.GetOutput();
     const unsigned int expected = procedure == 3 ? 5 : 70; // IO for missing LOOKUP result, STALE for existing handles
     bool rejected = stream.GetOutputSize() >= 4 && output[0] == 0 && output[1] == 0 &&

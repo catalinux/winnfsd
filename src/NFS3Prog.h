@@ -306,12 +306,20 @@ class CNFS3Prog : public CRPCProg
         WIN32_FIND_DATAA next = {};
         size_t cacheBytes = 0;
 
-        nfsstat3 Load(const std::string &path, DirectoryWindow *previous);
+        nfsstat3 Load(const std::string &path, cookie3 index);
     };
-    // Only listings share cursors.
-    std::mutex m_listing;
-    std::list<DirectoryWindow> m_directoryWindows;
-    void TrimDirectoryCache();
+    struct DirectoryCache {
+        std::mutex mutex;
+        std::list<std::shared_ptr<DirectoryWindow>> windows;
+        std::shared_ptr<DirectoryWindow> Get(const std::string &path, fileid3 id, cookieverf3 verifier,
+                                            cookie3 cookie, bool &miss, nfsstat3 &status);
+        void Publish(const std::shared_ptr<DirectoryWindow> &window, bool restart);
+        void Trim();
+    };
+    // The registered program owns the cache. Synchronous requests borrow it.
+    std::unique_ptr<DirectoryCache> m_ownedCache;
+    DirectoryCache &m_cache;
+    explicit CNFS3Prog(DirectoryCache &cache) : m_cache(cache) {}
 
     bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
     nfsstat3 ReadParent(std::string &dirName, std::string &fullPath,

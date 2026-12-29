@@ -214,7 +214,7 @@ typedef nfsstat3(CNFS3Prog::*PPROC)(void);
 extern void NfsTestBeforeFileOpen(const char *path, int procedure);
 #endif
 
-CNFS3Prog::CNFS3Prog() : CRPCProg()
+CNFS3Prog::CNFS3Prog() : m_ownedCache(new DirectoryCache), m_cache(*m_ownedCache)
 {
     m_nUID = m_nGID = 0;
 }
@@ -228,14 +228,8 @@ void CNFS3Prog::SetUserID(unsigned int nUID, unsigned int nGID)
 int CNFS3Prog::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
     const unsigned proc = pParam->nProc;
-    if (proc == NFSPROC3_READDIR || proc == NFSPROC3_READDIRPLUS) {
-        std::lock_guard<std::mutex> listing(m_listing);
-        std::shared_lock<std::shared_timed_mutex> names(NfsNamespaceMutex());
-        return ProcessRequest(pInStream, pOutStream, pParam);
-    }
-
     // Every overlapping call owns its stream pointers, arguments and result.
-    CNFS3Prog request;
+    CNFS3Prog request(m_cache);
     request.SetUserID(m_nUID, m_nGID);
     request.SetLogOn(m_bLogOn);
     if (proc == NFSPROC3_SETATTR || (proc >= NFSPROC3_CREATE && proc <= NFSPROC3_LINK)) {
@@ -1348,39 +1342,89 @@ static const auto DirectoryTicks = GetTickCount64;
 
 // An exhausted search is cheap to close but its names may cost a long prefix
 // scan to recover. Budget open searches separately from replayable names.
-void CNFS3Prog::TrimDirectoryCache()
+void CNFS3Prog::DirectoryCache::Trim()
 {
-    size_t searches = 0, bytes = 0, windows = 0;
-    for (auto it = m_directoryWindows.begin(); it != m_directoryWindows.end(); ) {
-        if (it->search && ++searches > kDirectorySearchLimit) it->search.reset();
+    size_t searches = 0, bytes = 0, count = 0;
+    for (auto it = windows.begin(); it != windows.end(); ) {
+        auto &item = **it;
+        if (item.search && ++searches > kDirectorySearchLimit) item.search.reset();
         // A first window without a continuation is cheap to reconstruct.
         // Don't let a stream of short listings evict expensive late cookies.
-        if (windows >= kDirectorySearchLimit && !it->start && !it->search) {
-            it = m_directoryWindows.erase(it);
+        if (count >= kDirectorySearchLimit && !item.start && !item.search) {
+            it = windows.erase(it);
             continue;
         }
-        bytes += it->cacheBytes;
-        if (++windows > kDirectoryWindowLimit || bytes > kDirectoryCacheBytes) {
-            m_directoryWindows.erase(it, m_directoryWindows.end());
+        bytes += item.cacheBytes;
+        if (++count > kDirectoryWindowLimit || bytes > kDirectoryCacheBytes) {
+            windows.erase(it, windows.end());
             break;
         }
         ++it;
     }
 }
 
-nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, DirectoryWindow *previous)
+std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
+    const std::string &path, fileid3 id, cookieverf3 verifier, cookie3 cookie, bool &miss, nfsstat3 &status)
+{
+    const cookie3 start = cookie - cookie % kDirectoryWindowEntries;
+    cookie3 index = 0;
+    std::shared_ptr<DirectoryWindow> page;
+    if (cookie) {
+        std::lock_guard<std::mutex> lock(mutex);
+        DirectoryWindow *previous = nullptr;
+        for (auto it = windows.begin(); it != windows.end(); ++it) {
+            auto &item = **it;
+            if (item.directory != id || item.verifier != verifier) continue;
+            if (item.eof && cookie > item.start + item.names.size()) {
+                status = NFS3ERR_BAD_COOKIE;
+                return {};
+            }
+            if (item.start == start) {
+                miss = false;
+                windows.splice(windows.begin(), windows, it);
+                return windows.front();
+            }
+            if (item.search && item.start < start && (!previous || previous->start < item.start))
+                previous = &item;
+        }
+        if (previous) {
+            // Transfer the lookahead once. Published names remain immutable,
+            // including while another reply uses them after eviction.
+            page = std::make_shared<DirectoryWindow>();
+            page->search = std::move(previous->search);
+            page->next = previous->next;
+            index = previous->start + previous->names.size();
+        }
+    }
+    miss = true;
+    if (!page) page = std::make_shared<DirectoryWindow>();
+    page->directory = id;
+    page->verifier = verifier;
+    page->start = start;
+    status = page->Load(path, index);
+    if (status != NFS3_OK) return {};
+    return page;
+}
+
+void CNFS3Prog::DirectoryCache::Publish(const std::shared_ptr<DirectoryWindow> &page, bool restart)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    // Two simultaneous misses may finish in either order. Keep one window
+    // per version and offset. A fresh listing invalidates all older offsets.
+    windows.remove_if([&](const std::shared_ptr<DirectoryWindow> &old) {
+        return old->directory == page->directory &&
+            (restart || (old->verifier == page->verifier && old->start == page->start));
+    });
+    windows.push_front(page);
+    Trim();
+}
+
+nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index)
 {
 #ifdef WINNFSD_STORAGE_TEST
     extern void NfsTestDirectoryScan();
 #endif
-    cookie3 index = 0;
-    if (previous && previous->search) {
-        // Resume at the nearest retained lookahead, including for a jump
-        // across more than one window.
-        search = std::move(previous->search);
-        next = previous->next;
-        index = previous->start + previous->names.size();
-    } else {
+    if (!search) {
         // Restart, random cookie or evicted predecessor: reconstruct the position.
         HANDLE first = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &next);
         if (first == INVALID_HANDLE_VALUE) {
@@ -1451,31 +1495,13 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     };
     // Entry owns opaque buffers. Grow in place without copying existing entries.
     std::deque<Entry> entries;
-    const cookie3 start = cookie - cookie % kDirectoryWindowEntries;
     const fileid3 id = dir_attributes.attributes.fileid;
     const bool restart = cookie == 0;
-    auto sameVersion = [&](const DirectoryWindow &window) {
-        return window.directory == id && window.verifier == verifier;
-    };
-    auto cached = m_directoryWindows.end();
-    DirectoryWindow *previous = nullptr;
-    if (!restart) {
-        for (auto it = m_directoryWindows.begin(); it != m_directoryWindows.end(); ++it) {
-            if (!sameVersion(*it)) continue;
-            if (it->eof && cookie > it->start + it->names.size()) return failure(NFS3ERR_BAD_COOKIE);
-            if (it->start == start) cached = it;
-            if (it->search && it->start < start && (!previous || previous->start < it->start))
-                previous = &*it;
-        }
-    }
-    DirectoryWindow loaded = {id, verifier, start, {}, false};
-    const bool miss = cached == m_directoryWindows.end();
-    if (miss) {
-        status = loaded.Load(path, previous);
-        if (status != NFS3_OK) return failure(status);
-    }
-    const auto &window = miss ? loaded : *cached;
-    auto index = static_cast<size_t>(cookie - start);
+    bool miss;
+    const auto page = m_cache.Get(path, id, verifier, cookie, miss, status);
+    if (!page) return failure(status);
+    const auto &window = *page;
+    auto index = static_cast<size_t>(cookie - window.start);
     if (index > window.names.size()) return failure(NFS3ERR_BAD_COOKIE);
 
     auto encodedEntrySize = [](const std::string &name) {
@@ -1538,14 +1564,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     if (!dir_attributes.attributes_follow) return failure(status);
     if (DirectoryVerifier(dir_attributes.attributes) != verifier) return failure(NFS3ERR_BAD_COOKIE);
 
-    if (miss) {
-        // A fresh listing must observe the directory again, even if its reported times match.
-        if (restart) m_directoryWindows.remove_if([id](const DirectoryWindow &old) { return old.directory == id; });
-        m_directoryWindows.push_front(std::move(loaded));
-        TrimDirectoryCache();
-    } else {
-        m_directoryWindows.splice(m_directoryWindows.begin(), m_directoryWindows, cached);
-    }
+    if (miss) m_cache.Publish(page, restart);
 
     dir_attributes.attributes_follow = includeDirectoryAttributes;
     Write(&status);

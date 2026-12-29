@@ -228,27 +228,32 @@ bool IsNfsPathAllowed(const char *path, bool allowMissing)
 
 unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *check, NfsMetadata *opened)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
-	if (!path) return NULL;
-	tree_node_<FILE_ITEM> *node;
-	FileIdentity identity = {};
+    if (!path) return NULL;
+    FileIdentity identity = {};
 #ifdef WINNFSD_STORAGE_TEST
     extern bool NfsTestFailCreateLookup();
     if (check && NfsTestFailCreateLookup()) return NULL;
 #endif
     NfsMetadata entry;
-    entry.file = OpenIdentity(path, identity, entry.info);
-    if (!entry || (opened && !IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes))) return NULL;
+    auto open = [&] {
+        entry.file = OpenIdentity(path, identity, entry.info);
+        return entry && (!opened || IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes));
+    };
+    if (!open()) return NULL;
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto *node = g_FileTree.FindFileItemForPath(path);
+    // A faster lookup may have published a replacement while we were opening.
+    // Only the conflicting case needs to resolve the name again under the lock.
+    if (node && !SameFileIdentity(node->data.identity, identity) && !open()) return NULL;
     if (check && !SameFileIdentity(check->expected, identity)) {
         check->changed = true;
         return NULL;
     }
 
-	node = g_FileTree.FindFileItemForPath(path);
-	if (node && !SameFileIdentity(node->data.identity, identity)) {
-		RemoveItem(path);
-		node = NULL;
-	}
+    if (node && !SameFileIdentity(node->data.identity, identity)) {
+        RemoveItem(path);
+        node = nullptr;
+    }
 
     if (!node) {
         node = AddItem(path);
@@ -264,14 +269,16 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
 
 NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, OpenMode mode)
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!handle) return {};
     unsigned int id;
     memcpy(&id, handle, sizeof(id));
-    auto *node = GetItemByID(id);
-    if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0) return {};
-    path.clear();
-    g_FileTree.GetNodeFullPath(node, path);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_mutex);
+        auto *node = GetItemByID(id);
+        if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0) return {};
+        path.clear();
+        g_FileTree.GetNodeFullPath(node, path);
+    }
     FileIdentity identity;
     NfsMetadata entry;
 #ifdef WINNFSD_RACE_TEST
@@ -280,27 +287,36 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
 #endif
     entry.file = OpenIdentity(path.c_str(), identity, entry.info, mode == OpenMode::Read);
     if (!entry) return {};
+    const bool allowed = mode == OpenMode::InternalPath ||
+        IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes);
+    // Never carry a raw tree node across a blocking open. A retired slot may
+    // already hold a newer generation, which this call must leave untouched.
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto *node = GetItemByID(id);
+    if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0) return {};
     if (!SameFileIdentity(node->data.identity, identity)) {
-        RemoveItem(path.c_str());
+        if (g_FileTree.FindFileItemForPath(path.c_str()) == node) RemoveItem(path.c_str());
         return {};
     }
-    if (mode != OpenMode::InternalPath && !IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes)) return {};
+    if (!allowed) return {};
     return entry;
 }
 
 bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle)
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!handle || nativeHandle == -1) return false;
     unsigned int id;
     memcpy(&id, handle, sizeof(id));
-    tree_node_<FILE_ITEM> *node = GetItemByID(id);
     FileIdentity identity = {};
-    if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0 ||
-        !ReadHandleIdentity(reinterpret_cast<HANDLE>(nativeHandle), identity) ||
-        !SameFileIdentity(node->data.identity, identity)) return false;
+    if (!ReadHandleIdentity(reinterpret_cast<HANDLE>(nativeHandle), identity)) return false;
     std::string requested;
-    g_FileTree.GetNodeFullPath(node, requested);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_mutex);
+        auto *node = GetItemByID(id);
+        if (!node || memcmp(handle, node->data.handle, NFS3_FHSIZE) != 0 ||
+            !SameFileIdentity(node->data.identity, identity)) return false;
+        g_FileTree.GetNodeFullPath(node, requested);
+    }
     return IsOpenPathAllowed(reinterpret_cast<HANDLE>(nativeHandle), requested);
 }
 
