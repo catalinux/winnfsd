@@ -590,9 +590,17 @@ static void setModificationTime(const std::string &path, unsigned seconds, unsig
 }
 
 static bool resizeDuringRequest;
+static bool replaceDuringRequest;
 
 void NfsTestBeforeAttributes()
 {
+    if (replaceDuringRequest) {
+        replaceDuringRequest = false;
+        const auto path = root + "\\metadata";
+        CHECK(MoveFileA(path.c_str(), (path + "-old").c_str()));
+        save(path, "NEW", 3);
+        return;
+    }
     if (!resizeDuringRequest) return;
     resizeDuringRequest = false;
     const auto path = root + "\\metadata";
@@ -653,7 +661,16 @@ static void checkMetadata()
         }
     }
 
+    // Replace the name after the validated metadata open, before reading attributes.
     const auto moved = path + "-old";
+    for (unsigned procedure : {19u, 20u}) {
+        replaceDuringRequest = true;
+        const auto reply = request(procedure, file, 0);
+        CHECK(!replaceDuringRequest && reply.size() == (procedure == 19 ? 140 : 116));
+        CHECK(get(reply, 4) == 1 && get64(reply, 28) == 7 && get64(reply, 60) == id);
+        CHECK(DeleteFileA(path.c_str()) && MoveFileA(moved.c_str(), path.c_str()));
+    }
+    puts("PASS FSINFO and PATHCONF: original file ID and size during host replacement");
     CHECK(MoveFileA(path.c_str(), moved.c_str()));
     save(path, "NEW", 3);
     CHECK(request(1, file, 70).size() == 4);
@@ -1664,6 +1681,11 @@ static void checkLink(const Bytes &link, const std::string &name)
     size_t pos = 8 + (get(reply, 4) ? 84 : 0);
     CHECK(get(reply, pos) == name.size() && reply.size() >= pos + 4 + name.size());
     CHECK(memcmp(reply.data() + pos + 4, name.data(), name.size()) == 0);
+    Bytes range = link;
+    word64(range, 0); word(range, 1);
+    CHECK(request(6, range, 22).size() == 92);
+    word(range, 2); blob(range, "x", 1);
+    CHECK(request(7, range, 22).size() == 12);
 }
 
 static void checkSymlink(const std::string &name)

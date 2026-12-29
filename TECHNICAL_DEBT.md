@@ -15,6 +15,14 @@ between resolving a handle and opening the file. A second thread must be
 able to reuse the slot before READ resumes. The file table checks the full
 handle again after opening so the older request leaves the new slot intact.
 
+The same test moves a file away just before WRITE opens it for data.
+The reply must be `NFS3ERR_STALE` with both weak cache consistency fields
+absent. A missing child name in LOOKUP still returns `NFS3ERR_NOENT`.
+In the [storage suite](tests/nfs_storage_test.cpp), `checkMetadata`
+replaces a name after FSINFO or PATHCONF opens the original file. Each
+reply must describe the original file ID and size. Both procedures use
+the same validated Windows handle for identity and attributes.
+
 The [file table test](tests/file_table_test.cpp) retires and reacquires the
 same live file 2,000 times in one slot. Each reuse changes the generation
 in bytes 16–23 of the handle. The server epoch stays in bytes 24–31.
@@ -149,6 +157,14 @@ The [RPC suite](tests/rpc_tcp_node_test.js) compares portmapper DUMP with
 GETPORT over TCP and UDP on offset ports, including MOUNT v1 and v3.
 It waits for two console resets and reuses the original handle to check
 file contents, UID/GID and service availability after each reset.
+
+The same suite checks `PROG_MISMATCH` and the supported version range
+before dispatch. MOUNT accepts only versions 1 and 3, even though its
+range spans version 2. PORTMAP accepts only version 2. Invalid XDR
+booleans in SETATTR, CREATE and MKDIR produce RPC `GARBAGE_ARGS`.
+READ and WRITE on a directory return `NFS3ERR_INVAL` over TCP and UDP.
+The storage suite checks the same status on symbolic links with both
+missing and existing targets.
 
 `checkRemovalTypes` in the [storage suite](tests/nfs_storage_test.cpp)
 checks that RMDIR on a nonempty read-only directory returns

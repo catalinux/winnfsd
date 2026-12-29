@@ -65,8 +65,12 @@ static bool makeJunction(const std::string &path, const std::string &destination
     return ok;
 }
 
-static int runRace(int procedure, unsigned int stable = 0, bool junction = false)
+enum class HostChange { Replace, Junction, Remove };
+
+static int runRace(int procedure, unsigned int stable = 0, HostChange change = HostChange::Replace)
 {
+    const bool junction = change == HostChange::Junction;
+    const bool missing = change == HostChange::Remove;
     char cwd[MAX_PATH];
     if (!GetCurrentDirectoryA(MAX_PATH, cwd)) return 1;
     std::string root = std::string(cwd) + "\\build-codex\\setattr-race-" + std::to_string(GetCurrentProcessId());
@@ -121,7 +125,7 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     std::thread worker([&]() {
         if (WaitForSingleObject(checked, 5000) == WAIT_OBJECT_0)
             replacedOk = MoveFileA(file.c_str(), old.c_str()) &&
-                (procedure == 3 || (junction ? MoveFileA(prepared.c_str(), file.c_str()) : writeFile(file, "replacement")));
+                (missing || (junction ? MoveFileA(prepared.c_str(), file.c_str()) : writeFile(file, "replacement")));
         if (procedure == 6 && replacedOk) {
             // Rebind the slot while READ is paused between resolving and opening.
             // The late open must neither read the replacement nor evict its handle.
@@ -171,7 +175,7 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
                    memcmp(output + 4, absent, replySize - 4) == 0;
     }
     WIN32_FILE_ATTRIBUTE_DATA attrs = {};
-    const bool checkOld = procedure == 3 || junction;
+    const bool checkOld = missing || junction;
     bool intact = GetFileAttributesExA(checkOld ? old.c_str() : file.c_str(),
         GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == (checkOld ? 8 : 11);
     if (junction) {
@@ -180,7 +184,7 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
         RemoveDirectoryA(file.c_str());
         RemoveDirectoryA(prepared.c_str());
         RemoveDirectoryA(target.c_str());
-    } else if (procedure != 3) {
+    } else if (!missing) {
         char bytes[12] = {};
         FILE *replacement = fopen(file.c_str(), "rb");
         intact = intact && replacement && fread(bytes, 1, sizeof(bytes), replacement) == 11 &&
@@ -200,9 +204,9 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
     }
     CloseHandle(checked); CloseHandle(replaced);
     DeleteFileA(file.c_str()); DeleteFileA(old.c_str()); RemoveDirectoryA(root.c_str());
-    if (!replacedOk || result != PRC_OK || !rejected || !intact) {
-        fprintf(stderr, "procedure %d, stable %u, junction %d failed, status %u\n",
-                procedure, stable, junction, stream.GetOutputSize() >= 4 ? output[3] : 255);
+    if (!completedDuringOpen || !replacedOk || result != PRC_OK || !rejected || !intact) {
+        fprintf(stderr, "procedure %d, stable %u, change %d failed, status %u\n",
+                procedure, stable, static_cast<int>(change), stream.GetOutputSize() >= 4 ? output[3] : 255);
         return 6;
     }
     return 0;
@@ -210,9 +214,12 @@ static int runRace(int procedure, unsigned int stable = 0, bool junction = false
 
 int main()
 {
-    if (runRace(3) || runRace(2) || runRace(6) || runRace(7, 0) || runRace(7, 2) || runRace(21)) return 1;
+    if (runRace(3, 0, HostChange::Remove) || runRace(2) || runRace(6)) return 1;
+    if (runRace(7, 0) || runRace(7, 2) || runRace(21)) return 1;
+    if (runRace(7, 2, HostChange::Remove)) return 1;
+    puts("PASS WRITE: host removal before open returns STALE and empty WCC");
     if (runRace(8, 0) || runRace(8, 1) || runRace(8, 2)) return 1;
-    if (runRace(2, 0, true)) return 1;
+    if (runRace(2, 0, HostChange::Junction)) return 1;
     puts("PASS SETATTR: file replaced with junction returns STALE before size validation");
     puts("PASS LOOKUP, CREATE in all modes, SETATTR, READ, WRITE and COMMIT replacement races and stale XDR");
     return 0;

@@ -205,10 +205,21 @@ async function checkVersions() {
   for (const version of [2,4]) {
    assert.deepStrictEqual(await call(2,version,0),words(xid,1,0,0,0,2,3,3),'PROG_MISMATCH');
   }
+  for (const [port,prog,versions,low,high] of [
+   [mountPort,100005,[0,2,4],1,3], [portmapPort,100000,[1,3,4],2,2]
+  ]) {
+   for (const version of versions) {
+    // Both NULL and a procedure with arguments must reject the version before dispatch.
+    for (const proc of [0,3]) {
+     const reply=await exchange(port,words(xid,0,2,prog,version,proc,0,0,0,0));
+     assert.deepStrictEqual(reply,words(xid,1,0,0,0,2,low,high),'PROG_MISMATCH '+[prog,version,proc]);
+    }
+   }
+  }
   assert.deepStrictEqual(await call(2,3,99),words(xid,1,0,0,0,3),'PROC_UNAVAIL');
   assert.deepStrictEqual(await call(2,3,0),words(xid,1,0,0,0,0),'NFSv3 NULL');
  }
- console.log('PASS TCP/UDP RPC_MISMATCH, PROG_MISMATCH, PROC_UNAVAIL and NFSv3 NULL');
+ console.log('PASS TCP/UDP RPC_MISMATCH, NFS/MOUNT/PORTMAP PROG_MISMATCH, PROC_UNAVAIL and NFSv3 NULL');
 }
 
 async function checkNfsReplies(root,file) {
@@ -218,6 +229,29 @@ async function checkNfsReplies(root,file) {
  const badParent=Buffer.concat([opaque(file),name]);
  const attrs=words(0,0,0,0,0,0);
  for (const send of [rpc,udpRpc]) {
+  const range=Buffer.concat([opaque(root),words(0,0,1)]);
+  const readDir=await send(nfsPort,100003,3,6,range);
+  assert.deepStrictEqual(readDir.subarray(0,12),words(22,1,2),'READ directory: INVAL and attributes');
+  assert.equal(readDir.length,92);
+  const writeDir=await send(nfsPort,100003,3,7,Buffer.concat([range,words(2),opaque(Buffer.from('x'))]));
+  assert.deepStrictEqual(writeDir,words(22,0,0),'WRITE directory: INVAL and empty WCC');
+
+  // Invalid attribute/guard discriminants must fail at RPC level, even on a live handle.
+  for (const value of [2,0xffffffff]) {
+   for (const index of [0,1,2,3,6]) {
+    const fields=[0,0,0,0,0,0,0];
+    fields[index]=value;
+    const body=await send(nfsPort,100003,3,2,Buffer.concat([opaque(file),words(...fields)]),4);
+    assert.equal(body.length,0,'SETATTR GARBAGE_ARGS has no NFS result');
+   }
+  }
+  const invalidAttrs=words(2,0,0,0,0,0);
+  for (const [proc,how] of [[8,words(1)],[9,Buffer.alloc(0)]]) {
+   const body=await send(nfsPort,100003,3,proc,Buffer.concat([where,how,invalidAttrs]),4);
+   assert.equal(body.length,0,'invalid create attributes must fail before applying changes');
+  }
+  const missing=await send(nfsPort,100003,3,3,where);
+  assert.equal(missing.readUInt32BE(0),2,'invalid CREATE/MKDIR left no entry');
   // A live regular file is not a directory. Keep STALE for invalid handles.
   const lookup=await send(nfsPort,100003,3,3,badParent);
   assert.deepStrictEqual(lookup.subarray(0,12),words(20,1,1),'LOOKUP NOTDIR and parent attributes');
@@ -241,6 +275,9 @@ async function checkNfsReplies(root,file) {
   assert.equal(link.length,92,'READLINK error has no target');
 
   for (const [handle,type] of [[root,2],[file,1]]) {
+   const conf=await send(nfsPort,100003,3,20,opaque(handle));
+   assert.deepStrictEqual(conf.subarray(0,12),words(0,1,type),'PATHCONF preserves object type');
+   assert.deepStrictEqual(conf.subarray(92),words(1023,255,1,1,1,1),'PATHCONF limits and flags');
    const stat=await send(nfsPort,100003,3,18,opaque(handle));
    assert.deepStrictEqual(stat.subarray(0,12),words(0,1,type),'FSSTAT preserves object type');
    assert.equal(stat.length,144,'FSSTAT result size');
@@ -248,7 +285,7 @@ async function checkNfsReplies(root,file) {
    assert(stat.readBigUInt64BE(108)<=stat.readBigUInt64BE(100),'available bytes exceed free bytes');
   }
  }
- console.log('PASS TCP/UDP NOTDIR for file parents, MKNOD failure, READLINK and FSSTAT');
+ console.log('PASS TCP/UDP READ/WRITE directory INVAL, XDR booleans, NOTDIR, MKNOD, READLINK and FSSTAT');
 }
 
 async function staleDirectoryReplies(stale, rootHandle, fileHandle) {

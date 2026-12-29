@@ -333,7 +333,7 @@ class CNFS3Prog : public CRPCProg
     DirectoryCache &m_cache;
     explicit CNFS3Prog(DirectoryCache &cache) : m_cache(cache) {}
 
-    bool GetPath(std::string &path, nfs_fh3 *handle = NULL);
+    bool GetPath(std::string &path, nfs_fh3 &object);
     nfsstat3 ReadParent(std::string &dirName, std::string &fullPath,
                         diropargs3 &request, NfsMetadata &directory);
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath);
@@ -345,7 +345,6 @@ class CNFS3Prog : public CRPCProg
     nfsstat3 WriteDirectoryFailure(nfsstat3 status);
     nfsstat3 ReadDirectoryEntries(bool plus);
     nfsstat3 RemoveEntry(bool directory);
-    nfsstat3 CheckFile(const char *fullPath);
     nfsstat3 CheckFile(const char *directory, std::string &fullPath);
     bool GetFileHandle(const char *path, nfs_fh3 *pObject, FileIdentityCheck *check = nullptr);
     bool GetFileAttributesForNFS(const char *path, wcc_attr *pAttr, const nfs_fh3 *expected = nullptr);

@@ -41,6 +41,9 @@ struct NfsMetadata {
     NfsFile file;
     BY_HANDLE_FILE_INFORMATION info = {};
     explicit operator bool() const { return static_cast<bool>(file); }
+    bool IsRegularFile() const {
+        return file && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    }
 };
 
 class CFileTable

@@ -609,8 +609,7 @@ NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path)
 NfsFile OpenNfsRead(unsigned char *handle, std::string &path)
 {
     auto entry = g_FileTable.OpenByHandle(handle, path, CFileTable::OpenMode::Read);
-    // A reparse point's own metadata handle must never supply the target's data.
-    if (entry.info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return {};
+    if (!entry.IsRegularFile()) return {};
     return std::move(entry.file);
 }
 

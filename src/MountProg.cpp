@@ -170,6 +170,11 @@ CMountProg::Mounts CMountProg::GetMounts()
 
 int CMountProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
+    if (pParam->nVersion != 1 && pParam->nVersion != 3) {
+        pParam->minVersion = 1;
+        pParam->maxVersion = 3;
+        return PRC_PROG_MISMATCH;
+    }
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
     static PPROC pf[] = { &CMountProg::ProcedureNULL, &CMountProg::ProcedureMNT, &CMountProg::ProcedureDUMP,
                           &CMountProg::ProcedureUMNT, &CMountProg::ProcedureUMNTALL, &CMountProg::ProcedureEXPORT };

@@ -26,6 +26,10 @@ void CPortmapProg::Set(unsigned long program, unsigned long version, unsigned lo
 
 int CPortmapProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
 {
+    if (pParam->nVersion != 2) {
+        pParam->minVersion = pParam->maxVersion = 2;
+        return PRC_PROG_MISMATCH;
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     static PPROC pf[] = {
         &CPortmapProg::ProcedureNULL, &CPortmapProg::ProcedureSET, &CPortmapProg::ProcedureUNSET,
