@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string>
 #include <stdlib.h>
+#include <fstream>
 #include <vector>
 
 static bool checkExports(const std::string &path)
@@ -69,6 +70,28 @@ static bool mountPath(CMountProg &program, const char *path, bool expected, std:
     return true;
 }
 
+static bool checkPathFile(const std::string &root, const std::string &other)
+{
+    const auto file = root + "\\paths.txt";
+    CMountProg program;
+    {
+        std::ofstream out(file);
+        out << "# comment\n" << root << " > /first\n" << other << " > /../invalid\n";
+    }
+    if (!program.SetPathFile(file.c_str()) || !program.Refresh() ||
+        !mountPath(program, "/first", true) || !mountPath(program, "/added", false)) return false;
+    {
+        std::ofstream out(file, std::ios::app);
+        out << other << " > /added\n";
+    }
+    // MNT automatically refreshes the same file, without restarting the server.
+    std::string resolved;
+    if (!mountPath(program, "/added", true, &resolved) || resolved.find("-second") == std::string::npos ||
+        !mountPath(program, "/first", true) || !DeleteFileA(file.c_str())) return false;
+    puts("PASS path file: mixed entries and a new export picked up by MOUNT");
+    return true;
+}
+
 static bool checkMountOrder(CMountProg &program, const std::string &root, const char *alias,
                             bool parentFirst, bool separateExport = false)
 {
@@ -113,6 +136,7 @@ int main()
         return 12;
     }
     puts("PASS MOUNT v1/v3 EXPORT: empty list and all four XDR padding lengths");
+    if (!checkPathFile(first, second)) return 13;
     CMountProg program;
     char *driveRoot = program.FormatPath("D:/", FORMAT_PATH);
     char *unc = program.FormatPath("\\\\server\\share\\folder", FORMAT_PATH);

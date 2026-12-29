@@ -65,11 +65,41 @@ class Run:
 
     def check_startup(self, export):
         self.check_ports()
+
+        def rejected(name, args, diagnostic):
+            output = self.command("startup-" + name, [self.exe, "-addr", "127.0.0.1", *args],
+                                  data=b"quit\n", timeout=15, expected_exit=1)
+            if diagnostic not in output or "daemon started" in output or "Listening on" in output:
+                raise RuntimeError(f"{name} did not fail before startup\n{output[-1200:]}")
+
         for args in (["-id"], ["-id", "1000"], ["-log"], ["-addr"], ["-pathFile"]):
-            name = "startup-missing" + "-".join(args)
-            output = self.command(name, [self.exe, *args], data=b"quit\n", timeout=15, expected_exit=1)
-            if f"Missing argument for {args[0]}." not in output or "Listening on" in output:
-                raise RuntimeError(f"{name} did not report the missing argument\n{output[-1200:]}")
+            rejected("missing" + "-".join(args), args, f"Missing argument for {args[0]}.")
+        for name, args in (
+            ("uid", ["-id", "abc", "1"]), ("gid", ["-id", "0", "12x"]),
+            ("negative", ["-id", "-1", "0"]), ("overflow", ["-id", "1", "4294967296"]),
+            ("empty", ["-id", "", "1"]), ("log", ["-log", "maybe"]),
+            ("ip", ["-addr", "127.0.0.256"]), ("short-ip", ["-addr", "127.1"]),
+            ("broadcast", ["-addr", "255.255.255.255"]),
+            ("unknown", ["-bogus"]),
+        ):
+            rejected(name, [*args, export, "/lab"], args[0])
+        rejected("extra", [export, "/lab", "extra"], "Too many arguments")
+        paths = self.work / "paths.txt"
+        paths.write_text("# no exports\n\n", encoding="ascii")
+        rejected("empty-file", ["-pathFile", paths], "No valid exports")
+        paths.write_text(f"{export} > invalid\n{export}>\n{export}>/lab>typo\n", encoding="ascii")
+        rejected("invalid-file", ["-pathFile", paths], "No valid exports")
+        for name, path, alias in (("bad-alias", export, "invalid"), ("dot-alias", export, "/../bad"),
+                                  ("not-directory", paths, "/lab"), ("missing-path", export / "absent", "/lab")):
+            rejected(name, [path, alias], "Invalid export")
+        paths.write_text(f"# comment\n{export} > invalid\n{export} > /lab\n", encoding="ascii")
+        for name, args in (("mixed", ["-pathFile", paths]), ("implicit", [export]),
+                           ("cwd", [".", "/lab"]), ("implicit-cwd", ["."])):
+            output = self.command("startup-" + name, [self.exe, "-addr", "127.0.0.1", "-id", "0", "4294967295",
+                                                       "-log", "ON", *args], data=b"quit\n", timeout=15)
+            if "Listening on 127.0.0.1" not in output or "Path #1" not in output:
+                raise RuntimeError(f"{name} did not register a usable export\n{output[-1200:]}")
+            self.check_ports()
         for port in self.ports:
             for protocol, kind in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
                 with socket.socket(socket.AF_INET, kind) as blocker:

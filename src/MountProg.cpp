@@ -4,8 +4,6 @@
 #include <string.h>
 #include <map>
 #include <fstream>
-#include <sstream>
-#include <iostream>
 #include <string>
 #include <direct.h>
 #include <windows.h>
@@ -102,32 +100,60 @@ bool CMountProg::SetPathFile(const char *file)
 	return false;
 }
 
-void CMountProg::Export(const char *path, const char *pathAlias)
+// Apply the same alias rules to configuration and to incoming MOUNT paths.
+static bool NormalizeMountPath(std::string &path)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_mutex);
-	char *formattedPath = FormatPath(path, FORMAT_PATH);
-	char *formattedAlias = FormatPath(pathAlias, FORMAT_PATHALIAS);
+    if (path.size() > MAXPATHLEN ||
+        !MultiByteToWideChar(GetACP(), MB_ERR_INVALID_CHARS, path.c_str(), -1, NULL, 0)) return false;
+    NormalizeMountSeparators(path);
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    if (path.empty() || path[0] != '/') return false;
+    for (size_t start = 1; start < path.size();) {
+        const size_t end = path.find('/', start);
+        const auto component = path.substr(start, end - start);
+        if (component == "." || component == ".." || component.find(':') != std::string::npos) return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
 
-	if (formattedPath != NULL && formattedAlias != NULL) {
-		if (m_PathMap.count(formattedAlias) == 0) {
-			m_PathMap[formattedAlias] = formattedPath;
-			printf("Path #%zu is: %s, path alias is: %s\n", m_PathMap.size(), path, pathAlias);
-		} else {
-			printf("Path %s with path alias %s already known\n", path, pathAlias);
-		}
+bool CMountProg::Export(const char *path, const char *pathAlias)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    char *formatted = FormatPath(path, FORMAT_PATH);
+    if (!formatted) return false;
+    const std::string source(formatted);
+    free(formatted);
 
-	}
-	free(formattedPath);
-	free(formattedAlias);
+    std::string alias;
+    if (pathAlias) {
+        char *name = FormatPath(pathAlias, FORMAT_PATHALIAS);
+        if (!name) return false;
+        alias = name;
+        free(name);
+    } else {
+        // FormatPath expands drive paths (including ".") to \\?\C:\...
+        alias = source;
+        if (_strnicmp(alias.c_str(), "\\\\?\\UNC\\", 8) == 0) alias.replace(0, 8, "//");
+        else if (alias.compare(0, 4, "\\\\?\\") == 0) alias = "/" + alias.substr(4, 1) + alias.substr(6);
+    }
+    if (!NormalizeMountPath(alias)) return false;
+    const auto existing = m_PathMap.find(alias);
+    if (existing != m_PathMap.end()) return existing->second == source;
 
+    std::string resolved;
+    if (!FinalDirectoryPath(source, resolved) || resolved.size() >= sizeof(m_finalPath)) return false;
+    m_PathMap.emplace(alias, source);
+    printf("Path #%zu is: %s, path alias is: %s\n", m_PathMap.size(), path, alias.c_str());
+    return true;
 }
 
 bool CMountProg::Refresh()
 {
 	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	if (m_pPathFile != NULL) {
-		ReadPathsFromFile(m_pPathFile);
-		return true;
+		return ReadPathsFromFile(m_pPathFile);
 	}
 
 	return false;
@@ -289,23 +315,11 @@ bool CMountProg::GetPath(char **returnPath)
         m_pInStream->Read(m_pathBuffer, size) != size || m_pInStream->Skip(padding) != padding) return false;
     if (memchr(m_pathBuffer, '\0', size)) return false;
     std::string requested(m_pathBuffer, size);
-    if (!MultiByteToWideChar(GetACP(), MB_ERR_INVALID_CHARS, requested.c_str(), -1, NULL, 0)) return false;
-    NormalizeMountSeparators(requested);
-    while (requested.size() > 1 && requested.back() == '/') requested.pop_back();
-    if (requested.empty() || requested[0] != '/') return false;
-    for (size_t start = 1; start < requested.size();) {
-        size_t end = requested.find('/', start);
-        std::string component = requested.substr(start, end - start);
-        if (component == "." || component == ".." || component.find(':') != std::string::npos) return false;
-        if (end == std::string::npos) break;
-        start = end + 1;
-    }
+    if (!NormalizeMountPath(requested)) return false;
     const std::string *selectedRoot = NULL;
     std::string selectedAlias;
     for (const auto &entry : m_PathMap) {
-        std::string alias = entry.first;
-        NormalizeMountSeparators(alias);
-        while (alias.size() > 1 && alias.back() == '/') alias.pop_back();
+        const auto &alias = entry.first;
         if (requested.compare(0, alias.size(), alias) != 0 ||
             (alias != "/" && requested.size() > alias.size() && requested[alias.size()] != '/')) continue;
         if (!selectedRoot || alias.size() > selectedAlias.size()) {
@@ -330,38 +344,25 @@ bool CMountProg::GetPath(char **returnPath)
 
 bool CMountProg::ReadPathsFromFile(const char* sFileName)
 {
-	std::ifstream pathFile(sFileName);
+    std::ifstream pathFile(sFileName);
+    if (!pathFile) {
+        fprintf(stderr, "Can't open file %s.\n", sFileName);
+        return false;
+    }
 
-	if (pathFile.is_open()) {
-		std::string line, path;
-		std::vector<std::string> paths;
-		std::istringstream ss;
-
-		while (std::getline(pathFile, line)) {
-			ss.clear();
-			paths.clear();
-			ss.str(line);
-
-			// split path and alias separated by '>'
-			while (std::getline(ss, path, '>')) {
-				paths.push_back(path);
-			}
-			if (paths.size() < 1) {
-				continue;
-			}
-			if (paths.size() < 2) {
-				paths.push_back(paths[0]);
-			}
-
-			// Export uses FormatPath for both file and command-line paths.
-			Export(paths[0].c_str(), paths[1].c_str());
-		}
-	} else {
-		printf("Can't open file %s.\n", sFileName);
-		return false;
-	}
-
-	return true;
+    bool registered = false;
+    std::string line;
+    while (std::getline(pathFile, line)) {
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string::npos || line[first] == '#' || line.find('\0') != std::string::npos) continue;
+        const auto separator = line.find('>');
+        if (separator == std::string::npos) {
+            if (Export(line.c_str(), nullptr)) registered = true;
+        } else if (line.find('>', separator + 1) == std::string::npos) {
+            if (Export(line.substr(0, separator).c_str(), line.c_str() + separator + 1)) registered = true;
+        }
+    }
+    return registered;
 }
 
 char *CMountProg::FormatPath(const char *pPath, pathFormats format)
@@ -422,6 +423,7 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 				result = resized;
 				strcpy_s(result, len + 1, path1);
 			} else if (result[1] == '\\') {
+                if (strlen(path1) + len - 1 >= sizeof(path1)) { free(result); return NULL; }
 				strcat_s(path1, result + 1);
 				len = strlen(path1);
 				char *resized = (char *)realloc(result, len + 1);
@@ -433,6 +435,7 @@ char *CMountProg::FormatPath(const char *pPath, pathFormats format)
 		}
 		if (len >= 2 && result[1] == ':' && ((result[0] >= 'A' && result[0] <= 'Z') || (result[0] >= 'a' && result[0] <= 'z'))) { //check path format
 			char tempPath[MAXPATHLEN] = "\\\\?\\";
+            if (len + 4 >= sizeof(tempPath)) { free(result); return NULL; }
 			strcat_s(tempPath, result);
 			len = strlen(tempPath);
 			char *resized = (char *)realloc(result, len + 1);

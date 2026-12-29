@@ -105,6 +105,63 @@ async function tcpExchange(port,body) {
   s.destroy();
  }
 }
+async function checkPortmap() {
+ const services=[[100000,2,portmapPort],[100003,3,nfsPort],[100005,1,mountPort],[100005,3,mountPort]];
+ for (const send of [rpc,udpRpc]) {
+  const dump=await send(portmapPort,100000,2,4,Buffer.alloc(0));
+  const mappings=[];
+  let pos=0;
+  while (dump.readUInt32BE(pos)) {
+   assert.equal(dump.readUInt32BE(pos),1);
+   mappings.push(dump.subarray(pos+4,pos+20).toString('hex'));
+   pos+=20;
+  }
+  assert.equal(pos+4,dump.length);
+  const expected=[];
+  for (const [prog,vers,port] of services) for (const proto of [6,17]) {
+   expected.push(words(prog,vers,proto,port).toString('hex'));
+   const reply=await send(portmapPort,100000,2,3,words(prog,vers,proto,0));
+   assert.deepStrictEqual(reply,words(port),'GETPORT '+[prog,vers,proto]);
+  }
+  assert.deepStrictEqual(mappings.sort(),expected.sort(),'DUMP registered listeners');
+  for (const query of [[100004,3,6],[100003,4,6],[100003,3,99]]) {
+   assert.deepStrictEqual(await send(portmapPort,100000,2,3,words(...query,0)),words(0));
+  }
+  await send(portmapPort,100000,2,3,words(100003,3),4);
+ }
+ console.log('PASS TCP/UDP portmap DUMP matches GETPORT and configured ports');
+}
+
+async function checkReset(child,filename,expected) {
+ const root=await mountExport();
+ const handle=await lookupFile(root,filename);
+ await checkFileImage(handle,expected);
+ for (const send of [rpc,udpRpc]) {
+  // Wait for the console acknowledgement so a slow stdin reader cannot give a false pass.
+  await new Promise((resolve,reject)=>{
+   let output='';
+   function received(data) {
+    output+=data;
+    if (output.includes('NFS service reset')) finish();
+   }
+   function finish(error) {
+    clearTimeout(timer);
+    child.stdout.off('data',received);
+    if (error) reject(error); else resolve();
+   }
+   const timer=setTimeout(()=>finish(new Error('reset acknowledgement timeout')),3000);
+   child.stdout.on('data',received);
+   child.stdin.write('reset\n');
+  });
+  await send(nfsPort,100003,3,0,Buffer.alloc(0));
+  const attrs=await send(nfsPort,100003,3,1,opaque(handle));
+  assert.deepStrictEqual(attrs.subarray(16,24),words(1000,1001),'reset preserved UID/GID');
+  await checkFileImage(handle,expected,send);
+  assert.deepStrictEqual(await mountExport(),root);
+ }
+ console.log('PASS repeated reset preserves existing handles and NFS service over TCP/UDP');
+}
+
 async function checkVersions() {
  const xid=0x789abcde;
  for (const exchange of [tcpExchange,udpExchange]) {
@@ -619,7 +676,8 @@ async function main() {
  let child;
  async function startServer() {
   await checkLoopbackPorts();
-  child=spawn(executable,['-addr','127.0.0.1',exportPath,'/test'],{stdio:['pipe','ignore','ignore']});
+  child=spawn(executable,['-addr','127.0.0.1','-id','1000','1001',exportPath,'/test'],{stdio:['pipe','pipe','ignore']});
+  child.stdout.resume();
   await once(child,'spawn');
   for (const port of [portmapPort,mountPort,nfsPort]) {
    for (let attempt=0;;attempt++) {
@@ -675,6 +733,8 @@ async function main() {
   assert(elapsed < 1, `excessive CPU after disconnect: ${elapsed.toFixed(3)}s`);
   await udpRpc(portmapPort,100000,2,0,Buffer.alloc(0));
   await checkVersions();
+  await checkPortmap();
+  await checkReset(child,filename,expected);
   await nfsRead(fixture,expected,path.basename(listing));
   await checkUncLookup(exportPath);
   await checkWriteTransports(exportPath);

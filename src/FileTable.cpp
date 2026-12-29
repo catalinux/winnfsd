@@ -580,9 +580,16 @@ unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
     return ERROR_SUCCESS;
 }
 
+#ifdef WINNFSD_STORAGE_TEST
+extern BOOL NfsTestDeleteFile(const char *path);
+static const auto DeleteEntryFile = NfsTestDeleteFile;
+#else
+static const auto DeleteEntryFile = DeleteFileA;
+#endif
+
 static DWORD RemoveEntry(const char *path, bool directory)
 {
-    if (directory ? RemoveDirectoryA(path) : DeleteFileA(path)) return ERROR_SUCCESS;
+    if (directory ? RemoveDirectoryA(path) : DeleteEntryFile(path)) return ERROR_SUCCESS;
     const DWORD error = GetLastError();
     if (error != ERROR_ACCESS_DENIED) return error;
 
@@ -611,14 +618,14 @@ static DWORD RemoveEntry(const char *path, bool directory)
     return failure;
 }
 
-bool RemoveFile(const char *path)
+DWORD RemoveFile(const char *path)
 {
-    if (RemoveEntry(path, false) != ERROR_SUCCESS) return false;
-    g_FileTable.RemoveItem(path);
-    return true;
+    const DWORD error = RemoveEntry(path, false);
+    if (!error) g_FileTable.RemoveItem(path);
+    return error;
 }
 
-int RemoveFolder(const char *path)
+DWORD RemoveFolder(const char *path)
 {
     const DWORD error = RemoveEntry(path, true);
     if (error) return error;

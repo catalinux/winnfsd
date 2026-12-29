@@ -21,7 +21,7 @@ class CMountProg : public CRPCProg
     CMountProg();
     virtual ~CMountProg();
 	bool SetPathFile(const char *file);
-    void Export(const char *path, const char *pathAlias);
+    bool Export(const char *path, const char *pathAlias);
 	bool Refresh();
     char *GetClientAddr(int nIndex);
     int GetMountNumber(void);

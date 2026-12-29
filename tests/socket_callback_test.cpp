@@ -61,14 +61,11 @@ static bool testPortmapBacklog() {
     CServerSocket server;
     burstDone = CreateEvent(NULL, TRUE, FALSE, NULL);
     if (!burstDone) return false;
-    char loopback[] = "127.0.0.1";
-    g_sInAddr = loopback;
     burstPassed = false;
     const bool done = server.Open(0, 3) && WaitForSingleObject(burstDone, 5000) == WAIT_OBJECT_0;
     server.Close();
     CloseHandle(burstDone);
     burstDone = NULL;
-    g_sInAddr = NULL;
     return done && burstPassed;
 }
 #endif
@@ -178,8 +175,6 @@ static bool testPoolHelperClose() {
     int size = sizeof(addr);
     if (probe == INVALID_SOCKET || bind(probe, (sockaddr *)&addr, size) || getsockname(probe, (sockaddr *)&addr, &size)) return false;
     closesocket(probe);
-    char loopback[] = "127.0.0.1";
-    g_sInAddr = loopback;
     HelperCloseListener listener;
     CServerSocket server;
     server.SetListener(&listener);
@@ -246,8 +241,6 @@ static bool testPoolDelete() {
     int size = sizeof(addr);
     if (probe == INVALID_SOCKET || bind(probe, (sockaddr *)&addr, size) || getsockname(probe, (sockaddr *)&addr, &size)) return false;
     closesocket(probe);
-    char loopback[] = "127.0.0.1";
-    g_sInAddr = loopback;
     Listener listener(true);
     CServerSocket server;
     server.SetListener(&listener);
@@ -342,6 +335,7 @@ int main() {
     if (stream.GetPosition() != 1 || stream.GetOutputSize() != 1) return 1;
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
+    g_listenAddress = htonl(INADDR_LOOPBACK);
     for (int port : {-1, 65536}) {
         CServerSocket tcp;
         CDatagramSocket udp;

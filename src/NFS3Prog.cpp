@@ -1195,8 +1195,9 @@ nfsstat3 CNFS3Prog::RemoveEntry(bool directory)
             }
         } else if (directory) {
             stat = NFS3ERR_NOTDIR;
-        } else if (!RemoveFile(path)) {
-            stat = NFS3ERR_IO;
+        } else {
+            const DWORD error = RemoveFile(path);
+            if (error) stat = FileError(error);
         }
     }
 

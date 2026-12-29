@@ -43,10 +43,7 @@ bool CDatagramSocket::Open(int nPort)
     memset(&localAddr, 0, sizeof(localAddr));
     localAddr.sin_family = AF_INET;
     localAddr.sin_port = htons(static_cast<u_short>(m_nPort));
-	localAddr.sin_addr.s_addr = g_sInAddr ? inet_addr(g_sInAddr) : INADDR_ANY;
-	if (localAddr.sin_addr.s_addr == INADDR_NONE) {
-		localAddr.sin_addr.s_addr = INADDR_ANY;
-	}
+    localAddr.sin_addr.s_addr = g_listenAddress;
 
     if (bind(m_Socket, (struct sockaddr *)&localAddr, sizeof(struct sockaddr)) == SOCKET_ERROR) {
         closesocket(m_Socket);

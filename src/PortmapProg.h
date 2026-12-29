@@ -2,28 +2,16 @@
 #define _PORTMAPPROG_H_
 
 #include "RPCProg.h"
+#include <map>
 #include <mutex>
-
-#define PORT_NUM 10
-
-typedef struct
-{
-    unsigned long prog;
-    unsigned long vers;
-    unsigned long proto;
-    unsigned long port;
-} PORTMAP_HEADER;
 
 class CPortmapProg : public CRPCProg
 {
     public:
-    CPortmapProg();
-    virtual ~CPortmapProg();
-    void Set(unsigned long nProg, unsigned long nPort);
+    void Set(unsigned long program, unsigned long version, unsigned long port);
     int Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam);
 
     protected:
-    unsigned long m_nPortTable[PORT_NUM];
     IInputStream *m_pInStream;
     IOutputStream *m_pOutStream;
 
@@ -36,6 +24,8 @@ class CPortmapProg : public CRPCProg
     void ProcedureCALLIT(void);
 
     private:
+    // Both transports listen on the same port for each program/version.
+    std::map<std::pair<unsigned long, unsigned long>, unsigned long> m_ports;
     std::mutex m_mutex;
     ProcessParam *m_pParam;
     int m_nResult;

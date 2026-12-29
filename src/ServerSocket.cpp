@@ -53,10 +53,7 @@ bool CServerSocket::Open(int nPort, int nMaxNum)
     memset(&localAddr, 0, sizeof(localAddr));
     localAddr.sin_family = AF_INET;
     localAddr.sin_port = htons(static_cast<u_short>(m_nPort));
-	localAddr.sin_addr.s_addr = g_sInAddr ? inet_addr(g_sInAddr) : INADDR_ANY;
-	if (localAddr.sin_addr.s_addr == INADDR_NONE) {
-		localAddr.sin_addr.s_addr = INADDR_ANY;
-	}
+    localAddr.sin_addr.s_addr = g_listenAddress;
 
     if (bind(m_ServerSocket, (struct sockaddr *)&localAddr, sizeof(localAddr)) == SOCKET_ERROR)	{
         closesocket(m_ServerSocket);

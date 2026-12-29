@@ -83,7 +83,7 @@ Edited in 2016 by Peter Philipp (Cando Image GmbH), Marc Harding
 
 Usage: WinNFSd.exe [-id <uid> <gid>] [-log on | off] [-pathFile <file>] [-addr <ip>] [export path] [alias path]
 
-At least a file or a path is needed
+At least one valid directory export is needed
 For example:
 On Windows> WinNFSd.exe d:\work
 On Linux> mount -t nfs 192.168.12.34:/d/work mount
@@ -94,8 +94,22 @@ On Linux> mount -t nfs 192.168.12.34:/exports
 
 Another example where WinNFSd is only bound to a specific interface:
 On Windows> WinNFSd.exe -addr 192.168.12.34 d:\work /exports
-On Linux> mount - t nfs 192.168.12.34: / exports
+On Linux> mount -t nfs 192.168.12.34:/exports mount
 
-Use "." to export the current directory (works also for -filePath):
+Use "." to export the current directory (works also for -pathFile):
 On Windows> WinNFSd.exe . /exports
 ```
+
+WinNFSd validates startup options before opening listeners. Use decimal UID
+and GID values from 0 to 4294967295, `-log on` or `-log off`, and a dotted
+IPv4 address for `-addr`. Omitting `-addr` selects all interfaces.
+
+An explicit export must be an accessible directory with a valid mount
+alias. With `-pathFile`, invalid entries are skipped. At least one usable
+export must be present at startup, either in the file or on the command
+line. The `refresh` command and subsequent mount requests pick up newly
+added exports.
+
+Use the console command `reset` to replace the NFS handler and clear its
+directory cache after active requests finish. Existing mounts, file
+handles, UID/GID and logging settings are preserved.

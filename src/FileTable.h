@@ -90,6 +90,6 @@ extern void RegisterNfsExportRoot(const char *path);
 extern bool IsNfsPathAllowed(const char *path, bool allowMissing = false);
 unsigned long RenameDirectory(const char *pathFrom, const char *pathTo,
                               const std::function<bool(unsigned)> &wait = {});
-extern int RemoveFolder(const char *path);
-extern bool RemoveFile(const char *path);
+DWORD RemoveFolder(const char *path);
+DWORD RemoveFile(const char *path);
 #endif

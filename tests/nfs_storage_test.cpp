@@ -681,6 +681,19 @@ static void checkFsstat()
     puts("PASS FSSTAT: directory and file handles, distinct 64-bit free and available space, disk error");
 }
 
+enum class DeleteFault { None, Denied, Disappeared };
+static DeleteFault deleteFault;
+
+BOOL NfsTestDeleteFile(const char *path)
+{
+    if (deleteFault == DeleteFault::Denied) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (deleteFault == DeleteFault::Disappeared) CHECK(DeleteFileA(path));
+    return DeleteFileA(path);
+}
+
 static void checkRemovalTypes()
 {
     const auto file = root + "\\readonly-file", folder = root + "\\ordinary-dir";
@@ -698,6 +711,24 @@ static void checkRemovalTypes()
     CHECK(GetFileAttributesA(file.c_str()) == fileAttrs && contents(file) == "KEEP");
     checkWcc(request(12, entry("ordinary-dir"), 21)); // ISDIR
     CHECK(GetFileAttributesA(folder.c_str()) == dirAttrs);
+    const auto held = root + "\\held-file";
+    save(held, "KEEP", 4);
+    const auto original = lookup("held-file");
+    HANDLE blocker = CreateFileA(held.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(blocker != INVALID_HANDLE_VALUE);
+    checkWcc(request(12, entry("held-file"), 13)); // ACCES, not a generic I/O error
+    CloseHandle(blocker);
+    deleteFault = DeleteFault::Denied;
+    checkWcc(request(12, entry("held-file"), 13));
+    CHECK(contents(held) == "KEEP" && lookup("held-file") == original);
+    deleteFault = DeleteFault::Disappeared;
+    checkWcc(request(12, entry("held-file"), 2)); // NOENT after the initial type check
+    deleteFault = DeleteFault::None;
+    CHECK(GetFileAttributesA(held.c_str()) == INVALID_FILE_ATTRIBUTES);
+    save(held, "NEXT", 4);
+    checkWcc(request(12, entry("held-file"), 0));
+    puts("PASS REMOVE: sharing denial, access denial, disappearance and WCC");
     checkWcc(request(12, entry("readonly-file"), 0));
     const auto child = folder + "\\keep";
     save(child, "KEEP", 4);

@@ -1,7 +1,5 @@
 #include "PortmapProg.h"
-#include <string.h>
 
-#define MIN_PROG_NUM 100000
 enum
 {
     MAPPROC_NULL = 0,
@@ -18,35 +16,12 @@ enum
     IPPROTO_UDP = 17
 };
 
-enum
-{
-    PORTMAP_PORT = 111,
-    MOUNT_PORT = 1058,
-    NFS_PORT = 2049
-};
-
-enum
-{
-    PROG_PORTMAP = 100000,
-    PROG_NFS = 100003,
-    PROG_MOUNT = 100005
-};
-
 typedef void (CPortmapProg::*PPROC)(void);
 
-CPortmapProg::CPortmapProg() : CRPCProg()
-{
-    memset(m_nPortTable, 0, PORT_NUM * sizeof(int));
-}
-
-CPortmapProg::~CPortmapProg()
-{
-}
-
-void CPortmapProg::Set(unsigned long nProg, unsigned long nPort)
+void CPortmapProg::Set(unsigned long program, unsigned long version, unsigned long port)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_nPortTable[nProg - MIN_PROG_NUM] = nPort;  //set port for program
+    m_ports[{program, version}] = port;
 }
 
 int CPortmapProg::Process(IInputStream *pInStream, IOutputStream *pOutStream, ProcessParam *pParam)
@@ -100,27 +75,28 @@ void CPortmapProg::ProcedureUNSET(void)
 
 void CPortmapProg::ProcedureGETPORT(void)
 {
-    PORTMAP_HEADER header;
-    unsigned long nPort;
-
     PrintLog("GETPORT");
-    m_pInStream->Read(&header.prog);  //program
-    m_pInStream->Skip(12);
-    nPort = header.prog >= MIN_PROG_NUM && header.prog < MIN_PROG_NUM + PORT_NUM ? m_nPortTable[header.prog - MIN_PROG_NUM] : 0;
-    PrintLog(" %d %d", header.prog, nPort);
-    m_pOutStream->Write(nPort);  //port
+    unsigned long program, version, protocol, ignored;
+    if (m_pInStream->Read(&program) != 4 || m_pInStream->Read(&version) != 4 ||
+        m_pInStream->Read(&protocol) != 4 || m_pInStream->Read(&ignored) != 4) {
+        m_nResult = PRC_FAIL;
+        return;
+    }
+    const auto entry = m_ports.find({program, version});
+    const bool supported = protocol == IPPROTO_TCP || protocol == IPPROTO_UDP;
+    const unsigned long port = supported && entry != m_ports.end() ? entry->second : 0;
+    PrintLog(" %lu %lu", program, port);
+    m_pOutStream->Write(port);
 }
 
 void CPortmapProg::ProcedureDUMP(void)
 {
     PrintLog("DUMP");
 
-    Write(PROG_PORTMAP, 2, IPPROTO_TCP, PORTMAP_PORT);
-    Write(PROG_PORTMAP, 2, IPPROTO_UDP, PORTMAP_PORT);
-    Write(PROG_NFS, 3, IPPROTO_TCP, NFS_PORT);
-    Write(PROG_NFS, 3, IPPROTO_UDP, NFS_PORT);
-    Write(PROG_MOUNT, 3, IPPROTO_TCP, MOUNT_PORT);
-    Write(PROG_MOUNT, 3, IPPROTO_UDP, MOUNT_PORT);
+    for (const auto &entry : m_ports) {
+        Write(entry.first.first, entry.first.second, IPPROTO_TCP, entry.second);
+        Write(entry.first.first, entry.first.second, IPPROTO_UDP, entry.second);
+    }
 
     m_pOutStream->Write(0);
 }

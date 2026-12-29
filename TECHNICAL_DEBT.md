@@ -60,8 +60,10 @@ and handle reuse since `1dea81c`.
 
 ## Startup, exports and removal
 
-The [integration runner](tests/run_integration.py) checks missing arguments
-for `-id`, `-addr`, `-log` and `-pathFile` before listener startup. The
+The [integration runner](tests/run_integration.py) checks missing arguments,
+invalid IDs, IPv4 addresses, log values, unknown options and unusable
+exports before listener startup. The [mount suite](tests/mount_policy_test.cpp)
+also adds an export to a running server's path file and mounts it. The
 [socket suite](tests/socket_callback_test.cpp) checks that TCP and UDP
 reject ports outside the 16-bit range before conversion.
 
@@ -69,10 +71,17 @@ The [mount suite](tests/mount_policy_test.cpp) compares the full MOUNT
 EXPORT reply for versions 1 and 3, including an empty list, all four XDR
 padding lengths and a single end marker.
 
+The [RPC suite](tests/rpc_tcp_node_test.js) compares portmapper DUMP with
+GETPORT over TCP and UDP on offset ports, including MOUNT v1 and v3.
+It waits for two console resets and reuses the original handle to check
+file contents, UID/GID and service availability after each reset.
+
 `checkRemovalTypes` in the [storage suite](tests/nfs_storage_test.cpp)
 checks that RMDIR on a nonempty read-only directory returns
 `NFS3ERR_NOTEMPTY` and preserves the flag and child data. After removing
-the child, the same request must succeed.
+the child, the same request must succeed. REMOVE also distinguishes a
+sharing or access denial from a file disappearing during deletion, with
+directory attributes before and after the operation.
 
 ## Covered since the WRITE mutation experiment
 

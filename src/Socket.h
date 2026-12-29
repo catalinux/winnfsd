@@ -6,7 +6,7 @@
 #include <winsock.h>
 #include <memory>
 
-extern char *g_sInAddr;
+extern unsigned long g_listenAddress; // IPv4 in network byte order
 
 class CSocket
 {

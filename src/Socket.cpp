@@ -5,7 +5,7 @@
 #define SD_BOTH 2 // winsock.h predates the Winsock 2 constant
 #endif
 
-char *g_sInAddr;
+unsigned long g_listenAddress = INADDR_ANY;
 
 static constexpr DWORD TCP_RECORD_TIMEOUT_MS = 120000;
 static constexpr DWORD TCP_SEND_TIMEOUT_MS = 30000;

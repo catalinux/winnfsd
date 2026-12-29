@@ -1,3 +1,5 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "Socket.h"
 #include "RPCServer.h"
 #include "PortmapProg.h"
@@ -6,9 +8,9 @@
 #include "ServerSocket.h"
 #include "DatagramSocket.h"
 #include <stdio.h>
-#include <direct.h>
-#include <iostream>
-#include <fstream>
+#include <errno.h>
+#include <stdlib.h>
+#include <memory>
 
 // Integration builds can coexist with a running NFS server.
 #ifndef WINNFSD_TEST_PORT_OFFSET
@@ -31,14 +33,14 @@ static unsigned int g_nUID, g_nGID;
 static bool g_bLogOn;
 static CRPCServer g_RPCServer;
 static CPortmapProg g_PortmapProg;
-static CNFSProg g_NFSProg;
+static std::unique_ptr<CNFSProg> g_NFSProg;
 static CMountProg g_MountProg;
 
 static void printUsage(char *pExe)
 {
     printf("\n");
     printf("Usage: %s [-id <uid> <gid>] [-log on | off] [-pathFile <file>] [-addr <ip>] [export path] [alias path]\n\n", pExe);
-    printf("At least a file or a path is needed\n");
+    printf("At least one valid directory export is needed\n");
     printf("For example:\n");
     printf("On Windows> %s d:\\work\n", pExe);
     printf("On Linux> mount -t nfs 192.168.12.34:/d/work mount\n\n");
@@ -47,7 +49,7 @@ static void printUsage(char *pExe)
     printf("On Linux> mount -t nfs 192.168.12.34:/exports\n\n");
     printf("Another example where WinNFSd is only bound to a specific interface:\n");
     printf("On Windows> %s -addr 192.168.12.34 d:\\work /exports\n", pExe);
-    printf("On Linux> mount - t nfs 192.168.12.34: / exports\n\n");
+    printf("On Linux> mount -t nfs 192.168.12.34:/exports mount\n\n");
     printf("Use \".\" to export the current directory (works also for -pathFile):\n");
     printf("On Windows> %s . /exports\n", pExe);
 }
@@ -79,7 +81,7 @@ static void printHelp(void)
     printf("log on/off: display log messages or not\n");
     printf("list: list mounted clients\n");
     printf("refresh: refresh the mounted folders\n");
-    printf("reset: reset the service\n");
+    printf("reset: reset NFS request and directory cache state, keeping mounts and file handles\n");
     printf("quit: quit this program\n");
     printLine();
 }
@@ -122,6 +124,16 @@ static void printConfirmQuit(void)
     printf("Are you sure to quit? (y/N): ");
 }
 
+static void resetNfs()
+{
+    auto next = std::make_unique<CNFSProg>();
+    next->SetUserID(g_nUID, g_nGID);
+    next->SetLogOn(g_bLogOn);
+    // Set waits for in-flight RPCs. Retire the old handler only after the swap.
+    g_RPCServer.Set(PROG_NFS, next.get());
+    g_NFSProg = std::move(next);
+}
+
 static void inputCommand(void)
 {
 	char command[20];
@@ -140,10 +152,9 @@ static void inputCommand(void)
 			printAbout();
 		} else if (_stricmp(command, "help") == 0) {
 			printHelp();
-		} else if (_stricmp(command, "log on") == 0) {
-			g_RPCServer.SetLogOn(true);
-		} else if (_stricmp(command, "log off") == 0) {
-			g_RPCServer.SetLogOn(false);
+		} else if (_stricmp(command, "log on") == 0 || _stricmp(command, "log off") == 0) {
+            g_bLogOn = _stricmp(command, "log on") == 0;
+            g_RPCServer.SetLogOn(g_bLogOn);
 		} else if (_stricmp(command, "list") == 0) {
 			printList();
 		} else if (_stricmp(command, "quit") == 0) {
@@ -160,7 +171,9 @@ static void inputCommand(void)
 		} else if (_stricmp(command, "refresh") == 0) {
 			g_MountProg.Refresh();
 		} else if (_stricmp(command, "reset") == 0) {
-			g_RPCServer.Set(PROG_NFS, NULL);
+            resetNfs();
+            puts("NFS service reset");
+            fflush(stdout);
 		} else if (strcmp(command, "") != 0) {
 			printf("Unknown command: '%s'\n", command);
 			printf("Type 'help' to see help\n");
@@ -168,7 +181,7 @@ static void inputCommand(void)
 	}
 }
 
-static bool start(const char *path, const char *alias)
+static bool start(const char *address)
 {
     // Both socket destructors close their listeners on partial startup and on quit.
     struct Daemon {
@@ -182,14 +195,13 @@ static bool start(const char *path, const char *alias)
         {"Mount", MOUNT_PORT, 3}
     };
 
-	g_PortmapProg.Set(PROG_MOUNT, MOUNT_PORT);  //map port for mount
-	g_PortmapProg.Set(PROG_NFS, NFS_PORT);  //map port for nfs
-	g_NFSProg.SetUserID(g_nUID, g_nGID);  //set uid and gid of files
-
-    if (path) g_MountProg.Export(path, alias);
+    g_PortmapProg.Set(PROG_PORTMAP, 2, PORTMAP_PORT);
+    g_PortmapProg.Set(PROG_NFS, 3, NFS_PORT);
+    g_PortmapProg.Set(PROG_MOUNT, 1, MOUNT_PORT);
+    g_PortmapProg.Set(PROG_MOUNT, 3, MOUNT_PORT);
 
 	g_RPCServer.Set(PROG_PORTMAP, &g_PortmapProg);  //program for portmap
-	g_RPCServer.Set(PROG_NFS, &g_NFSProg);  //program for nfs
+    resetNfs();
 	g_RPCServer.Set(PROG_MOUNT, &g_MountProg);  //program for mount
 	g_RPCServer.SetLogOn(g_bLogOn);
 
@@ -207,7 +219,7 @@ static bool start(const char *path, const char *alias)
         printf("%s daemon started\n", daemon.name);
     }
 
-    printf("Listening on %s\n", g_sInAddr);
+    printf("Listening on %s\n", address);
     inputCommand();
     return true;
 }
@@ -218,10 +230,22 @@ static int missingValue(const char *option)
     return 1;
 }
 
+static bool parseId(const char *value, unsigned int &id)
+{
+    if (*value < '0' || *value > '9') return false;
+    char *end;
+    errno = 0;
+    const unsigned long number = strtoul(value, &end, 10);
+    if (*end || errno == ERANGE) return false;
+    id = static_cast<unsigned int>(number);
+    return true;
+}
+
 int main(int argc, char *argv[])
 {
     const char *path = nullptr, *alias = nullptr;
-    bool pathFile = false;
+    const char *address = "0.0.0.0";
+    bool hasExports = false;
 
     WSADATA wsaData;
 
@@ -235,33 +259,63 @@ int main(int argc, char *argv[])
 
     g_nUID = g_nGID = 0;
     g_bLogOn = true;
-	g_sInAddr = "0.0.0.0";
 
     for (int i = 1; i < argc; i++) {//parse parameters
         if (_stricmp(argv[i], "-id") == 0) {
             if (argc - i < 3) return missingValue(argv[i]);
-            g_nUID = atoi(argv[++i]);
-            g_nGID = atoi(argv[++i]);
+            if (!parseId(argv[i + 1], g_nUID) || !parseId(argv[i + 2], g_nGID)) {
+                fprintf(stderr, "Invalid -id: expected two unsigned 32-bit decimal IDs.\n");
+                return 1;
+            }
+            i += 2;
         } else if (_stricmp(argv[i], "-log") == 0) {
             if (argc - i < 2) return missingValue(argv[i]);
-            g_bLogOn = _stricmp(argv[++i], "off") != 0;
+            const char *value = argv[++i];
+            if (_stricmp(value, "on") && _stricmp(value, "off")) {
+                fprintf(stderr, "Invalid -log: expected on or off.\n");
+                return 1;
+            }
+            g_bLogOn = _stricmp(value, "on") == 0;
         } else if (_stricmp(argv[i], "-addr") == 0) {
             if (argc - i < 2) return missingValue(argv[i]);
-            g_sInAddr = argv[++i];
+            address = argv[++i];
+            IN_ADDR parsed = {};
+            if (InetPtonA(AF_INET, address, &parsed) != 1 || parsed.s_addr == INADDR_NONE) {
+                fprintf(stderr, "Invalid -addr: expected an IPv4 address.\n");
+                return 1;
+            }
+            g_listenAddress = parsed.s_addr;
         } else if (_stricmp(argv[i], "-pathFile") == 0) {
             if (argc - i < 2) return missingValue(argv[i]);
             const char *file = argv[++i];
             if (!g_MountProg.SetPathFile(file)) {
-                printf("Can't open file %s.\n", file);
+                fprintf(stderr, "Can't open -pathFile %s.\n", file);
                 return 1;
             }
-            g_MountProg.Refresh();
-            pathFile = true;
-        } else if (argc - i <= 2) {
+            if (g_MountProg.Refresh()) hasExports = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown option: %s.\n", argv[i]);
+            return 1;
+        } else if (argc - i > 2) {
+            fprintf(stderr, "Too many arguments: expected an export path and optional alias.\n");
+            return 1;
+        } else {
             path = argv[i];
-            alias = i + 1 < argc ? argv[i + 1] : path;
+            if (i + 1 < argc) alias = argv[i + 1];
             break;
         }
+    }
+
+    if (path) {
+        if (!g_MountProg.Export(path, alias)) {
+            fprintf(stderr, "Invalid export: %s (alias %s).\n", path, alias ? alias : "default");
+            return 1;
+        }
+        hasExports = true;
+    }
+    if (!hasExports) {
+        fprintf(stderr, "No valid exports. Specify a directory or a populated -pathFile.\n");
+        return 1;
     }
 
     HWND console = GetConsoleWindow();
@@ -270,17 +324,12 @@ int main(int argc, char *argv[])
         ShowWindow(console, SW_HIDE); // hides the window
     }
 
-    if (!path && !pathFile) {
-        printf("No paths to mount\n");
-        return 1;
-    }
-
     const int error = WSAStartup(MAKEWORD(1, 1), &wsaData);
     if (error != 0) {
         fprintf(stderr, "WSAStartup failed with error %d.\n", error);
         return 1;
     }
-    const bool started = start(path, alias);
+    const bool started = start(address);
     WSACleanup();
 
     return started ? 0 : 1;
