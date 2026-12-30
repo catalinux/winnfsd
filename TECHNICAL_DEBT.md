@@ -4,11 +4,12 @@ See the [roadmap](ROADMAP.md) for priorities, proposed checks and known limits.
 
 ## Remaining work
 
-1. **Creation on restricted shares.** Verify CREATE and MKDIR on an SMB
-   export that allows creation and timestamp updates but denies deletion.
-   Both can retry without delete access. A subsequent initialization
-   failure can then leave the entry in place.
-   See [creation tests](#nfsv3-file-types-and-directory-operations).
+**Creation on restricted shares.** The [real ACL check](ROADMAP.md#creation-results)
+passed on Samba 4.19.5. CREATE and MKDIR can leave a new entry in place
+if initialization fails after retrying without delete access. Clients must
+check the name after an error. On the tested Samba 4.15.13 configuration,
+changing directory creation times caused stale handles. Compatibility
+with servers that report unstable creation times remains a limitation.
 
 ## RPC concurrency and handle lifetime
 

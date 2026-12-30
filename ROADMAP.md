@@ -20,7 +20,7 @@ log to find each change. Remote timing requires a separate SMB host.
 
 | ID | Deliverable | Dependency | Status and evidence |
 | --- | --- | --- | --- |
-| RM01 | Restricted CREATE and MKDIR | Independent | Partial. Native storage passed locally and both retry paths passed over loopback SMB with injected denial. [Real ACL run](tests/integration/README.md#what-runs) requires a restricted share and separate cleanup identity. |
+| RM01 | Restricted CREATE and MKDIR | Independent | Done. The [real ACL run](tests/integration/README.md#what-runs) and ordinary rollback passed on Samba 4.19.5 at 4f49e4e. See the [creation results](#creation-results) for the Samba 4.15 limitation. |
 | RM02 | Win32 release binary and large offsets | Independent | Done. [Actions run 38](https://github.com/catalinux/winnfsd/actions/runs/52820646487/job/163506268347) verified the stamped ae4c7ab Win32 binary on standard ports. Native sparse and CP932 tests passed. MOUNT, LOOKUP, WRITE, READ, the 4 GiB sentinel, GETATTR and COMMIT passed before upload of artifact 18269262422. |
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
 | RM04 | Linux candidate validation | Candidate after code changes | Done. Candidate b508613 passed Linux NFSv3 and all four Connectathon groups. See [candidate validation](#candidate-validation) for skips and warnings. |
@@ -79,7 +79,7 @@ Both RD01 and RD02 passed all five x64 suites and Win32 storage with CP932.
 
 ### 1. Verify creation on restricted SMB shares (P1)
 
-**Open test gap.** [CREATE and MKDIR](src/NFS3Prog.cpp) can retry without
+[CREATE and MKDIR](src/NFS3Prog.cpp) can retry without
 delete access. If initialization then fails, the new entry can remain on
 disk even though the client received an error. A retry may find that name
 already taken.
@@ -96,13 +96,13 @@ request can change the directory. Decode the before and after presence
 flags independently and check available attributes against the original
 parent. Check the name separately through LOOKUP and on the host.
 
-- [ ] On a disposable SMB export, verify the server identity can create
+- [x] On a disposable SMB export, verify the server identity can create
   files and directories and [set timestamps](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfiletime).
   Check both [ways to delete](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-deletefilea)
   (`DELETE` on the child and `FILE_DELETE_CHILD` on the parent). Confirm
   the initial request for delete access actually fails and the fallback
   succeeds. Arrange cleanup under a separate identity.
-- [ ] Run the following cases with and without delete access. First verify
+- [x] Run the following cases with and without delete access. First verify
   ordinary success, then inject failure in `SetRequestedTimes` after creation.
 
 | Case | Expected observation |
@@ -117,6 +117,27 @@ parent. Check the name separately through LOOKUP and on the host.
   `CreateTimedDirectory`, retain the parent-relative [NtCreateFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
   call. A replacement or a newly added child must survive cleanup.
   Keep EXCLUSIVE verifier replay in its own tests.
+
+#### Creation results
+
+The x64 storage binary at `4f49e4e` passed both creation modes against
+Samba 4.19.5 on ext4 in a disposable Ubuntu VM over signed SMB 3.1.1.
+The restricted share granted mask `0x001e01bf` and inherited a deny ACE
+for `0x00010040` on files and directories. The test accounted for both
+opens, confirmed denial on parent and child, verified timestamps on
+success and checked parent WCC after injected initialization failures.
+The SMB account left the restricted fixtures for independent VM cleanup.
+
+With rollback, new names disappeared and retries succeeded. Without it,
+GUARDED and MKDIR left names and retries returned `NFS3ERR_EXIST`.
+UNCHECKED retained the seven-byte file and reused its identity on retry.
+An existing eight-byte file survived as `PRESERV` under both policies.
+Inspection from the guest confirmed the surviving names and sizes.
+
+In the earlier Samba 4.15.13 fixture the directory's creation time changed
+after a child mutation while the file index stayed constant. LOOKUP returned
+`NFS3ERR_STALE`. That configuration did not pass. Identity checks were
+retained for both runs.
 
 ### 2. Exercise the binary that ships (P1)
 
@@ -194,7 +215,8 @@ no longer redirects the ordinary run. The integration runner requires a
 separate UNC creation result and writes the conditional test summary even
 when a required UNC result is missing. Regression tests reproduced both
 issues before the fixes. Node, Python, loopback UNC, concurrent native
-runs and Win32 storage passed after review. The real ACL check remains open.
+runs and Win32 storage passed after review. The [real ACL check](#creation-results)
+subsequently passed.
 
 ## C++ and performance investigations
 

@@ -79,6 +79,13 @@ Each variable selects its own run. When both are set, the ordinary share
 is tested first. The restricted run uses real opens and leaves its printed
 creation directory for the share owner to remove. It never changes permissions.
 
+For the [Samba 4.19.5 run](../../ROADMAP.md#creation-results), the test
+account had share access mask `0x001e01bf` and an inheritable deny ACE for
+`0x00010040` on the restricted directory with `acl_xattr`. An object ACL
+alone allowed the first create with DELETE on the initial Samba fixture.
+The assertion that creation takes two opens detects that mismatch.
+Use a separate disposable share for this test and a distinct cleanup identity.
+
 The file-table suite starts a fresh process with `--remote-sweep`. With
 `WINNFSD_TEST_UNC_ROOT` set it creates 274 temporary files and a nested
 directory on that share.
