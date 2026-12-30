@@ -894,7 +894,9 @@ void NfsTestConflictReopened()
     if (conflictReopened) conflictReopened();
 }
 
-static void checkLookupConflict()
+enum class ConflictAction { PublishWinner, RetireOriginal };
+
+static void checkLookupConflict(ConflictAction action)
 {
     const auto path = root + "\\conflict";
     auto replace = [&](const char *bytes) {
@@ -907,13 +909,13 @@ static void checkLookupConflict()
     NfsFile paused(CreateEvent(nullptr, TRUE, FALSE, nullptr));
     NfsFile resume(CreateEvent(nullptr, TRUE, FALSE, nullptr));
     CHECK(paused && resume);
-    Bytes result;
+    Bytes reply;
     std::thread pending([&] {
         conflictReopened = [&] {
-            SetEvent(paused.get());
+            CHECK(SetEvent(paused.get()));
             CHECK(WaitForSingleObject(resume.get(), 5000) == WAIT_OBJECT_0);
         };
-        result = lookup("conflict");
+        reply = request(3, entry("conflict"), 0);
     });
     CHECK(WaitForSingleObject(paused.get(), 5000) == WAIT_OBJECT_0);
     request(1, directory, 0);
@@ -921,14 +923,33 @@ static void checkLookupConflict()
     // it aside rather than requiring POSIX replacement of an open file.
     CHECK(MoveFileA(path.c_str(), (path + ".away").c_str()));
     replace("winner");
-    const auto winner = lookup("conflict");
-    SetEvent(resume.get());
+    Bytes winner;
+    if (action == ConflictAction::PublishWinner) {
+        winner = lookup("conflict");
+    } else {
+        // GETATTR detects the replacement and retires the old slot without
+        // publishing a new one. The pending open still names ".away".
+        request(1, original, 70);
+    }
+    CHECK(SetEvent(resume.get()));
+    CHECK(WaitForSingleObject(pending.native_handle(), 5000) == WAIT_OBJECT_0);
     pending.join();
-    CHECK(result == winner && winner != original && get64(request(1, winner, 0), 24) == 6);
+    const size_t attrs = 8 + NFS3_FHSIZE;
+    CHECK(get(reply, 4) == NFS3_FHSIZE && get(reply, attrs) == 1);
+    CHECK(get64(reply, attrs + 24) == 6); // The earlier open held five bytes.
+    const Bytes result(reply.begin() + 4, reply.begin() + attrs);
+    if (action == ConflictAction::PublishWinner) CHECK(result == winner);
+    CHECK(result != original && get64(request(1, result, 0), 24) == 6);
+    const auto data = readRange(result, 0, 6, 0, 6);
+    CHECK(data.size() == 20 && get(data, 0) == 6 && get(data, 4) == 1);
+    CHECK(get(data, 8) == 6 && !memcmp(data.data() + 12, "winner", 6));
+    CHECK(lookup("conflict") == result);
     request(1, original, 70);
     request(12, entry("conflict"), 0);
     CHECK(DeleteFileA((path + ".away").c_str()));
-    puts("PASS LOOKUP: independent GETATTR and newer publication during conflict reopen");
+    puts(action == ConflictAction::PublishWinner
+         ? "PASS LOOKUP: independent GETATTR and newer publication during conflict reopen"
+         : "PASS LOOKUP: stale GETATTR retired the slot during conflict reopen");
 }
 
 static void checkOpenFailures()
@@ -2538,7 +2559,8 @@ int main(int argc, char **argv)
     checkCreationRetry(false, false);
     checkCreationRetry(true, false);
     checkOpenFailures();
-    checkLookupConflict();
+    checkLookupConflict(ConflictAction::PublishWinner);
+    checkLookupConflict(ConflictAction::RetireOriginal);
     checkCreatedIdentity();
     checkMkdir();
     checkMkdirRollback();
