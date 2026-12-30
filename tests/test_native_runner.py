@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 def run_native(parent):
@@ -37,7 +38,13 @@ class NativeRunnerTests(unittest.TestCase):
             occupied.mkdir()
             marker = occupied / "keep.txt"
             marker.write_bytes(b"untouched")
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            # Local builds must ignore both inherited SMB fixtures. Invalid
+            # local values make an accidental share run fail without network I/O.
+            with (
+                patch.dict(os.environ, WINNFSD_TEST_UNC_ROOT="invalid-local-root",
+                           WINNFSD_RESTRICTED_UNC_ROOT="invalid-restricted-root"),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
                 runs = list(pool.map(run_native, [str(root), str(alias)]))
 
             workspaces = set()

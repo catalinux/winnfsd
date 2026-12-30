@@ -2,6 +2,7 @@
 import contextlib
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -45,6 +46,39 @@ class IntegrationRunnerTests(unittest.TestCase):
                 text = summary.read_text(encoding="utf-8")
                 self.assertIn("Sparse WRITE >4 GiB | PASS", text)
                 self.assertIn("CP932 filesystem | PASS", text)
+
+    def test_failed_unc_native_run_reports_partial_log_and_preserves_error(self):
+        scratch = self.base / "export"
+        scratch.mkdir()
+        for timeout in (False, True):
+            summary = self.base / f"summary-{timeout}.md"
+
+            def fail_native(args, *, env, stdout, **options):
+                self.assertEqual(env["WINNFSD_TEST_UNC_ROOT"], str(scratch))
+                self.assertNotIn("WINNFSD_RESTRICTED_UNC_ROOT", env)
+                stdout.write(b"PASS sparse WRITE across and above 4 GiB\r\n")
+                if timeout:
+                    raise subprocess.TimeoutExpired(args, options["timeout"])
+                return subprocess.CompletedProcess(args, 17)
+
+            with (
+                self.subTest(timeout=timeout),
+                patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary),
+                           WINNFSD_RESTRICTED_UNC_ROOT="reserved-for-manual-tests"),
+                patch("run_integration.tempfile.TemporaryDirectory", return_value=contextlib.nullcontext(str(scratch))),
+                patch("run_integration.sp.run", side_effect=fail_native) as command,
+            ):
+                runner = Run(self.base, self.logs, 30000)
+                if timeout:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        runner.unc(r"\\server\share")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "native-unc exited 17"):
+                        runner.unc(r"\\server\share")
+                command.assert_called_once()
+                text = summary.read_text(encoding="utf-8")
+                self.assertIn("Sparse WRITE >4 GiB | PASS", text)
+                self.assertIn("CP932 filesystem | FAIL", text)
 
     def test_native_summary_distinguishes_skips_and_missing_checks(self):
         summary = self.base / "summary.md"
