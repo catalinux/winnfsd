@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string>
 #include <thread>
+#include <system_error>
 #include <vector>
 #include <windows.h>
 
@@ -18,9 +19,15 @@ extern bool NfsTestWaitForSweep();
 static ULONGLONG sweepClock;
 static unsigned probes, slowProbe;
 static HANDLE probeStarted, lookupDone;
+static HANDLE exiting;
+static bool failProbe;
 static bool overlapped;
 ULONGLONG NfsTestSweepTicks(bool completed)
 {
+    if (completed && failProbe) {
+        failProbe = false;
+        throw std::system_error(std::make_error_code(std::errc::io_error));
+    }
     if (completed && ++probes == 1) {
         SetEvent(probeStarted);
         overlapped = WaitForSingleObject(lookupDone, 5000) == WAIT_OBJECT_0;
@@ -38,6 +45,66 @@ static bool copyHandle(const char *path, unsigned char (&out)[64]) {
 }
 
 #ifdef WINNFSD_TABLE_TEST
+// The parent owns the files. Fail the first task, collect its exception
+// on the next insertion, then leave a second task running across main().
+static int shutdownChild(const char *base, const std::string &key)
+{
+    NfsTestForceRemoteSweep = true;
+    std::string root(base);
+    RegisterNfsExportRoot(base);
+    exiting = OpenEventA(EVENT_MODIFY_STATE, FALSE, (key + "-exit").c_str());
+    lookupDone = OpenEventA(SYNCHRONIZE, FALSE, (key + "-release").c_str());
+    probeStarted = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!exiting || !lookupDone || !probeStarted) return 70;
+    auto add = [&](unsigned i) {
+        const auto path = root + (i == 6 ? "\\5\\" : "\\") + std::to_string(i);
+        return GetFileHandle(path.c_str()) != nullptr;
+    };
+    failProbe = true;
+    for (unsigned i = 0; i < 256; ++i) if (!add(i)) return 71;
+    if (!NfsTestWaitForSweep() || failProbe) return 72;
+    try {
+        if (!add(256)) return 73;
+    } catch (const std::system_error &) {
+        return 74;
+    }
+    sweepClock += 1000;
+    for (unsigned i = 257; i < 275; ++i) if (!add(i)) return 75;
+    if (WaitForSingleObject(probeStarted, 5000) != WAIT_OBJECT_0) return 76;
+    return std::atexit([] { SetEvent(exiting); }) == 0 ? 0 : 77;
+}
+
+static bool checkShutdown(const std::string &root)
+{
+    const auto key = "Local\\winnfsd-" + std::to_string(GetCurrentProcessId());
+    NfsFile leaving(CreateEventA(nullptr, TRUE, FALSE, (key + "-exit").c_str()));
+    NfsFile release(CreateEventA(nullptr, TRUE, FALSE, (key + "-release").c_str()));
+    char exe[MAX_PATH];
+    const DWORD length = GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    if (!leaving || !release || !length || length >= MAX_PATH) return false;
+    std::string args = "test --shutdown-sweep \"" + root + "\" " + key;
+    STARTUPINFOA startup = {sizeof(startup)};
+    PROCESS_INFORMATION child = {};
+    if (!CreateProcessA(exe, &args[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                        &startup, &child)) return false;
+    NfsFile process(child.hProcess), thread(child.hThread);
+    HANDLE events[] = {leaving.get(), process.get()};
+    const auto state = WaitForMultipleObjects(2, events, FALSE, 30000);
+    const bool waiting = state == WAIT_OBJECT_0 && WaitForSingleObject(process.get(), 100) == WAIT_TIMEOUT;
+    const auto start = std::chrono::steady_clock::now();
+    SetEvent(release.get());
+    if (WaitForSingleObject(process.get(), 10000) != WAIT_OBJECT_0) {
+        TerminateProcess(process.get(), 78);
+        WaitForSingleObject(process.get(), 5000);
+        return false;
+    }
+    DWORD code;
+    if (!GetExitCodeProcess(process.get(), &code)) return false;
+    printf("Sweep shutdown: waiting=%d exit=%lu %.3f ms after release\n", waiting, code,
+           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count());
+    return waiting && code == 0;
+}
+
 // Start with an empty table so the first sample is the deleted file in
 // slot zero. Exercise the same worker on local CI and real UNC exports.
 static int checkRemoteSweep()
@@ -56,11 +123,12 @@ static int checkRemoteSweep()
         HANDLE file = CreateFileA(name(i).c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
         return file != INVALID_HANDLE_VALUE && CloseHandle(file);
     };
-    constexpr unsigned files = 264;
+    constexpr unsigned files = 275;
     unsigned char handles[files][64];
     auto lookup = [&](unsigned i) { return copyHandle(name(i).c_str(), handles[i]); };
     for (unsigned i = 0; i < files; ++i)
         if (!create(i) || (i < 255 && !lookup(i))) return 51;
+    if (!checkShutdown(root)) return 66;
     if (!DeleteFileA(name(0).c_str())) return 52;
     probeStarted = CreateEvent(NULL, TRUE, FALSE, NULL);
     lookupDone = CreateEvent(NULL, TRUE, FALSE, NULL);
@@ -129,6 +197,7 @@ static int checkRemoteSweep()
 
 int main(int argc, char **argv) {
 #ifdef WINNFSD_TABLE_TEST
+    if (argc == 4 && !strcmp(argv[1], "--shutdown-sweep")) return shutdownChild(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--remote-sweep")) return checkRemoteSweep();
 #endif
     if (_conv_from_utf8(NULL) || _conv_to_932(NULL) || _utf8_to_932("\xff")) return 1;

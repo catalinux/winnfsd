@@ -27,7 +27,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
 | RM07 | LOOKUP and ACCESS timing | Independent | Pending |
-| RM08 | UNC sweep lifetime | Independent | Pending |
+| RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
 | RM09 | Directory scan profiling | RM04 for mounted results | Pending |
 | RM10 | Synchronous write profiling | SMB fixture | Pending |
 | RM11 | File table retention | Independent | Pending |
@@ -201,14 +201,17 @@ The [C++ working draft](https://eel.is/c++draft/futures.state) permits
 the last reference to block on release while an async task is unfinished.
 [future::get](https://eel.is/c++draft/futures.unique.future) can propagate
 a stored exception. The launch catch alone does not cover collection.
-Neither a shutdown delay nor a worker exception has been reproduced here.
+The child test reproduced a propagated worker error (exit 74). Collection
+now discards that failed batch and enters backoff. On MSVC the child
+waited at shutdown until the test released the worker. The existing
+future owns the batch and drains without a table or namespace lock.
 
-- [ ] Extend the [remote sweep test](tests/file_table_test.cpp) in a child
+- [x] Extend the [remote sweep test](tests/file_table_test.cpp) in a child
   process. Pause a probe, request orderly shutdown, then release the probe
   and measure exit time. Separately inject a recoverable worker failure.
   Verify that the next insertion succeeds, stale results cannot retire a
   revalidated slot and a later sweep can run.
-- [ ] If needed, make draining explicit outside table and namespace locks.
+- [x] If needed, make draining explicit outside table and namespace locks.
   Keep the single outstanding batch and owned snapshots. Use scoped
   ownership per [C++ Core Guidelines R.1 and CP.20](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines).
   Keep the current [C++14 build](tests/integration/build.cmd) for this work.

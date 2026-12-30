@@ -443,7 +443,15 @@ void CFileTable::SweepMissing()
     if (!sweep) return;
     if (m_remoteSweep.valid()) {
         if (m_remoteSweep.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
-        const auto result = m_remoteSweep.get();
+        RemoteSweep result;
+        try {
+            result = m_remoteSweep.get();
+        } catch (const std::system_error &) {
+            // A failed speculative read supplies no evidence for retirement.
+            // get() has consumed the future, so another batch can run later.
+            m_sweepAfter = SweepTicks() + kSweepPauseMs;
+            return;
+        }
         // Only this sweep advances the cursor. Return the unexamined
         // second slot if the first probe exhausted the time budget.
         if (result.retryLast) --m_sweepCursor;
