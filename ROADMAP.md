@@ -25,7 +25,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
 | RM04 | Linux candidate validation | Candidate after code changes | Done. Candidate b508613 passed Linux NFSv3 and all four Connectathon groups. See [candidate validation](#candidate-validation) for skips and warnings. |
 | RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
-| RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Blocked on a separate writable SMB host. [A/B procedure](tests/benchmarks/README.md#separate-smb-host-comparison) verified with one loopback pair built from b508613. Both saw grant 0x0b and 128 conflicts. With concurrent tests the unlocked GETATTR p95 rose from 2.09 to 5.81 ms. Keep this noisy check separate from RM07. No remote speedup claimed. |
+| RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Done on a separate Samba VM at 1372b40. [Five profile pairs and five controls](#separate-smb-host-results) showed shorter lock hold and mixed p95 changes. Physical LAN performance remains unmeasured. |
 | RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
 | RM09 | Directory scan profiling | RM04 for mounted results | Done. READDIRPLUS budget 56 bytes accepted, 55 rejected. Direct profiles below. Mounted readers passed both procedures with nine JUKEBOX replies each. |
@@ -199,6 +199,71 @@ They can proceed independently of the SMB test.
 | Linux client | [Vagrant](tests/integration/README.md#github-actions) runs locally. The scheduled [UNC job](.github/workflows/integration-dedicated.yml) uses Windows SMB. | Record a Vagrant run for the candidate SHA with guest kernel, Connectathon results, skipped cases and the nine-reader READDIR and READDIRPLUS results. |
 | Conditional tests | [Storage tests](tests/nfs_storage_test.cpp) can skip sparse writes across 4 GiB or CP932 filesystem calls. [The runner](tests/run_tests.cmd) counts passing suites. | Record pass, skip with reason, or failure per case. Surface the results in the [Actions job summary](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#adding-a-job-summary). Verify both a supported run and a simulated skip. |
 | Remote performance | The [UNC comparison](TECHNICAL_DEBT.md#rpc-concurrency-and-handle-lifetime) used loopback SMB with an injected delay. [ACCESS measurements](TECHNICAL_DEBT.md#access-cost) used local NTFS. | Reproduce the [measurement plan](#measurement-plan) on a separate SMB host before making remote performance claims. |
+
+### Separate SMB host results
+
+Candidate `1372b40` passed the [standard UNC suite](tests/integration/README.md#what-runs)
+on a dedicated VirtualBox guest, including 5/5 native suites, RPC over
+TCP and UDP, directory pagination, long paths and FILE_SYNC restart.
+The guest ran Samba 4.19.5 on ext4 with Linux 5.15.0-83-generic, two
+vCPUs and 1,536 MiB RAM. Signed SMB 3.1.1 used a host-only adapter.
+The guest shared the Windows host's i7-9700F. The 20 ICMP samples
+bracketing the profile rounded to 0 ms. Windows CPU load was 100% at
+the start and 43% at the end. These results do not predict LAN latency.
+
+The [A/B comparison](tests/benchmarks/README.md#separate-smb-host-comparison)
+used x64 MSVC 19.44, C++14, /O2 /MT, direct handlers, no external trace,
+five alternating pairs and no failed pairs. Only A forced the locked
+reopen. Each run issued 128 requests per ACCESS case, then 128 LOOKUPs
+per case with one and two clients. ACCESS grants were 0x3d for files, 0x1f
+for directories and 0x21 for a shared file. Only the shared case fell
+back, with 384 fallback attempts and initial error 32 per run. Existing
+and inserted names had zero conflicts. Replaced names had 128 each.
+
+Two-client replacements, in microseconds. Values are median [range]
+across the five runs or five paired differences. Hold is a per-run
+mean. Percentiles use individual request durations within each run.
+
+| Measure | A locked | B candidate | B minus A |
+| --- | ---: | ---: | ---: |
+| Hold | 2,215 [1,880–2,879] | 7.64 [5.90–9.41] | −2,207 [−2,873 to −1,873] |
+| LOOKUP p95 | 25,227 [13,210–28,216] | 17,194 [13,246–33,653] | +3,695 [−12,096 to +7,990] |
+| GETATTR p95 | 6,636 [4,766–8,997] | 4,449 [4,006–10,268] | −456 [−4,990 to +3,632] |
+
+GETATTR samples per run ranged from 387 to 417 in A and 490 to 515
+in B. The median of the per-run mean lock waits was 0.41 µs in A and
+0.79 µs in B. Hold time fell in every pair. The sign of the paired p95
+change varied.
+
+Five additional alternating pairs used the same metadata workload with
+the server compiled without WINNFSD_PROFILE, starting with B. A temporary
+harness checked grants and sample sizes in place of unavailable internal
+counters. All reply and file size checks passed. GETATTR samples ranged
+from 386 to 399 in A and 508 to 514 in B. CPU load at the boundaries was
+22% and 5%. Two-client p95 in microseconds, as above.
+
+| Control | A locked | B candidate | B minus A |
+| --- | ---: | ---: | ---: |
+| LOOKUP | 11,724 [7,053–18,189] | 12,002 [7,325–15,636] | +371 [−10,865 to +4,444] |
+| GETATTR | 4,163 [2,821–6,023] | 3,257 [1,915–3,968] | −795 [−4,108 to +361] |
+
+The independent GETATTR improved in four control pairs, LOOKUP in two.
+Keep the shorter lock hold. Neither series establishes a general latency
+improvement on remote filesystems.
+
+Separate B runs passed with zero errors. With 1, 8 and 9 readers the
+forced late-cookie workload scanned 2,052, 16,416 and 18,468 entries,
+with 1, 8 and 10 JUKEBOX replies per procedure. READDIR took 66.54,
+563.67 and 733.82 ms. READDIRPLUS took 98.58, 711.30 and 945.53 ms.
+The test clock forces retries. These times exclude fixture creation.
+
+All 768 WRITE requests passed the count, flush, verifier and content
+checks. For one and two clients respectively, 4 KiB throughput was
+0.27 and 0.42 MiB/s with p95 of 19.11 and 25.07 ms. At 32 KiB it was
+2.46 and 3.10 MiB/s with p95 of 18.77 and 29.26 ms. Each client issued
+128 requests per size. The mounted Linux suite uses local storage.
+After testing, the temporary SMB mapping was removed and Vagrant destroyed
+the fixture VM and its drives, including the restricted RM01 entries.
 
 ### Candidate validation
 
