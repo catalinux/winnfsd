@@ -669,6 +669,10 @@ static uint32 GrantedAccess(const NfsMetadata &entry, const std::string &path,
 #ifdef WINNFSD_PROFILE
         ++profile::sample.fallback;
 #endif
+#ifdef WINNFSD_STORAGE_TEST
+        extern bool NfsTestDenyAccess(DWORD);
+        if (NfsTestDenyAccess(access)) return false;
+#endif
         HANDLE raw = CreateFileA(path.c_str(), access | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);

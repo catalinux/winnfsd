@@ -81,7 +81,17 @@ static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE
         profile::sample.mask = extra;
     }
 #endif
-    HANDLE handle = CreateFileA(path, access | extra, share, NULL, OPEN_EXISTING, flags, NULL);
+    auto open = [&](DWORD rights) {
+#ifdef WINNFSD_STORAGE_TEST
+        extern bool NfsTestDenyAccess(DWORD);
+        if (probe && NfsTestDenyAccess(rights)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+#endif
+        return CreateFileA(path, access | rights, share, NULL, OPEN_EXISTING, flags, NULL);
+    };
+    HANDLE handle = open(extra);
     if (probe) probe->opened = extra;
     if (handle == INVALID_HANDLE_VALUE && extra) {
         const DWORD error = GetLastError();
@@ -89,12 +99,19 @@ static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE
         profile::sample.error = error;
         ++profile::sample.fallback;
 #endif
-        // A shared reader often allows read/execute but not write/delete.
-        // Use that smaller open for identity too, if it succeeds.
+        // Reuse a successful subset for identity. GrantedAccess still checks
+        // every right that the smaller open did not establish.
+        DWORD subset = 0;
         if (error == ERROR_SHARING_VIOLATION && (extra & GENERIC_READ) &&
             (extra & (GENERIC_WRITE | DELETE))) {
-            probe->opened = extra & (GENERIC_READ | FILE_EXECUTE);
-            handle = CreateFileA(path, access | probe->opened, share, NULL, OPEN_EXISTING, flags, NULL);
+            subset = extra & (GENERIC_READ | FILE_EXECUTE);
+        } else if (error == ERROR_ACCESS_DENIED && (extra & FILE_DELETE_CHILD)) {
+            // Directory MODIFY and DELETE both depend on FILE_DELETE_CHILD.
+            subset = extra & ~FILE_DELETE_CHILD;
+        }
+        if (subset) {
+            probe->opened = subset;
+            handle = open(subset);
 #ifdef WINNFSD_PROFILE
             if (handle == INVALID_HANDLE_VALUE) ++profile::sample.fallback;
 #endif
@@ -105,7 +122,7 @@ static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE
             if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)
                 probe->attempted = 0;
             probe->opened = 0;
-            handle = CreateFileA(path, access, share, NULL, OPEN_EXISTING, flags, NULL);
+            handle = open(0);
         }
     }
     if (handle == INVALID_HANDLE_VALUE) {

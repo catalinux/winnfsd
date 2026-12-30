@@ -49,6 +49,14 @@ ULONGLONG NfsTestDirectoryTicks()
     return directoryTicks += 300;
 }
 
+static thread_local DWORD deniedAccess;
+static thread_local unsigned accessOpens;
+bool NfsTestDenyAccess(DWORD rights)
+{
+    ++accessOpens;
+    return (rights & deniedAccess) != 0;
+}
+
 static thread_local unsigned pathResolutions;
 static thread_local unsigned failResolution;
 
@@ -695,6 +703,21 @@ static void checkMetadata()
     CHECK(granted(directory, 0xffffffffu) == 0x1f); // No EXECUTE on directories.
     CHECK(granted(file, 4) == 4 && granted(file, 8) == 8);
     CHECK(granted(directory, 0x80000020u) == 0);
+    deniedAccess = FILE_DELETE_CHILD;
+    accessOpens = 0;
+    CHECK(granted(directory, 0x1f) == 0x0b);
+    CHECK(accessOpens == 4); // Full, reduced, then MODIFY and DELETE individually.
+    accessOpens = 0;
+    CHECK(granted(directory, 0x10) == 0 && accessOpens == 2); // No empty subset retry.
+    for (unsigned mask = 0; mask <= 0x1f; ++mask)
+        CHECK(granted(directory, mask) == (mask & 0x0b));
+    // A different denial defeats the subset. DELETE must still be checked.
+    deniedAccess = FILE_ADD_FILE;
+    CHECK(granted(directory, 0x1f) == 0x13);
+    deniedAccess = 0;
+    accessOpens = 0;
+    CHECK(granted(directory, 0x1f) == 0x1f && accessOpens == 1);
+    puts("PASS ACCESS: directory subset, independent grants and recovery");
     HANDLE reader = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                 nullptr, OPEN_EXISTING, 0, nullptr);
     CHECK(reader != INVALID_HANDLE_VALUE);
