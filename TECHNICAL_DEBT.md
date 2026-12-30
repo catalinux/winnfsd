@@ -2,12 +2,11 @@
 
 ## Remaining work
 
-1. **Failed creation.** MKDIR can leave a new directory behind if setting
-   timestamps fails. Windows returns no handle from `CreateDirectoryA`.
-   A retry or cleanup must distinguish the original directory from a
-   replacement and preserve any children added by another process.
-   For regular files, verify the simulated delete denial on an SMB
-   export with equivalent permissions. See [creation tests](#nfsv3-file-types-and-directory-operations).
+1. **Creation on restricted shares.** Verify CREATE and MKDIR on an SMB
+   export that allows creation and timestamp updates but denies deletion.
+   Both can retry without delete access. A subsequent initialization
+   failure can then leave the entry in place.
+   See [creation tests](#nfsv3-file-types-and-directory-operations).
 2. **Directory pagination.** Exercise more simultaneous late readers
    than the eight retained searches. Measure repeated prefix scans and
    JUKEBOX replies after eviction, and check for missing or duplicate
@@ -310,8 +309,26 @@ and can disappear immediately afterwards.
 MKDIR and SYMLINK derive the optional handle and attributes from one
 validated post-creation open. The storage suite replaces the name after
 the handle lookup and checks the original file ID, type and subsequent
-handle invalidation. The Windows creation calls and the first metadata
-open remain separate operations.
+handle invalidation. SYMLINK and MKDIR without timestamp requests still
+create the entry and open it for metadata in separate operations.
+
+For [MKDIR](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.9)
+with client or server timestamps, WinNFSd uses
+[`NtCreateFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+with `FILE_CREATE` relative to the open parent. A junction requires a
+separate validated handle to its target. The creation handle identifies
+the directory for timestamp updates and cleanup even if its name moves.
+If setting the times fails, Windows checks emptiness when marking that
+handle for deletion. WinNFSd never retries deletion by name.
+
+`checkMkdirRollback` in the [storage suite](tests/nfs_storage_test.cpp)
+injects a timestamp failure, verifies absence and retries the same request.
+It also adds a child or replaces the directory just before the update.
+The child and replacement survive. If the original is renamed and the
+update succeeds, the reply omits both optional fields for the replacement.
+The [RPC suite](tests/rpc_tcp_node_test.js) checks timestamps and duplicate
+names over TCP and UDP. The [junction suite](tests/junction_isolation_test.js)
+verifies creation through an internal junction, including a CP932 name.
 
 For [RENAME](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.14)
 over an existing directory, Windows checks emptiness and replaces the

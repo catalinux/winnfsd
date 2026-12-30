@@ -177,15 +177,20 @@ static bool ResolveOpenPath(HANDLE handle, std::string &resolved, DWORD &error)
     return true;
 }
 
-static bool ResolveExistingPath(const std::string &path, std::string &resolved, DWORD &error,
-                                DWORD flags = 0)
+static NfsFile OpenExistingPath(const std::string &path, DWORD flags, DWORD &error)
 {
     HANDLE handle = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | flags, NULL);
-    if (handle == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
-    NfsFile file(handle);
-    return ResolveOpenPath(handle, resolved, error);
+    if (handle == INVALID_HANDLE_VALUE) { error = GetLastError(); return {}; }
+    return NfsFile(handle);
+}
+
+static bool ResolveExistingPath(const std::string &path, std::string &resolved, DWORD &error,
+                                DWORD flags = 0)
+{
+    auto file = OpenExistingPath(path, flags, error);
+    return file && ResolveOpenPath(file.get(), resolved, error);
 }
 
 enum class RootSelection { Innermost, Outermost };
@@ -215,6 +220,15 @@ static bool IsOpenPathAllowed(HANDLE file, const std::string &requested, DWORD *
     }
     if (probe) probe->sameName = resolved == requested;
     return IsPathUnder(root, resolved);
+}
+
+NfsFile OpenNfsDirectoryTarget(const std::string &path, DWORD &error)
+{
+    // Validate the actual junction target used for relative creation.
+    error = ERROR_ACCESS_DENIED;
+    auto target = OpenExistingPath(path, 0, error);
+    if (!target || !IsOpenPathAllowed(target.get(), path, &error)) return {};
+    return target;
 }
 
 void RegisterNfsExportRoot(const char *path)

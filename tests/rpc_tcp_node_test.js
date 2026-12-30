@@ -506,7 +506,8 @@ async function checkCreatedEntries(exportPath) {
  for (const send of [rpc,udpRpc]) {
   const call=(proc,args)=>send(nfsPort,100003,3,proc,args);
   const dirName='new-directory', dirArgs=where(root,dirName);
-  const made=await call(9,Buffer.concat([dirArgs,words(0,0,0,0,0,0)]));
+  const timedDir=Buffer.concat([dirArgs,words(0,0,0,0,0,2,1700000000,123456700)]);
+  const made=await call(9,timedDir);
   assert.deepStrictEqual(made.subarray(0,12),words(0,1,64),'MKDIR handle');
   const dir=made.subarray(12,76);
   assert.deepStrictEqual(dir,await lookupFile(root,dirName));
@@ -514,6 +515,11 @@ async function checkCreatedEntries(exportPath) {
   const attrs=await call(1,opaque(dir));
   assert.equal(attrs.readUInt32BE(0),0);
   assert.equal(made.readBigUInt64BE(132),attrs.readBigUInt64BE(56),'MKDIR fileid');
+  assert.deepStrictEqual(attrs.subarray(72,80),words(1700000000,123456700),'MKDIR client mtime');
+  const dupDir=await call(9,Buffer.concat([dirArgs,words(0,0,0,0,0,1)]));
+  assert.equal(dupDir.readUInt32BE(0),17,'duplicate MKDIR');
+  assert.equal(dupDir.length,120);
+  assert.deepStrictEqual((await call(1,opaque(dir))).subarray(72,80),attrs.subarray(72,80),'duplicate preserves mtime');
 
   const sized=where(dir,'sized');
   const guarded=Buffer.concat([sized,words(1,0,0,0,1,0,7,0,0)]); // GUARDED, size 7

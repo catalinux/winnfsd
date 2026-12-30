@@ -158,6 +158,18 @@ async function main() {
         fs.symlinkSync(inside,link,'junction');
         const dir=await lookup(rootHandle,'link');assert(dir,'internal junction lookup failed');
         await checkTargetReplacement(rootHandle,dir);
+        const name=cp932 ? table : Buffer.from('timed-dir');
+        const where=Buffer.concat([opaque(dir),opaque(name)]);
+        const made=await rpc(nfsPort,100003,3,9,Buffer.concat([where,words(0,0,0,0,0,2,1700000000,0)]));
+        assert.equal(made.accept,0);
+        assert.equal(made.body.readUInt32BE(0),0,'timed MKDIR through internal junction');
+        const createdPath=path.join(inside,cp932 ? '\u8868' : 'timed-dir');
+        try {
+            assert.equal(fs.statSync(createdPath).mtimeMs,1700000000000);
+            assert.deepStrictEqual(await lookup(dir,name),made.body.subarray(12,76));
+        } finally {
+            fs.rmdirSync(createdPath);
+        }
         const file=await lookup(dir,'marker.txt');assert(file,'internal junction child lookup failed');
         assert.equal(await read(file),'inside');
         removeLink();fs.symlinkSync(outside,link,'junction');

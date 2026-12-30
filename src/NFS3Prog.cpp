@@ -12,6 +12,8 @@ static_assert(sizeof(FILE_ITEM::handle) == NFS3_FHSIZE, "File table and NFS hand
 #include <string>
 #include <utility>
 #include <windows.h>
+#include <winternl.h>
+#pragma comment(lib, "ntdll.lib")
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #include <time.h>
@@ -1203,22 +1205,51 @@ static nfsstat3 NewEntryError(DWORD error)
     }
 }
 
-static nfsstat3 CreateNfsDirectory(const char *path, const sattr3 &attrs)
+static nfsstat3 CreateTimedDirectory(const NfsMetadata &parent, const std::string &dirName,
+                                     const filename3 &name, const sattr3 &attrs, NfsFile &created)
 {
-    if (!ValidTimes(attrs)) return NFS3ERR_INVAL;
-    if (!MakeDirectory(path, NULL)) return NewEntryError(GetLastError());
-    if (attrs.atime.set_it == DONT_CHANGE && attrs.mtime.set_it == DONT_CHANGE) return NFS3_OK;
+    // The WCC handle describes a junction itself. Create in its validated target.
+    NfsFile target;
+    if (parent.info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        DWORD error;
+        target = OpenNfsDirectoryTarget(dirName, error);
+        if (!target) return NewEntryError(error);
+    }
 
-    HANDLE raw = CreateFileA(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (raw == INVALID_HANDLE_VALUE) return NewEntryError(GetLastError());
+    // CreateDirectoryA returns no handle. Reopening its path could timestamp
+    // or remove a replacement. Create the validated component relative to its parent.
+    WCHAR component[MAXNAMELEN];
+    const int count = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.name,
+                                          static_cast<int>(name.length), component, MAXNAMELEN);
+    if (!count) return NFS3ERR_INVAL;
+    const USHORT bytes = static_cast<USHORT>(count * sizeof(WCHAR));
+    UNICODE_STRING child = {bytes, bytes, component};
+    OBJECT_ATTRIBUTES object;
+    InitializeObjectAttributes(&object, &child, OBJ_CASE_INSENSITIVE, target ? target.get() : parent.file.get(), NULL);
+    HANDLE raw = NULL;
+    auto create = [&](DWORD access) {
+        IO_STATUS_BLOCK result;
+        const NTSTATUS status = NtCreateFile(&raw, access | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+            SYNCHRONIZE, &object, &result, NULL, FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+        return RtlNtStatusToDosError(status);
+    };
+
+    DWORD error = create(DELETE);
+    const bool canRollback = error == ERROR_SUCCESS;
+    if (error == ERROR_ACCESS_DENIED) error = create(0);
+    if (error != ERROR_SUCCESS) return NewEntryError(error);
     NfsFile dir(raw);
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(raw, &info)) return FileError(GetLastError());
-    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return NFS3ERR_STALE;
-    return SetRequestedTimes(raw, attrs);
+    const auto status = SetRequestedTimes(raw, attrs);
+    if (status == NFS3_OK) created = std::move(dir);
+    else if (canRollback) {
+        // Windows checks emptiness as part of disposition. Never remove children.
+        FILE_DISPOSITION_INFO remove = {TRUE};
+        if (!SetFileInformationByHandle(raw, FileDispositionInfo, &remove, sizeof(remove)) &&
+            GetLastError() != ERROR_DIR_NOT_EMPTY) return NFS3ERR_IO;
+    }
+    return status;
 }
 
 // A host rename can change the name again before we finish the reply.
@@ -1257,8 +1288,18 @@ nfsstat3 CNFS3Prog::ProcedureMKDIR(void)
 
     FillWcc(parent.file.get(), parent.info, dir_wcc.before.attributes);
     dir_wcc.before.attributes_follow = true;
-    stat = CreateNfsDirectory(path, attributes);
-    if (stat == NFS3_OK) CreatedEntry(path, NF3DIR, obj, obj_attributes);
+    NfsFile created;
+    if (!ValidTimes(attributes)) stat = NFS3ERR_INVAL;
+    else if (attributes.atime.set_it != DONT_CHANGE || attributes.mtime.set_it != DONT_CHANGE)
+        stat = CreateTimedDirectory(parent, dirName, request.name, attributes, created);
+    else if (!MakeDirectory(path, NULL)) stat = NewEntryError(GetLastError());
+    if (stat == NFS3_OK) {
+        CreatedEntry(path, NF3DIR, obj, obj_attributes);
+        if (created && obj.handle_follows && CheckOpenFile(obj.handle, created.get()) != NFS3_OK) {
+            obj.handle_follows = false;
+            obj_attributes.attributes_follow = false;
+        }
+    }
     return WriteCreationResult(stat, obj, obj_attributes, parent, dir_wcc);
 }
 

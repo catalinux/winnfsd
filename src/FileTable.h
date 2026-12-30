@@ -109,6 +109,7 @@ unsigned char *GetMountHandle(const char *path);
 extern bool GetFilePath(unsigned char *handle, std::string &filePath);
 NfsMetadata OpenNfsAttributes(unsigned char *handle, std::string &path, NfsAccessProbe *probe = nullptr);
 NfsMetadata OpenNfsLinkSource(unsigned char *handle, std::string &path);
+NfsFile OpenNfsDirectoryTarget(const std::string &path, DWORD &error);
 NfsFile OpenNfsRead(unsigned char *handle, std::string &path);
 NfsMetadata LookupNfsAttributes(const char *path, unsigned char *handle);
 extern bool IsExpectedOpenFile(unsigned char *handle, intptr_t nativeHandle, DWORD *error = nullptr);

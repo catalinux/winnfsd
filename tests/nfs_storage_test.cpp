@@ -117,8 +117,10 @@ bool NfsTestFailCreateLookup()
     return fault == FailCreateLookup;
 }
 
+static thread_local std::function<void()> beforeSetTime;
 bool NfsTestFailSetTime()
 {
+    if (beforeSetTime) beforeSetTime();
     if (fault != FailSetTime) return false;
     fault = None;
     return true;
@@ -1037,6 +1039,61 @@ static void checkCreationAttributes()
     program.SetUserID(0, 0);
     puts("PASS CREATE: rollback, denied delete access, existing file identity, single open and shared writer");
     puts("PASS creation attributes: timestamps, size, fixed mode and ownership, invalid time");
+}
+
+static void checkMkdirRollback()
+{
+    const auto path = root + "\\timed-mkdir", moved = root + "\\moved-mkdir";
+    auto args = entry("timed-mkdir");
+    for (unsigned v : {0u, 0u, 0u, 0u, 0u, 2u, 1700000000u, 123456700u}) word(args, v);
+    auto fail = [&] {
+        fault = FailSetTime;
+        const auto reply = request(9, args, 5);
+        beforeSetTime = nullptr;
+        CHECK(fault == None && reply.size() == 120);
+        CHECK(get(reply, 4) == 1 && get(reply, 32) == 1);
+        CHECK(get64(reply, 88) == GetFileID(root.c_str()));
+    };
+
+    fail();
+    request(3, entry("timed-mkdir"), 2);
+    const auto retried = request(9, args, 0);
+    CHECK(get(retried, 148) == 1700000000 && get(retried, 152) == 123456700);
+    request(9, args, 17);
+    request(13, entry("timed-mkdir"), 0);
+
+    // Host operations can run while the NFS namespace lock is held.
+    beforeSetTime = [&] { save(path + "\\child", "KEEP", 4); };
+    fail();
+    CHECK(contents(path + "\\child") == "KEEP");
+    CHECK(DeleteFileA((path + "\\child").c_str()));
+    request(13, entry("timed-mkdir"), 0);
+
+    uint64_t replacement = 0;
+    auto replace = [&] {
+        CHECK(MoveFileA(path.c_str(), moved.c_str()));
+        CHECK(CreateDirectoryA(path.c_str(), NULL));
+        replacement = GetFileID(path.c_str());
+    };
+    beforeSetTime = replace;
+    fail();
+    CHECK(replacement && GetFileID(path.c_str()) == replacement);
+    CHECK(GetFileAttributesA(moved.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
+    request(13, entry("timed-mkdir"), 0);
+
+    // On success the replacement must not supply the optional handle or attributes.
+    beforeSetTime = replace;
+    const auto renamed = request(9, args, 0);
+    beforeSetTime = nullptr;
+    CHECK(renamed.size() == 128 && !get(renamed, 4) && !get(renamed, 8));
+    CHECK(get(renamed, 12) && get(renamed, 40));
+    const auto original = request(1, lookup("moved-mkdir"), 0);
+    const auto other = request(1, lookup("timed-mkdir"), 0);
+    CHECK(get(original, 72) == 1700000000 && get(original, 76) == 123456700);
+    CHECK(get64(other, 56) == replacement && get64(other, 72) != get64(original, 72));
+    request(13, entry("moved-mkdir"), 0);
+    request(13, entry("timed-mkdir"), 0);
+    puts("PASS MKDIR: timestamp failure, retry, original directory WCC, host child and replacement");
 }
 
 static void checkMkdir()
@@ -2213,6 +2270,7 @@ int main(int argc, char **argv)
     checkOpenFailures();
     checkCreatedIdentity();
     checkMkdir();
+    checkMkdirRollback();
     checkHardLink();
     checkRemovalTypes();
     checkReadRanges();
