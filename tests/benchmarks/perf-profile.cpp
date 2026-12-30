@@ -157,9 +157,72 @@ static void directories()
     }
 }
 
+static void writes()
+{
+    constexpr unsigned count = 128;
+    for (unsigned size : {4096u, 32768u}) for (unsigned clients : {1u, 2u}) {
+        std::string paths[2], expected[2];
+        Bytes files[2];
+        std::vector<double> latency[2];
+        profile::Sample samples[2];
+        std::thread workers[2];
+        std::atomic<unsigned> ready{0};
+        std::atomic<bool> start{false};
+        for (unsigned i = 0; i < clients; ++i) {
+            paths[i] = root + "\\writer-" + std::to_string(i);
+            save(paths[i], "", 0);
+            files[i] = handle(paths[i]);
+            for (unsigned j = 0; j < count; ++j)
+                expected[i].append(size, static_cast<char>(i * count + j));
+            latency[i].reserve(count);
+        }
+        const auto verifier = commit(files[0], 0);
+        for (unsigned i = 0; i < clients; ++i) {
+            workers[i] = std::thread([&, i] {
+                ++ready;
+                while (!start) std::this_thread::yield();
+                for (unsigned j = 0; j < count; ++j) {
+                    const unsigned offset = j * size;
+                    profile::Timer timer;
+                    auto reply = writeRequest(files[i], 2, 0, size, offset, expected[i].data() + offset, size);
+                    latency[i].push_back(timer.lap());
+                    CHECK(writeVerifier(reply, size) == verifier);
+                }
+                CHECK(flushes == count);
+                samples[i] = sample;
+            });
+        }
+        while (ready != clients) std::this_thread::yield();
+        profile::Timer batch;
+        start = true;
+        for (unsigned i = 0; i < clients; ++i) workers[i].join();
+        const auto elapsed = batch.lap();
+        std::vector<double> times;
+        double write = 0, flush = 0;
+        for (unsigned i = 0; i < clients; ++i) {
+            CHECK(commit(files[i], 0) == verifier);
+            FILE *file = fopen(paths[i].c_str(), "rb");
+            std::vector<char> actual(expected[i].size());
+            CHECK(file && fread(actual.data(), 1, actual.size(), file) == actual.size());
+            CHECK(fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
+            CHECK(std::equal(actual.begin(), actual.end(), expected[i].begin()));
+            CHECK(DeleteFileA(paths[i].c_str()));
+            times.insert(times.end(), latency[i].begin(), latency[i].end());
+            write += samples[i].write;
+            flush += samples[i].flush;
+        }
+        const unsigned n = clients * count;
+        printf("WRITE size=%u clients=%u n=%u errors=0 MiB/s=%.2f write_mean_us=%.2f flush_mean_us=%.2f "
+               "p50_us=%.2f p95_us=%.2f p99_us=%.2f\n", size, clients, n,
+               size * n * 1e6 / elapsed / 1048576, write/n, flush/n,
+               percentile(times, 50), percentile(times, 95), percentile(times, 99));
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "metadata") && strcmp(argv[1], "directories"))) return 2;
+    if (argc != 2 || (strcmp(argv[1], "metadata") && strcmp(argv[1], "directories") &&
+                      strcmp(argv[1], "writes"))) return 2;
     program.SetLogOn(false);
     char cwd[MAX_PATH];
     const DWORD length = GetCurrentDirectoryA(MAX_PATH, cwd);
@@ -174,6 +237,7 @@ int main(int argc, char **argv)
     RegisterNfsExportRoot(root.c_str());
     directory = handle(root);
     if (!strcmp(argv[1], "metadata")) metadata();
-    else directories();
+    else if (!strcmp(argv[1], "directories")) directories();
+    else writes();
     CHECK(RemoveDirectoryA(root.c_str()));
 }

@@ -46,6 +46,7 @@ tests\benchmarks\build.cmd profile
 cd build\benchmarks
 perf-profile.exe metadata
 perf-profile.exe directories
+perf-profile.exe writes
 ~~~
 
 By default the fixture uses the current directory. For SMB, set
@@ -79,3 +80,13 @@ Each successful page must match a reference tail in order and reach EOF.
 `opens` counts calls to OpenIdentity on the calling thread. Page sizes
 sum the encoded success arms in bytes, excluding the status word.
 Use the Linux integration suite for concurrent mounted readers.
+
+The writes profile issues 128 sequential FILE_SYNC requests per writer
+on independent files, with one and two writers at 4 and 32 KiB. Per-call
+latency includes request encoding and reply reception. The write and flush
+means cover the two calls inside WriteAndFlush. Throughput uses the wall
+time from releasing the writers to joining both threads. Each request
+must acknowledge the full payload after a flush and match the COMMIT
+verifier. The profile checks file lengths and every byte outside the timed
+interval. A failed check exits nonzero and invalidates the run. This does
+not test recovery after loss of power.

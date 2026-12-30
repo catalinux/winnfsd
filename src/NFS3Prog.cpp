@@ -938,10 +938,19 @@ static const auto FlushBytes = FlushFileBuffers;
 static nfsstat3 WriteAndFlush(HANDLE file, const void *data, DWORD size, DWORD *completed = nullptr)
 {
     DWORD written = 0;
+#ifdef WINNFSD_PROFILE
+    profile::Timer timer;
+#endif
     if (!WriteBytes(file, data, size, &written, NULL)) return FileError(GetLastError());
+#ifdef WINNFSD_PROFILE
+    profile::sample.write += timer.lap();
+#endif
     // A data WRITE can report a durable prefix. An EXCLUSIVE verifier needs every byte.
     if (!written || (!completed && written != size)) return NFS3ERR_IO;
     if (!FlushBytes(file)) return FileError(GetLastError());
+#ifdef WINNFSD_PROFILE
+    profile::sample.flush += timer.lap();
+#endif
     if (completed) *completed = written;
     return NFS3_OK;
 }

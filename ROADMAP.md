@@ -29,7 +29,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
 | RM09 | Directory scan profiling | RM04 for mounted results | Direct checks passed. Exact READDIRPLUS budget 56 bytes accepted, 55 rejected. See RM09 results below and RM04 for mounted validation. |
-| RM10 | Synchronous write profiling | SMB fixture | Pending |
+| RM10 | Synchronous write profiling | SMB fixture | Done for loopback SMB. 768 writes per run, full byte readback and matching verifiers. Native short write and failed flush tests passed. See RM10 results below. |
 | RM11 | File table retention | Independent | Done. At 512 through 2,048 host deletions the table held 255 occupied and 70 free slots, capacity 474, private bytes 1,056,768 and 78–79 OS handles. Generation checks passed. |
 | RM12 | MOUNT record sizes | Independent | Done. DUMP payloads for 8 and 32 retained paths were 356 and 1,412 bytes on TCP and UDP, v1 and v3. UMNTALL emptied each list. No expiry added. |
 | RM13 | SMB directory replacement | SMB fixture | Done for loopback SMB. Win32 TCP and UDP returned NOTSUPP for empty and occupied destinations, preserving both trees and identities. Other SMB servers unverified. |
@@ -249,6 +249,23 @@ single samples do not establish a scaling trend.
 | 1 | 2,052 | 6 | 1 | 13.80 | 10.52 |
 | 8 | 16,416 | 48 | 8 | 97.72 | 84.57 |
 | 9 | 18,468 | 55 | 10 | 90.10 | 136.79 |
+
+**RM10 results.** [Direct WRITE profile](tests/benchmarks/README.md#diagnostic-profiles)
+on loopback SMB, x64 MSVC C++14 /O2 /MT, one isolated run. Each writer
+issued 128 FILE_SYNC requests on its own file. All 768 completed with
+zero errors. An earlier run overlapped other tests and had higher p95
+latency (up to 71.45 ms). Do not use these samples as regression thresholds.
+
+| KiB | Writers | Verified MiB/s | Mean write µs | Mean flush µs | Request p50 / p95 / p99 ms |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 4 | 1 | 0.31 | 96.84 | 2,026.05 | 12.13 / 14.92 / 25.55 |
+| 4 | 2 | 0.37 | 104.86 | 1,910.45 | 17.88 / 28.90 / 43.59 |
+| 32 | 1 | 2.54 | 110.38 | 2,008.51 | 11.86 / 14.56 / 28.92 |
+| 32 | 2 | 4.24 | 141.86 | 2,794.34 | 12.44 / 25.03 / 29.26 |
+
+Flushing cost more than writing in every batch. Neither operation alone
+accounts for the request latency. Keep the synchronous durability contract
+and measure open, validation and close costs before considering changes.
 
 ## Limits to monitor
 

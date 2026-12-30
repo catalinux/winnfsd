@@ -8,6 +8,7 @@ using Clock = std::chrono::steady_clock;
 struct Sample {
     double parent = 0, name = 0, child = 0, refresh = 0;
     double wait = 0, hold = 0, reopen = 0;
+    double write = 0, flush = 0;
     unsigned conflicts = 0, opens = 0, combined = 0, fallback = 0;
     DWORD mask = 0, error = 0;
 };

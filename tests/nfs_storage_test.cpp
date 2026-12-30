@@ -29,7 +29,11 @@ using Bytes = std::vector<unsigned char>;
 static CNFS3Prog program;
 static std::string root;
 static Bytes directory;
+#ifdef WINNFSD_PROFILE
+static thread_local unsigned flushes;
+#else
 static unsigned flushes;
+#endif
 static thread_local unsigned directoryScans;
 static thread_local std::function<void()> beforeScan;
 static thread_local HANDLE joinedScan;
