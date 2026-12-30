@@ -21,7 +21,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | ID | Deliverable | Dependency | Status and evidence |
 | --- | --- | --- | --- |
 | RM01 | Restricted CREATE and MKDIR | Independent | Partial. Native storage passed locally and both retry paths passed over loopback SMB with injected denial. [Real ACL run](tests/integration/README.md#what-runs) requires a restricted share and separate cleanup identity. |
-| RM02 | Win32 release binary and large offsets | Independent | Implemented. Win32 native sparse and CP932 passed. Stamped Win32 smoke passed at offset 33000. Existing wildcard listeners blocked standard ports and the guard rejected them. Clean-host release run pending. |
+| RM02 | Win32 release binary and large offsets | Independent | Done. [Actions run 38](https://github.com/catalinux/winnfsd/actions/runs/52820646487/job/163506268347) verified the stamped ae4c7ab Win32 binary on standard ports. Native sparse and CP932 tests passed. MOUNT, LOOKUP, WRITE, READ, the 4 GiB sentinel, GETATTR and COMMIT passed before upload of artifact 18269262422. |
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
 | RM04 | Linux candidate validation | Candidate after code changes | Done. Candidate b508613 passed Linux NFSv3 and all four Connectathon groups. See [candidate validation](#candidate-validation) for skips and warnings. |
 | RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
@@ -144,8 +144,8 @@ Subsequent RM06 and RM04 commits only document the procedure and results.
   FILE_SYNC process restart cases. All five UNC native suites and two
   concurrent local runs of five suites passed. Five runner tests passed.
   Win32 passed sparse WRITE and CP932. The stamped offset-33000 build passed
-  the wire smoke test across 4 GiB and exited cleanly. The standard-port
-  release check still needs a clean runner.
+  the wire smoke test across 4 GiB and exited cleanly. The later RM02
+  run in the register confirmed the standard-port case on a clean runner.
 
 **RM01 and RM05 review.** The native runner now selects ordinary and
 restricted creation fixtures independently. An invalid restricted path
