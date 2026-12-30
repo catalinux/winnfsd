@@ -643,7 +643,7 @@ async function writeNfsFileSync(handle,offset,data,send=rpc,sizes,accepted) {
  const FILE_SYNC=2;
  const payload=Buffer.from(data);
  const write=await send(nfsPort,100003,3,7,Buffer.concat([
-  opaque(handle),words(0,offset,payload.length,FILE_SYNC),opaque(payload)
+  opaque(handle),words(Math.floor(offset/2**32),offset,payload.length,FILE_SYNC),opaque(payload)
  ]));
  assert.equal(write.readUInt32BE(0),0,'WRITE status');
  if (sizes) checkWccSizes(write,...sizes);
@@ -670,8 +670,8 @@ async function checkFileImage(handle,bytes,send=rpc) {
  await checkRead(handle,send,4096,bytes,true);
 }
 
-async function checkRead(handle,send,count,bytes,eof) {
- const read=await send(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(0,0,count)]));
+async function checkRead(handle,send,count,bytes,eof,offset=0) {
+ const read=await send(nfsPort,100003,3,6,Buffer.concat([opaque(handle),words(Math.floor(offset/2**32),offset,count)]));
  assert.equal(read.readUInt32BE(0),0,'READ');
  const body=skipAttributes(read,4,84);
  assert.equal(read.readUInt32BE(body),bytes.length,'READ count');
@@ -887,18 +887,62 @@ async function checkLoopbackPorts() {
  }
 }
 
+async function releaseSmoke(exportPath) {
+ const fixture=path.join(exportPath,'release.bin');
+ fs.writeFileSync(fixture,'HEADKEEP',{flag:'wx'});
+ const file=await lookupFile(await mountExport(),'release.bin');
+ const verifier=await writeNfsFileSync(file,0,'TEST',rpc,[8,8]);
+ await checkFileImage(file,Buffer.from('TESTKEEP'));
+ console.log('PASS release MOUNT LOOKUP WRITE READ');
+ // Only extend the file after Windows confirms it is sparse.
+ execFileSync('fsutil.exe',['sparse','setflag',fixture],{stdio:'inherit'});
+ const boundary=2**32;
+ assert.deepStrictEqual(await writeNfsFileSync(file,boundary-2,'ABCD',rpc,[8,boundary+2]),verifier);
+ assert.deepStrictEqual(await writeNfsFileSync(file,boundary+4,'EFGH',rpc,[boundary+2,boundary+8]),verifier);
+ const attrs=await rpc(nfsPort,100003,3,1,opaque(file));
+ assert.equal(attrs.readUInt32BE(0),0,'GETATTR');
+ assert.equal(attrs.readBigUInt64BE(24),BigInt(boundary+8));
+ await checkRead(file,rpc,8,Buffer.from('TESTKEEP'),false);
+ await checkRead(file,rpc,12,Buffer.from('ABCD\0\0EFGH'),true,boundary-2);
+ await checkCommit(file,boundary+8,verifier);
+ console.log('PASS release sparse WRITE across 4 GiB, sentinel, GETATTR, READ and COMMIT');
+}
+
 async function main() {
+ const release=process.argv[2]==='--release';
+ const smoke=release || process.argv[2]==='--smoke';
+ if (release) assert.equal(portOffset,0,'release must use service ports');
  const root=path.resolve(__dirname,'..');
  const filename=`nfs-smoke-${process.pid}.txt`, expected=Buffer.from('NFSv3 read smoke test\n');
- const executable=process.env.CODEX_TEST_SERVER_EXE || path.join(root,'build-codex/out/WinNFSd.exe');
- const exportParent=path.resolve(process.env.CODEX_TEST_EXPORT_PATH || path.join(root,'build-codex'));
+ const executable=smoke ? path.resolve(process.argv[3]) : process.env.CODEX_TEST_SERVER_EXE || path.join(root,'build-codex/out/WinNFSd.exe');
+ const exportParent=smoke ? fs.realpathSync.native(require('os').tmpdir()) : path.resolve(process.env.CODEX_TEST_EXPORT_PATH || path.join(root,'build-codex'));
  const exportPath=fs.mkdtempSync(path.join(exportParent,'rpc-export-'));
  let child;
  async function startServer() {
+  // Windows can allow a loopback bind alongside a wildcard listener.
+  // Never send the smoke test to an installed service.
+  const bindings=()=>execFileSync('netstat.exe',['-ano'],{encoding:'utf8',windowsHide:true})
+   .split(/\r?\n/).map(line=>line.trim().split(/\s+/));
+  const ports=[portmapPort,mountPort,nfsPort];
+  if (smoke) for (const [proto,address,,state] of bindings()) {
+   if (proto!=='UDP' && !(proto==='TCP' && state==='LISTENING')) continue;
+   assert(!ports.includes(Number(address.split(':').pop())), 'service port occupied: '+address);
+  }
   await checkLoopbackPorts();
   child=spawn(executable,['-addr','127.0.0.1','-id','1000','1001',exportPath,'/test'],{stdio:['pipe','pipe','ignore']});
-  child.stdout.resume();
+  if (smoke) child.stdout.pipe(process.stdout,{end:false});
+  else child.stdout.resume();
   await once(child,'spawn');
+  if (smoke) {
+   for (let attempt=0;attempt<30;attempt++) {
+    assert(child.exitCode===null && child.signalCode===null,'server exited during startup');
+    const listeners=bindings().filter(([proto,,,state,pid])=>
+     proto==='TCP' && state==='LISTENING' && Number(pid)===child.pid);
+    if (ports.every(port=>listeners.some(row=>row[1]==='127.0.0.1:'+port))) return;
+    await delay(100);
+   }
+   throw Error('test server did not acquire its loopback ports');
+  }
   for (const port of [portmapPort,mountPort,nfsPort]) {
    for (let attempt=0;;attempt++) {
     assert(child.exitCode===null && child.signalCode===null,'server exited during startup');
@@ -919,6 +963,14 @@ async function main() {
   await exited;
  }
  try {
+  if (smoke) {
+   await startServer();
+   await releaseSmoke(exportPath);
+   const exit=once(child,'exit',{signal:AbortSignal.timeout(10000)});
+   child.stdin.end('quit\ny\n');
+   assert.deepStrictEqual(await exit,[0,null],'clean shutdown');
+   return;
+  }
   const fixture=path.join(exportPath,filename);
   fs.writeFileSync(fixture,expected,{flag:'wx'});
   const listing=path.join(exportPath,'listing');

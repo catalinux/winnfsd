@@ -1,6 +1,10 @@
 @echo off
 setlocal DisableDelayedExpansion
-where cl.exe >nul 2>nul || call :setup_msvc
+if /i "%~1"=="--storage-win32" (
+    call :setup_msvc 32
+) else (
+    where cl.exe >nul 2>nul || call :setup_msvc 64
+)
 if errorlevel 1 exit /b 1
 pushd "%~dp0.." || exit /b 1
 rem Set WINNFSD_TEST_WORKDIR to exercise a specific filesystem.
@@ -28,14 +32,18 @@ set "rpc=%files% src\RPCProg.cpp src\SocketStream.cpp"
 set "nfs=src\NFS3Prog.cpp %rpc%"
 set "libs=ws2_32.lib shlwapi.lib"
 set /a total=0, passed=0
+if /i "%~1"=="--storage-win32" goto storage
 if /i "%~1"=="--race-only" goto race
 call :run file_table_test "/DWINNFSD_TABLE_TEST %files%"
 call :run mount_policy_test "/DWINNFSD_MOUNT_TEST src\MountProg.cpp %rpc%"
 :race
 call :run nfs_setattr_race_test "/DWINNFSD_RACE_TEST %nfs%"
+:storage
 call :run nfs_storage_test "/DWINNFSD_STORAGE_TEST /DWINNFSD_RPC_TEST %nfs% src\RPCServer.cpp src\Socket.cpp src\NFSProg.cpp src\PortmapProg.cpp"
+if /i "%~1"=="--storage-win32" goto summary
 call :run socket_callback_test "/DWINNFSD_RACE_TEST src\Socket.cpp src\SocketStream.cpp src\ServerSocket.cpp src\DatagramSocket.cpp"
 
+:summary
 echo.
 echo %passed%/%total% suites passed
 rem Remove only this run's build products. Keep failed test data for diagnosis.
@@ -95,7 +103,7 @@ exit /b %rc%
 set "vswhere=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%vswhere%" goto no_msvc
 for /f "usebackq delims=" %%i in (`"%vswhere%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
-    call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+    call "%%i\VC\Auxiliary\Build\vcvars%1.bat"
     exit /b
 )
 :no_msvc

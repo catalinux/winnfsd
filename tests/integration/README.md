@@ -139,6 +139,14 @@ The other runs the integration runner unit tests and the Node and Python
 suites. It retains per-command logs and the JSON summary for seven days,
 including after test failures.
 
+The build job also runs `tests\run_tests.cmd --storage-win32` and
+`node tests/rpc_tcp_node_test.js --release src/Release/WinNFSd.exe`
+before uploading that same executable. Use a clean Windows host with
+ports 111, 1058 and 2049 free and sparse file support. The test verifies
+listener ownership, MOUNT, LOOKUP, writes spanning 4 GiB, GETATTR,
+readback, COMMIT and orderly exit. For a diagnostic build with a compiled
+port offset use `--smoke` and set `WINNFSD_TEST_PORT_OFFSET` accordingly.
+
 [Windows UNC integration](../../.github/workflows/integration-dedicated.yml)
 runs every Sunday at 03:17 UTC on a fresh GitHub-hosted Windows Server 2025
 VM. To run it manually, use **Actions → WinNFSd UNC integration → Run

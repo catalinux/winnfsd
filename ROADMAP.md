@@ -21,7 +21,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | ID | Deliverable | Dependency | Status and evidence |
 | --- | --- | --- | --- |
 | RM01 | Restricted CREATE and MKDIR | Independent | Partial. Native storage passed locally and both retry paths passed over loopback SMB with injected denial. [Real ACL run](tests/integration/README.md#what-runs) requires a restricted share and separate cleanup identity. |
-| RM02 | Win32 release binary and large offsets | Independent | Pending |
+| RM02 | Win32 release binary and large offsets | Independent | Implemented. Win32 native sparse and CP932 passed. Stamped Win32 smoke passed at offset 33000. Existing wildcard listeners blocked standard ports and the guard rejected them. Clean-host release run pending. |
 | RM03 | Release notes and CI instructions | Independent | Pending |
 | RM04 | Linux candidate validation | Candidate after code changes | Pending |
 | RM05 | Conditional test reporting | Independent | Pending |
@@ -79,16 +79,16 @@ parent. Check the name separately through LOOKUP and on the host.
 
 ### 2. Exercise the binary that ships (P1)
 
-**Proposed release check.** The [integration build](tests/integration/build.cmd)
+**Release check.** The [integration build](tests/integration/build.cmd)
 uses x64 and a test port offset. The [release workflow](.github/workflows/build-and-release.yml)
 builds Win32 separately and [verifies its version](scripts/version.ps1).
-The protocol suites do not exercise that exact executable.
+The [smoke test](tests/rpc_tcp_node_test.js) now runs against that exact executable.
 
-- [ ] Before upload, start the stamped Win32 executable on an isolated
+- [x] Before upload, start the stamped Win32 executable on an isolated
   Windows runner with a temporary loopback export. Verify MOUNT, LOOKUP,
   a WRITE/READ round trip and clean shutdown. Use the actual service ports
   on a clean runner. Fail the job on any mismatch and upload the same file.
-- [ ] Run the existing [sparse WRITE cases](tests/nfs_storage_test.cpp)
+- [x] Run the existing [sparse WRITE cases](tests/nfs_storage_test.cpp)
   in a Win32 native build too. Add a wire test on the stamped executable
   spanning 4 GiB with a low-offset sentinel, GETATTR size and readback.
   [XDR §4.5](https://www.rfc-editor.org/rfc/rfc4506.html#section-4.5)

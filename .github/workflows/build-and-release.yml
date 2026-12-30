@@ -33,6 +33,18 @@ jobs:
       - name: Verify executable version before upload
         run: .\scripts\version.ps1 -VerifyExe .\src\Release\WinNFSd.exe
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Run Win32 native storage tests
+        shell: cmd
+        run: tests\run_tests.cmd --storage-win32
+
+      - name: Exercise the stamped executable on loopback before upload
+        run: node tests/rpc_tcp_node_test.js --release src/Release/WinNFSd.exe
+
       - name: Upload WinNFSd.exe artifact
         uses: actions/upload-artifact@v4
         with:
