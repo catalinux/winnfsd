@@ -1640,7 +1640,8 @@ void CNFS3Prog::DirectoryCache::Trim()
         }
         bytes += item.cacheBytes;
         if (++count + checkpoints.size() > kDirectoryWindowLimit ||
-            bytes + checkpoints.size() * sizeof(DirectoryWindow) > kDirectoryCacheBytes) {
+            bytes + checkpoints.size() * sizeof(DirectoryWindow) +
+                (searches + checkpoints.size()) * sizeof(DirectorySearch) > kDirectoryCacheBytes) {
             windows.erase(it, windows.end());
             break;
         }
@@ -1685,7 +1686,7 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
         extern void NfsTestJoinedScan();
         NfsTestJoinedScan();
 #endif
-        // Share names only. Each caller still applies its own reply budget,
+        // Share names and file IDs only. Each caller applies its own reply budget,
         // reads attributes and validates the directory after assembly.
         status = loaded.get();
         return status == NFS3_OK ? page : nullptr;
@@ -1719,7 +1720,6 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
     if (previous) {
         // Only the scanner consumes the predecessor's lookahead.
         page->search = std::move(previous->search);
-        page->next = previous->next;
     }
     if (saved != checkpoints.end()) checkpoints.erase(saved);
     lock.unlock();
@@ -1757,6 +1757,73 @@ void CNFS3Prog::DirectoryCache::Publish(const std::shared_ptr<DirectoryWindow> &
     Trim();
 }
 
+DWORD CNFS3Prog::DirectorySearch::Start(const std::string &path)
+{
+#ifdef WINNFSD_STORAGE_TEST
+    extern bool NfsTestLegacySearch();
+    if (!NfsTestLegacySearch())
+#endif
+    {
+        HANDLE raw = CreateFileA(path.c_str(), FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (raw != INVALID_HANDLE_VALUE) {
+            directory.reset(raw);
+            if (GetFileInformationByHandleEx(raw, FileIdBothDirectoryInfo, batch, sizeof(batch)))
+                return ERROR_SUCCESS;
+            directory.reset();
+        }
+    }
+
+    // Providers without directory IDs can still enumerate names. Only switch
+    // before consuming any records, never halfway through a cookie sequence.
+    HANDLE first = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &next);
+    if (first == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND ? ERROR_NO_MORE_FILES : error;
+    }
+    legacy.reset(first);
+    return ERROR_SUCCESS;
+}
+
+DWORD CNFS3Prog::DirectorySearch::Advance()
+{
+    if (legacy) return FindNextFileA(legacy.get(), &next) ? ERROR_SUCCESS : GetLastError();
+    const auto *record = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(batch + offset);
+    const DWORD step = record->NextEntryOffset;
+    if (step) {
+        if (step % 8 || step < offsetof(FILE_ID_BOTH_DIR_INFO, FileName) ||
+            step > sizeof(batch) - offset - offsetof(FILE_ID_BOTH_DIR_INFO, FileName))
+            return ERROR_INVALID_DATA;
+        offset += step;
+        return ERROR_SUCCESS;
+    }
+    offset = 0;
+    return GetFileInformationByHandleEx(directory.get(), FileIdBothDirectoryInfo, batch, sizeof(batch))
+        ? ERROR_SUCCESS : GetLastError();
+}
+
+bool CNFS3Prog::DirectorySearch::Current(DirectoryName &item) const
+{
+    if (legacy) {
+        item.name = next.cFileName;
+        return true;
+    }
+    const auto *record = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(batch + offset);
+    const size_t bytes = record->FileNameLength;
+    if (!bytes || bytes % sizeof(WCHAR) ||
+        bytes > sizeof(batch) - offset - offsetof(FILE_ID_BOTH_DIR_INFO, FileName)) return false;
+    char name[MAX_PATH];
+    const int length = WideCharToMultiByte(AreFileApisANSI() ? CP_ACP : CP_OEMCP, 0,
+        record->FileName, static_cast<int>(bytes / sizeof(WCHAR)), name, sizeof(name) - 1, nullptr, nullptr);
+    if (!length) return false;
+    item.name.assign(name, length);
+    // Special entries and unsupported IDs retain the existing handle-based semantics.
+    if (!(record->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && record->FileId.QuadPart != -1)
+        item.id = static_cast<fileid3>(record->FileId.QuadPart);
+    return true;
+}
+
 nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index)
 {
 #ifdef WINNFSD_STORAGE_TEST
@@ -1766,19 +1833,23 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index
     const auto scanStart = index < start ? DirectoryTicks() : 0;
     if (!search) {
         // Restart, random cookie or evicted predecessor: reconstruct the position.
-        HANDLE first = FindFirstFileA(JoinNfsPath(path, "*").c_str(), &next);
-        if (first == INVALID_HANDLE_VALUE) {
-            if (GetLastError() != ERROR_FILE_NOT_FOUND) return NFS3ERR_IO;
-        } else search.reset(first);
+        search.reset(new DirectorySearch);
+        const DWORD result = search->Start(path);
+        if (result == ERROR_NO_MORE_FILES) search.reset();
+        else if (result != ERROR_SUCCESS) return NFS3ERR_IO;
     }
     while (search && names.size() < kDirectoryWindowEntries) {
 #ifdef WINNFSD_STORAGE_TEST
         NfsTestDirectoryScan();
 #endif
-        if (index >= start) names.emplace_back(next.cFileName);
+        if (index >= start) {
+            names.emplace_back();
+            if (!search->Current(names.back())) return NFS3ERR_IO;
+        }
         ++index;
-        if (!FindNextFileA(search.get(), &next)) {
-            if (GetLastError() != ERROR_NO_MORE_FILES) return NFS3ERR_IO;
+        const DWORD result = search->Advance();
+        if (result != ERROR_SUCCESS) {
+            if (result != ERROR_NO_MORE_FILES) return NFS3ERR_IO;
             search.reset();
         } else if (index < start && (index - firstIndex) % kDirectoryWindowEntries == 0 &&
                    (index - firstIndex >= kMaxPrefixEntries ||
@@ -1791,8 +1862,8 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index
         }
     }
     eof = !search;
-    cacheBytes = sizeof(*this) + names.capacity() * sizeof(std::string);
-    for (const auto &name : names) cacheBytes += name.capacity() + 1;
+    cacheBytes = sizeof(*this) + names.capacity() * sizeof(DirectoryName);
+    for (const auto &item : names) cacheBytes += item.name.capacity() + 1;
     return index < start ? NFS3ERR_BAD_COOKIE : NFS3_OK;
 }
 
@@ -1868,7 +1939,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     };
     const count3 plusFlags = plus ? 8 : 0;
     const count3 firstEntryBytes = index < window.names.size()
-        ? encodedEntrySize(window.names[index]) + plusFlags : 0;
+        ? encodedEntrySize(window.names[index].name) + plusFlags : 0;
     // Leave room for progress before reserving space for optional directory attributes.
     const bool includeDirectoryAttributes = remaining >= fattrBytes + firstEntryBytes;
     if (includeDirectoryAttributes) remaining -= fattrBytes;
@@ -1876,7 +1947,8 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     while (index < window.names.size()) {
         if (!entries.empty() && entries.size() % kDirectoryBatch == 0 &&
             DirectoryTicks() - metadataStart >= kDirectoryMetadataMs) break;
-        const auto &name = window.names[index];
+        const auto &item = window.names[index];
+        const auto &name = item.name;
         const count3 entryBytes = encodedEntrySize(name);
         const count3 required = entryBytes + plusFlags;
         if (required > remaining || (plus && entryBytes > directoryBytes)) break;
@@ -1892,6 +1964,15 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         // synthetic paths or return a parent handle outside the export.
         if (name == "." || name == "..") {
             entry.fileid = name == "." ? id : ParentDirectoryID(path, id);
+            ++index;
+            continue;
+        }
+        if (!plus && item.id) {
+#ifdef WINNFSD_STORAGE_TEST
+            extern void NfsTestBatchedId();
+            NfsTestBatchedId();
+#endif
+            entry.fileid = item.id;
             ++index;
             continue;
         }

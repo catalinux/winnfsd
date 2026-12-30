@@ -296,6 +296,22 @@ class CNFS3Prog : public CRPCProg
     int ProcessRequest(IInputStream *input, IOutputStream *output, ProcessParam *param);
     int m_nResult;
 
+    struct DirectoryName {
+        std::string name;
+        fileid3 id = 0; // Zero requests the per-name identity fallback.
+    };
+    struct DirectorySearch {
+        // Move the entire cursor, including any unread records, between windows.
+        std::unique_ptr<void, decltype(&CloseHandle)> directory{nullptr, CloseHandle};
+        std::unique_ptr<void, decltype(&FindClose)> legacy{nullptr, FindClose};
+        WIN32_FIND_DATAA next = {};
+        alignas(8) unsigned char batch[16384];
+        size_t offset = 0;
+
+        DWORD Start(const std::string &path);
+        DWORD Advance();
+        bool Current(DirectoryName &item) const;
+    };
     struct DirectoryWindow {
         fileid3 directory;
         cookieverf3 verifier;
@@ -304,11 +320,9 @@ class CNFS3Prog : public CRPCProg
         cookie3 resume = 0;
         ULONGLONG savedAt = 0;
         cookie3 NextIndex() const { return resume ? resume : start + names.size(); }
-        std::vector<std::string> names;
+        std::vector<DirectoryName> names;
         bool eof;
-        // Keep one lookahead entry with the search that produced it.
-        std::unique_ptr<void, decltype(&FindClose)> search{nullptr, FindClose};
-        WIN32_FIND_DATAA next = {};
+        std::unique_ptr<DirectorySearch> search;
         size_t cacheBytes = 0;
 
         nfsstat3 Load(const std::string &path, cookie3 index);

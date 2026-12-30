@@ -34,6 +34,26 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM12 | MOUNT record sizes | Independent | Done. DUMP payloads for 8 and 32 retained paths were 356 and 1,412 bytes on TCP and UDP, v1 and v3. UMNTALL emptied each list. No expiry added. |
 | RM13 | SMB directory replacement | SMB fixture | Done for loopback SMB. Win32 TCP and UDP returned NOTSUPP for empty and occupied destinations, preserving both trees and identities. Other SMB servers unverified. |
 
+## Directory optimizations after RM09
+
+Follow-up scope at `ae4c7ab` (roadmap blob `dbd798f`). RD01 changes the
+shared scanner and READDIR. RD02 depends on RD01 for READDIRPLUS file IDs
+when optional handles do not fit. Neither change requires the separate
+SMB host for local correctness tests.
+
+**RD01 — READDIR.** The scanner reads names and file IDs together with
+[FileIdBothDirectoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info).
+It keeps unread records with the search. If the first query is unavailable,
+the original name scan and per-entry opens remain available. Native tests
+compare 3,300 IDs with handle-based reads, check hard links on both paths,
+and exercise pagination, mutation, concurrent scans and late retries.
+
+Six alternating x64 MSVC C++14 /O2 /MT pairs of `perf-tree 1100` on local
+NTFS, direct handler, one client, no cache flush. Median first traversal
+fell from 32.83 ms (27.67–42.18) to 3.28 ms (2.80–3.81). Median of the
+three subsequent passes' mean fell from 33.44 to 3.24 ms. Each pass
+checked the complete set of names. No network speedup is inferred.
+
 ## Next up
 
 ### 1. Verify creation on restricted SMB shares (P1)

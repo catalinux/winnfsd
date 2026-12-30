@@ -138,7 +138,11 @@ call can take longer. The native test advances a simulated clock and checks
 the complete sequence of names, cookies and EOF across shortened pages.
 
 The cache retains at most eight open searches and 64 windows of up to
-1,024 names, with an estimated 2 MiB budget for windows and names.
+1,024 names, with an estimated 2 MiB budget including IDs and search buffers.
+READDIR uses the batch ID when available. Reparse points and missing IDs
+still need per-name opens. A directory search retains its current native
+batch across window boundaries. A failure after the first batch returns
+an error instead of restarting in the middle of a listing.
 A cold cookie with no retained window still requires walking the prefix.
 The server checks the elapsed time every 1,024 skipped names. If more
 prefix remains after 250 ms or 16,384 skipped names, it rechecks the

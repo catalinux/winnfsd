@@ -35,6 +35,10 @@ static thread_local unsigned flushes;
 static unsigned flushes;
 #endif
 static thread_local unsigned directoryScans;
+static thread_local bool legacySearch;
+static thread_local unsigned batchedIds;
+bool NfsTestLegacySearch() { return legacySearch; }
+void NfsTestBatchedId() { ++batchedIds; }
 static thread_local std::function<void()> beforeScan;
 static thread_local HANDLE joinedScan;
 void NfsTestJoinedScan()
@@ -1772,6 +1776,31 @@ static void checkLateReaders()
     }
 }
 
+static void checkDirectoryIds()
+{
+    const auto path = root + "\\ids";
+    CHECK(CreateDirectoryA(path.c_str(), nullptr));
+    const auto dir = lookup("ids");
+    const auto file = path + "\\file", alias = path + "\\alias";
+    save(file, "X", 1);
+    CHECK(CreateHardLinkA(alias.c_str(), file.c_str(), nullptr));
+    const auto id = GetFileID(file.c_str());
+    CHECK(id && id == GetFileID(alias.c_str()));
+    for (bool fallback : {false, true}) {
+        legacySearch = fallback;
+        batchedIds = 0;
+        const auto page = readPage(16, {}, 4096, 0, 0, dir);
+        CHECK(page.eof && page.entries.size() == 4);
+        for (const auto &item : page.entries)
+            if (item.name != "." && item.name != "..") CHECK(item.id == id);
+        CHECK(batchedIds == (fallback ? 0u : 2u));
+    }
+    legacySearch = false;
+    CHECK(DeleteFileA(file.c_str()) && DeleteFileA(alias.c_str()));
+    request(13, entry("ids"), 0);
+    puts("PASS READDIR: batch and fallback preserve hard-link IDs");
+}
+
 static void checkDirectoryWindows()
 {
     const std::string path = root + "\\window-pages";
@@ -1797,6 +1826,8 @@ static void checkDirectoryWindows()
         CHECK(!cursor.entries.empty());
         for (const auto &item : cursor.entries) {
             CHECK(item.cookie == listing.size() + 1);
+            if (item.name != "." && item.name != "..")
+                CHECK(item.id == GetFileID((path + "\\" + item.name).c_str()));
             listing.push_back(item.name);
         }
         CHECK(listing.size() <= expected.size() + 2);
@@ -2571,6 +2602,7 @@ int main(int argc, char **argv)
     checkTimestampPrecision();
     checkGuardedSetattr();
     checkIndependentListings();
+    checkDirectoryIds();
     checkDirectoryWindows();
     checkLateReaders();
     checkPlusPagination();
