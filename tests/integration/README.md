@@ -69,6 +69,15 @@ changes permissions. Supply a standard UNC path if the administrative
 share is unavailable. The Node suite exercises paths over 1,024 characters.
 The runner logs the export parent length.
 
+The UNC storage check exercises CREATE and timestamped MKDIR rollback
+with normal rights and injected delete denial. To check a real ACL, run
+`tests\run_tests.cmd` with `WINNFSD_TEST_UNC_ROOT` pointing to an ordinary
+writable test share and `WINNFSD_RESTRICTED_UNC_ROOT` pointing to a separate
+disposable standard UNC directory. Use an identity allowed to create and
+set times but denied DELETE on children and FILE_DELETE_CHILD on the parent.
+The restricted run uses real opens and leaves its printed creation directory
+for the share owner to remove. It never changes permissions.
+
 The file-table suite starts a fresh process with `--remote-sweep`. With
 `WINNFSD_TEST_UNC_ROOT` set it creates 263 temporary files and a nested
 directory on that share.

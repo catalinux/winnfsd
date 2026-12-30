@@ -27,7 +27,8 @@ class Run:
         self.exe = work / "WinNFSd.exe"
         self.env = dict(os.environ, WINNFSD_TEST_PORT_OFFSET=str(offset),
                         CODEX_TEST_SERVER_EXE=str(self.exe), WINNFSD_TEST_CP932="0")
-        for key in ("CODEX_TEST_EXPORT_PATH", "WINNFSD_TEST_UNC_ROOT", "WINNFSD_TEST_WORKDIR"):
+        for key in ("CODEX_TEST_EXPORT_PATH", "WINNFSD_TEST_UNC_ROOT", "WINNFSD_TEST_WORKDIR",
+                    "WINNFSD_RESTRICTED_UNC_ROOT"):
             self.env.pop(key, None)
 
     def command(self, name, args, *, env=None, cwd=None, timeout=120, data=None, expected_exit=0):

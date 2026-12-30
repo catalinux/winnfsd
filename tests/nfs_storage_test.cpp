@@ -947,6 +947,12 @@ BOOL NfsTestCreateDirectory(const char *path, LPSECURITY_ATTRIBUTES attrs)
 
 static thread_local unsigned createOpens;
 static thread_local bool denyCreateDelete;
+static thread_local unsigned mkdirOpens;
+bool NfsTestDenyMkdirDelete(DWORD access)
+{
+    ++mkdirOpens;
+    return access && denyCreateDelete;
+}
 HANDLE NfsTestOpenForCreate(const char *path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attrs,
                             DWORD disposition, DWORD flags, HANDLE templateFile)
 {
@@ -956,6 +962,74 @@ HANDLE NfsTestOpenForCreate(const char *path, DWORD access, DWORD share, LPSECUR
         return INVALID_HANDLE_VALUE;
     }
     return CreateFileA(path, access, share, attrs, disposition, flags, templateFile);
+}
+
+// Exercise the real timestamp and retry paths. The optional restricted
+// share uses its own ACLs, never the simulated denial or test-side cleanup.
+static void checkCreationRetry(bool restricted, bool realAcl)
+{
+    auto denied = [](const std::string &path, DWORD access) {
+        HANDLE h = CreateFileA(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    };
+    if (realAcl) denied(root, FILE_DELETE_CHILD);
+    denyCreateDelete = restricted && !realAcl;
+    for (const char *name : {"guarded", "unchecked", "existing", "mkdir"}) {
+        const bool dir = !strcmp(name, "mkdir"), existing = !strcmp(name, "existing");
+        const bool guarded = !strcmp(name, "guarded");
+        const auto path = root + "\\" + name;
+        const auto proc = dir ? 9 : 8;
+        auto args = entry(name);
+        if (!dir) word(args, guarded);
+        for (int i = 0; i < 3; ++i) word(args, 0);
+        word(args, !dir);
+        if (!dir) word64(args, 7);
+        for (unsigned v : {0u, 2u, 1700000000u, 123456700u}) word(args, v);
+        if (realAcl && !existing) {
+            std::string successName = std::string(name) + "-ok";
+            auto success = entry(successName.c_str());
+            success.insert(success.end(), args.begin() + entry(name).size(), args.end());
+            createOpens = mkdirOpens = 0;
+            request(proc, success, 0);
+            CHECK((dir ? mkdirOpens : createOpens) == 2);
+            const auto attrs = request(1, lookup(successName.c_str()), 0);
+            CHECK(get(attrs, 72) == 1700000000 && get(attrs, 76) == 123456700);
+            denied(root + "\\" + successName, DELETE);
+        }
+        if (existing) save(path, "PRESERVE", 8);
+        const auto original = existing ? lookup(name) : Bytes{};
+        const auto parent = request(1, directory, 0);
+        mkdirOpens = 0;
+        fault = FailSetTime;
+        createOpens = 0;
+        const auto failed = request(proc, args, 5);
+        CHECK(fault == None);
+        CHECK((dir ? mkdirOpens : createOpens) == (restricted ? 2 : 1));
+        CHECK(failed.size() == 120 && get(failed, 4) == 1);
+        CHECK(get64(failed, 8) == get64(parent, 24));
+        CHECK(get(failed, 32) == 1 && get64(failed, 88) == get64(parent, 56));
+        const bool remains = restricted || existing;
+        CHECK((GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) == remains);
+        Bytes left;
+        if (remains) {
+            left = lookup(name);
+            if (realAcl) denied(path, DELETE);
+            if (!dir) CHECK(contents(path).size() == 7);
+            if (existing) CHECK(original == left && contents(path) == "PRESERV");
+        } else request(3, entry(name), 2);
+        const bool duplicate = remains && (dir || guarded);
+        request(proc, args, duplicate ? 17 : 0);
+        const auto current = lookup(name);
+        if (remains) CHECK(left == current);
+        const auto attr = request(1, current, 0);
+        if (!dir) CHECK(get64(attr, 24) == 7);
+        if (!duplicate) CHECK(get(attr, 72) == 1700000000 && get(attr, 76) == 123456700);
+        if (!realAcl) request(dir ? 13 : 12, entry(name), 0);
+    }
+    denyCreateDelete = false;
+    printf("PASS creation retry: %s\n", realAcl ? "restricted ACL" :
+           restricted ? "injected DELETE denial" : "rollback permitted");
 }
 
 static void checkCreationAttributes()
@@ -2186,6 +2260,21 @@ static void afterRestart()
 int main(int argc, char **argv)
 {
     program.SetLogOn(false);
+    if (argc == 2 && !strcmp(argv[1], "--creation-share")) {
+        const char *restricted = getenv("WINNFSD_RESTRICTED_UNC_ROOT");
+        const char *base = restricted ? restricted : getenv("WINNFSD_TEST_UNC_ROOT");
+        CHECK(base && !strncmp(base, "\\\\", 2));
+        CHECK(strncmp(base, "\\\\?\\", 4) != 0);
+        root = std::string("\\\\?\\UNC\\") + (base + 2) + "\\creation-" + std::to_string(GetCurrentProcessId());
+        CHECK(CreateDirectoryA(root.c_str(), NULL));
+        printf("Creation fixture %s\n", root.c_str());
+        RegisterNfsExportRoot(root.c_str());
+        directory = handle(root);
+        if (!restricted) checkCreationRetry(false, false);
+        checkCreationRetry(true, restricted != nullptr);
+        if (!restricted) CHECK(RemoveDirectoryA(root.c_str()));
+        return 0;
+    }
     char cwd[MAX_PATH];
     const DWORD cwdLength = GetCurrentDirectoryA(MAX_PATH, cwd);
     CHECK(cwdLength && cwdLength < MAX_PATH);
@@ -2349,6 +2438,8 @@ int main(int argc, char **argv)
     checkFsstat();
     checkRegularFileType();
     checkCreationAttributes();
+    checkCreationRetry(false, false);
+    checkCreationRetry(true, false);
     checkOpenFailures();
     checkCreatedIdentity();
     checkMkdir();

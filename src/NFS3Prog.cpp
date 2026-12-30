@@ -1228,6 +1228,10 @@ static nfsstat3 CreateTimedDirectory(const NfsMetadata &parent, const std::strin
     InitializeObjectAttributes(&object, &child, OBJ_CASE_INSENSITIVE, target ? target.get() : parent.file.get(), NULL);
     HANDLE raw = NULL;
     auto create = [&](DWORD access) {
+#ifdef WINNFSD_STORAGE_TEST
+        extern bool NfsTestDenyMkdirDelete(DWORD);
+        if (NfsTestDenyMkdirDelete(access)) return DWORD(ERROR_ACCESS_DENIED);
+#endif
         IO_STATUS_BLOCK result;
         const NTSTATUS status = NtCreateFile(&raw, access | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
             SYNCHRONIZE, &object, &result, NULL, FILE_ATTRIBUTE_NORMAL,

@@ -1,0 +1,246 @@
+# WinNFSd roadmap and technical debt
+
+Inventory as of 2026-12-30, based on `master` at `c5c8bc6`. The order below
+is a proposal. Only the restricted SMB case was already listed as
+[remaining work](TECHNICAL_DEBT.md#remaining-work). The other items come
+from comparing the implementation, tests and release workflow.
+
+Use [RFC 1813](https://www.rfc-editor.org/rfc/rfc1813.html) as the NFSv3
+interoperability reference. It is an Informational RFC. The priorities,
+benchmark sizes and release checks below are project recommendations.
+
+## Execution register
+
+Scope frozen before implementation at Git blob
+`7ff4d42516bea3535c2c747be62db57587c277c7` on
+`c5c8bc6b670c3ae4ad27bb70dcf9cd41f83302be`. IDs group the original
+acceptance checks by deliverable. The baseline, measurement method and
+previously covered cases are supporting evidence. Use the ID in the Git
+log to find each change. Remote timing requires a separate SMB host.
+
+| ID | Deliverable | Dependency | Status and evidence |
+| --- | --- | --- | --- |
+| RM01 | Restricted CREATE and MKDIR | Independent | Partial. Native storage passed locally and both retry paths passed over loopback SMB with injected denial. [Real ACL run](tests/integration/README.md#what-runs) requires a restricted share and separate cleanup identity. |
+| RM02 | Win32 release binary and large offsets | Independent | Pending |
+| RM03 | Release notes and CI instructions | Independent | Pending |
+| RM04 | Linux candidate validation | Candidate after code changes | Pending |
+| RM05 | Conditional test reporting | Independent | Pending |
+| RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
+| RM07 | LOOKUP and ACCESS timing | Independent | Pending |
+| RM08 | UNC sweep lifetime | Independent | Pending |
+| RM09 | Directory scan profiling | RM04 for mounted results | Pending |
+| RM10 | Synchronous write profiling | SMB fixture | Pending |
+| RM11 | File table retention | Independent | Pending |
+| RM12 | MOUNT record sizes | Independent | Pending |
+| RM13 | SMB directory replacement | SMB fixture | Pending |
+
+## Next up
+
+### 1. Verify creation on restricted SMB shares (P1)
+
+**Open test gap.** [CREATE and MKDIR](src/NFS3Prog.cpp) can retry without
+delete access. If initialization then fails, the new entry can remain on
+disk even though the client received an error. A retry may find that name
+already taken.
+
+The [storage suite](tests/nfs_storage_test.cpp) simulates denied delete
+access for CREATE and checks rollback in other cases. The regular
+[UNC run](tests/integration/README.md#what-runs) uses a writable share and
+does not configure restrictive permissions.
+
+**What to verify.** [CREATE §3.3.8](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.8)
+and [MKDIR §3.3.9](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.9)
+both carry parent weak cache consistency (WCC) data on failure. A failed
+request can change the directory. Decode the before and after presence
+flags independently and check available attributes against the original
+parent. Check the name separately through LOOKUP and on the host.
+
+- [ ] On a disposable SMB export, verify the server identity can create
+  files and directories and [set timestamps](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfiletime).
+  Check both [ways to delete](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-deletefilea)
+  (`DELETE` on the child and `FILE_DELETE_CHILD` on the parent). Confirm
+  the initial request for delete access actually fails and the fallback
+  succeeds. Arrange cleanup under a separate identity.
+- [ ] Run the following cases with and without delete access. First verify
+  ordinary success, then inject failure in `SetRequestedTimes` after creation.
+
+| Case | Expected observation |
+| --- | --- |
+| GUARDED CREATE or timestamped MKDIR, new name | With successful rollback the name is absent and retry succeeds. If the entry survives, retry returns `NFS3ERR_EXIST`. |
+| UNCHECKED CREATE, new name | Record whether a sized file remains. Retry may reopen it. Verify identity, size and timestamps after retry. |
+| UNCHECKED CREATE, existing file | Never delete the existing object. Record any size change applied before the failure. Do not assume transactional rollback. |
+
+- [x] Keep cleanup on the creation handle. [FileDispositionInfo](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
+  requires delete access. Preserve the immediate [OPEN_ALWAYS result](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilea)
+  in `CreateRegularFile` to distinguish reuse from creation. In
+  `CreateTimedDirectory`, retain the parent-relative [NtCreateFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+  call. A replacement or a newly added child must survive cleanup.
+  Keep EXCLUSIVE verifier replay in its own tests.
+
+### 2. Exercise the binary that ships (P1)
+
+**Proposed release check.** The [integration build](tests/integration/build.cmd)
+uses x64 and a test port offset. The [release workflow](.github/workflows/build-and-release.yml)
+builds Win32 separately and [verifies its version](scripts/version.ps1).
+The protocol suites do not exercise that exact executable.
+
+- [ ] Before upload, start the stamped Win32 executable on an isolated
+  Windows runner with a temporary loopback export. Verify MOUNT, LOOKUP,
+  a WRITE/READ round trip and clean shutdown. Use the actual service ports
+  on a clean runner. Fail the job on any mismatch and upload the same file.
+- [ ] Run the existing [sparse WRITE cases](tests/nfs_storage_test.cpp)
+  in a Win32 native build too. Add a wire test on the stamped executable
+  spanning 4 GiB with a low-offset sentinel, GETATTR size and readback.
+  [XDR §4.5](https://www.rfc-editor.org/rfc/rfc4506.html#section-4.5)
+  fixes the wire width at 64 bits. Keep offsets fixed-width and
+  [pointer-sized types](https://learn.microsoft.com/en-us/windows/win32/winprog64/rules-for-using-pointers)
+  for native handles. Report a filesystem without sparse support explicitly.
+
+### 3. Bring release notes and CI instructions up to date (P2)
+
+**Documentation debt.** At the inventory revision, 31 commits follow the
+last [changelog](CHANGELOG.md) update at `2e84945`. The [README](README.md)
+still describes GitHub Actions mainly as a build service and displays an
+AppVeyor badge for another repository.
+
+- [ ] Summarize user-visible changes in `2e84945..c5c8bc6`, including
+  ACCESS grants, create failure handling, directory retries, handle reuse
+  and startup diagnostics. Separate unreleased changes from tagged releases.
+- [ ] Link the fork's build status and [current test matrix](tests/integration/README.md#github-actions).
+  Verify whether [AppVeyor](appveyor.yml) still runs for this fork before
+  describing it as active or retiring its configuration.
+
+## Follow-up validation
+
+These are proposed improvements to the evidence available for a release.
+They can proceed independently of the SMB test.
+
+| Area | Current coverage | Completion criterion |
+| --- | --- | --- |
+| Linux client | [Vagrant](tests/integration/README.md#github-actions) runs locally. The scheduled [UNC job](.github/workflows/integration-dedicated.yml) uses Windows SMB. | Record a Vagrant run for the candidate SHA with guest kernel, Connectathon results, skipped cases and the nine-reader READDIR and READDIRPLUS results. |
+| Conditional tests | [Storage tests](tests/nfs_storage_test.cpp) can skip sparse writes across 4 GiB or CP932 filesystem calls. [The runner](tests/run_tests.cmd) counts passing suites. | Record pass, skip with reason, or failure per case. Surface the results in the [Actions job summary](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#adding-a-job-summary). Verify both a supported run and a simulated skip. |
+| Remote performance | The [UNC comparison](TECHNICAL_DEBT.md#rpc-concurrency-and-handle-lifetime) used loopback SMB with an injected delay. [ACCESS measurements](TECHNICAL_DEBT.md#access-cost) used local NTFS. | Reproduce the [measurement plan](#measurement-plan) on a separate SMB host before making remote performance claims. |
+
+## C++ and performance investigations
+
+### Local baseline at c5c8bc6
+
+Seven sequential runs of [perf-meta](tests/benchmarks/perf-meta.cpp),
+`perf-meta --access` and [perf-tree 1100](tests/benchmarks/perf-tree.cpp)
+on local NTFS, one client in process, MSVC 19.44.35229 x64,
+`/std:c++14 /O2 /MT`. Each metadata cell summarizes seven **batch means**
+of 2,048 calls each. The fixture preloads 256 file handles. No cache flush,
+network transport, mounted client or tracing. Two exploratory sets of five
+runs each (sandbox and host) are excluded from the timing table.
+
+| Workload | Median (µs/call) | Min–max (µs/call) |
+| --- | ---: | ---: |
+| GETATTR | 70.86 | 65.73–81.73 |
+| LOOKUP, existing name | 189.58 | 170.13–256.06 |
+| ACCESS, read request in default run | 68.60 | 65.49–86.76 |
+| READ, 3 KiB returned | 99.72 | 87.52–172.06 |
+| ACCESS, file `0x3d → 0x3d` | 69.90 | 61.10–90.01 |
+| ACCESS, shared file `0x3d → 0x21` | 181.65 | 135.05–796.85 |
+| ACCESS, directory `0x1f → 0x0b` | 189.95 | 182.36–258.29 |
+
+READDIR returned the expected 1,100 names in all four passes of every
+run. Median pass times were 35.75, 33.88, 33.38 and 35.54 ms in order.
+The first pass follows fixture creation and may already benefit from caching.
+
+**Decision.** Profile shared ACCESS and existing-name LOOKUP first.
+Two shared ACCESS batch means exceeded 700 µs. Their cause is unknown.
+All 17 directory batches returned `0x0b`, including outside the sandbox.
+The missing MODIFY and DELETE bits both depend on `FILE_DELETE_CHILD` in
+[PlanAccess](src/NFS3Prog.cpp). Check the effective Windows rights and
+per-open errors before comparing with the [full-grant fixture](tests/benchmarks/README.md).
+These measurements describe one revision and cannot establish a speedup.
+
+### Measurement plan
+
+1. **Start with a comparable workload.** Record revision, toolset, flags,
+   architecture, filesystem, effective grants, SMB dialect, RTT, client
+   kernel, mount options and concurrency. Keep direct handler, TCP loopback
+   and mounted Linux timings separate. Record RPC counts by procedure over
+   the workload interval so client caching is visible.
+2. **Compare one change at a time.** Use the [same harness](tests/benchmarks/README.md)
+   and alternate A/B and B/A order for at least five successful pairs.
+   Record failures separately. Report paired deltas, ranges and medians.
+   If timing varies materially, repeat before deciding. Collect individual
+   request durations with a monotonic clock for p95/p99 and report sample
+   counts. Batch means cannot supply these percentiles.
+3. **Attribute the cost.** Run an untraced control. For a short diagnostic
+   run, use [WPR CPU, File I/O, Disk I/O and Networking profiles](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/built-in-recording-profiles)
+   as needed. Filter by PID and workload interval in WPA. Measure lock
+   wait and hold times separately with [QPC](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps).
+   On remote storage correlate with [SMB Client Shares counters](https://learn.microsoft.com/en-us/windows-server/administration/performance-tuning/role/file-server/smb-file-server).
+   Confirm improvements without tracing and recheck client-visible results.
+
+### P2. Identify slow LOOKUP and ACCESS paths
+
+- [ ] In [ProcedureLOOKUP](src/NFS3Prog.cpp), time parent resolution,
+  name resolution, child open and final parent attribute refresh separately.
+  Split existing names, insertions and host-side replacement. In
+  [FindOrAdd](src/FileTable.cpp), the first open precedes the table lock,
+  but an identity conflict can trigger another open under the lock.
+  Measure conflict frequency and unrelated GETATTR latency with one and
+  multiple clients before changing synchronization.
+- [ ] If the locked reopen dominates, prototype unlocking for I/O and
+  rechecking path, generation and identity before publishing. Retain the
+  [race tests](tests/nfs_setattr_race_test.cpp) and add a paused conflicting
+  reopen with an independent reader. Follow [C++ Core Guidelines CP.43](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#Rconc-short).
+- [ ] For [ACCESS §3.3.4](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.4),
+  record the `PlanAccess` mask and count combined and fallback opens in
+  `OpenIdentity` and `GrantedAccess`. Compare identical requested and granted masks. Keep
+  attribute hints advisory and revalidate object identity. Never cache a
+  grant across sharing, attribute or object changes.
+
+### P2. Test the lifetime of an outstanding UNC probe
+
+[SweepMissing](src/FileTable.cpp) uses a single `std::launch::async` task
+and polls the [stored future](src/FileTable.h) without waiting on insertion.
+The [C++ working draft](https://eel.is/c++draft/futures.state) permits
+the last reference to block on release while an async task is unfinished.
+[future::get](https://eel.is/c++draft/futures.unique.future) can propagate
+a stored exception. The launch catch alone does not cover collection.
+Neither a shutdown delay nor a worker exception has been reproduced here.
+
+- [ ] Extend the [remote sweep test](tests/file_table_test.cpp) in a child
+  process. Pause a probe, request orderly shutdown, then release the probe
+  and measure exit time. Separately inject a recoverable worker failure.
+  Verify that the next insertion succeeds, stale results cannot retire a
+  revalidated slot and a later sweep can run.
+- [ ] If needed, make draining explicit outside table and namespace locks.
+  Keep the single outstanding batch and owned snapshots. Use scoped
+  ownership per [C++ Core Guidelines R.1 and CP.20](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines).
+  Keep the current [C++14 build](tests/integration/build.cmd) for this work.
+
+### P3. Profile directory scans and synchronous writes on SMB
+
+| Workload | What to measure | Correctness checks before accepting a change |
+| --- | --- | --- |
+| [READDIR](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.16) and [READDIRPLUS](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.17) | Compare one, eight and nine late readers around the eight-search limit. Count native entries scanned per returned name, metadata opens, page sizes, JUKEBOX retries and total completion time. The 250 ms budget is checked periodically and can be exceeded by one slow call. | Preserve names exactly once, EOF, cookie progress and BAD_COOKIE after mutation. Exclude attributes and handles from dircount. Test exact and one-byte-short maxcount against the encoded success arm including [XDR padding](https://www.rfc-editor.org/rfc/rfc4506.html#section-4.11). Repeat the [mounted-client scenario](tests/integration/README.md#what-runs). |
+| [WRITE](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.7) and [COMMIT](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.21) | Separate write and [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) time in [WriteAndFlush](src/NFS3Prog.cpp). Report verified MiB/s, errors and latency by request size and concurrency. | Keep FILE_SYNC acknowledgements behind successful flushes for data writes. Recheck short writes, failed flushes, verifier agreement and [restart readback](tests/rpc_tcp_node_test.js). Deferring flushes would require a separate durability and COMMIT design. |
+
+## Limits to monitor
+
+| Observed behavior | When to revisit |
+| --- | --- |
+| [File table](TECHNICAL_DEBT.md#rpc-concurrency-and-handle-lifetime) reclaims stale slots incrementally and has no hard cap on live handles. | Track occupied and free slots, peak vector capacity, process private bytes and Windows handle count through create/delete cycles. Preserve [opaque handle identity](https://www.rfc-editor.org/rfc/rfc1813.html#section-2.6) across slot reuse. |
+| [MOUNT records](TECHNICAL_DEBT.md#startup-exports-and-removal) have no expiry. An oversized DUMP returns RPC SYSTEM_ERR. | [DUMP §5.2.2](https://www.rfc-editor.org/rfc/rfc1813.html#section-5.2.2) describes removal via UMNT or UMNTALL and anticipates stale records. Measure retained pairs and encoded sizes over both transports. Treat automatic expiry as a compatibility decision. |
+| [Directory replacement](TECHNICAL_DEBT.md#nfsv3-file-types-and-directory-operations) can return NOTSUPP on SMB. | [RENAME §3.3.14](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.14) requires client-visible atomicity. Test empty and nonempty destinations on each target server. Preserve both directories on unsupported systems and avoid delete-then-rename. |
+
+## Already covered in the repository
+
+These entries point to existing tests and recorded results. They do not
+certify a particular release build.
+
+- [Directory pagination](TECHNICAL_DEBT.md#directory-pagination) covers
+  concurrent readers, checkpoint pressure, cookie replay and CP932 boundaries.
+- [Creation and directory operations](TECHNICAL_DEBT.md#nfsv3-file-types-and-directory-operations)
+  cover handle-based rollback when permitted and parent metadata on errors.
+- [WRITE and UNC regressions](TECHNICAL_DEBT.md#covered-since-the-write-mutation-experiment)
+  cover overlapping writes, lost replies, process restart and long UNC paths.
+  The restart test keeps the host and storage powered.
+- [ACCESS](TECHNICAL_DEBT.md#reusing-the-identity-open) reuses validated
+  opens. [Remote file-table probes](TECHNICAL_DEBT.md#rpc-concurrency-and-handle-lifetime)
+  run asynchronously with regression tests for late results.

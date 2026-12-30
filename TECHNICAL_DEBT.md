@@ -1,5 +1,7 @@
 # Technical debt
 
+See the [roadmap](ROADMAP.md) for priorities, proposed checks and known limits.
+
 ## Remaining work
 
 1. **Creation on restricted shares.** Verify CREATE and MKDIR on an SMB

@@ -62,6 +62,10 @@ if "%1"=="file_table_test" (
     if errorlevel 1 goto failed
 )
 if not "%1"=="nfs_storage_test" goto passed
+if defined WINNFSD_TEST_UNC_ROOT (
+    call :execute %1 --creation-share
+    if errorlevel 1 goto failed
+)
 
 rem Relink the same storage test with Japanese ANSI encoding for this process only.
 echo [RUN] %1 --cp932
