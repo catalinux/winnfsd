@@ -2,7 +2,8 @@
 #include <string>
 
 bool ValidNfsComponent(const std::string &name, unsigned codePage);
-size_t PathSeparator(const std::string &path, bool first = false);
+// Start at a character boundary. The returned offset is relative to the whole path.
+size_t PathSeparator(const std::string &path, bool first = false, size_t start = 0);
 bool EndsInPathSeparator(const std::string &path);
 void NormalizeMountSeparators(std::string &path);
 bool FormatLinkTarget(const char *link, std::wstring target, std::string &result);

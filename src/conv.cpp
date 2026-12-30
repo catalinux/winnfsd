@@ -20,11 +20,11 @@ bool ValidNfsComponent(const std::string &name, unsigned codePage)
     return true;
 }
 
-size_t PathSeparator(const std::string &path, bool first)
+size_t PathSeparator(const std::string &path, bool first, size_t start)
 {
     const UINT cp = GetACP();
     size_t result = std::string::npos;
-    for (size_t i = 0; i < path.size(); ++i) {
+    for (size_t i = start; i < path.size(); ++i) {
         const unsigned char c = path[i];
         if (c >= 0x80 && IsDBCSLeadByteEx(cp, c)) ++i;
         else if (c == '\\') {

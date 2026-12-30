@@ -1,4 +1,5 @@
 #include "../src/FileTable.h"
+#include "../src/FileTree.h"
 #include "../src/conv.h"
 #include <atomic>
 #include <chrono>
@@ -213,11 +214,45 @@ static int checkRemoteSweep()
 }
 #endif
 
+// Synthetic paths exercise deep and UNC trees without depending on MAX_PATH
+// or a network share. Remove both roots before the file table uses the shared tree.
+static bool checkDeepTree()
+{
+    CFileTree files;
+    const std::string drive = "C:\\", share = "\\\\server\\share";
+    auto *base = files.AddItem(drive.c_str());
+    const auto original = drive + "folder";
+    std::string path = original;
+    auto *folder = files.AddItem(path.c_str());
+    auto *leaf = folder;
+    for (unsigned i = 0; i < 128; ++i) {
+        path += "\\long-component-" + std::to_string(i);
+        leaf = files.AddItem(path.c_str());
+    }
+    std::string result;
+    files.GetNodeFullPath(leaf, result);
+    if (result != path || files.FindFileItemForPath(path.c_str()) != leaf ||
+        files.FindFileItemForPath((path + "-missing").c_str())) return false;
+
+    auto *remote = files.AddItem(share.c_str());
+    const auto moved = share + "\\renamed";
+    files.RenameItem(folder, moved.c_str());
+    const auto expected = moved + path.substr(original.size());
+    files.GetNodeFullPath(leaf, result);
+    if (result != expected || files.FindFileItemForPath(expected.c_str()) != leaf ||
+        files.FindFileItemForPath(path.c_str())) return false;
+    files.RemoveItem(remote);
+    files.RemoveItem(base);
+    puts("PASS deep tree: drive root, UNC move, lookup and reconstruction");
+    return true;
+}
+
 int main(int argc, char **argv) {
 #ifdef WINNFSD_TABLE_TEST
     if (argc == 4 && !strcmp(argv[1], "--shutdown-sweep")) return shutdownChild(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--remote-sweep")) return checkRemoteSweep();
 #endif
+    if (!checkDeepTree()) return 78;
     if (_conv_from_utf8(NULL) || _conv_to_932(NULL) || _utf8_to_932("\xff")) return 1;
     wchar_t *empty = _conv_from_utf8("");
     if (!empty || *empty) return 2;

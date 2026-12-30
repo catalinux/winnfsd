@@ -1,4 +1,5 @@
 #include "FileTree.h"
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <io.h>
@@ -123,48 +124,62 @@ static bool SelectRoot(const std::string &path)
 	return false;
 }
 
+// Walk the selected root's children without copying every remaining suffix.
+static FileNode* FindBelowRoot(const std::string &path)
+{
+	auto *node = topNode.node;
+	std::string name;
+	size_t start = ChildOffset(topNode->path);
+	for (;;) {
+		auto parent = childrenByName.find(node);
+		if (parent == childrenByName.end()) return nullptr;
+		const size_t separator = PathSeparator(path, true, start);
+		name.assign(path, start, separator == std::string::npos ? separator : separator - start);
+		auto child = parent->second.find(name);
+		if (child == parent->second.end()) return nullptr;
+		node = child->second;
+		if (separator == std::string::npos) return node;
+		start = separator + 1;
+	}
+}
+
 tree_node_<FILE_ITEM>* CFileTree::findNodeFromRootWithPath(const char *path)
 {
 	if (!path) return NULL;
 	const std::string requested(path);
 	if (!SelectRoot(requested)) return NULL;
 	if (requested == topNode->path) return topNode.node;
-	return findNodeWithPathFromNode(requested.c_str() + ChildOffset(topNode->path), topNode.node);
-}
-
-tree_node_<FILE_ITEM>* CFileTree::findNodeWithPathFromNode(const char *path, tree_node_<FILE_ITEM>* node)
-{
-	auto parent = childrenByName.find(node);
-	if (parent == childrenByName.end()) return NULL;
-	const std::string relative(path);
-	const size_t separator = PathSeparator(relative, true);
-	auto child = parent->second.find(relative.substr(0, separator));
-	if (child == parent->second.end()) return NULL;
-	if (separator == std::string::npos) return child->second;
-	return findNodeWithPathFromNode(path + separator + 1, child->second);
+	return FindBelowRoot(requested);
 }
 
 tree_node_<FILE_ITEM>* CFileTree::findParentNodeFromRootForPath(const char *path) {
 	if (!path) return NULL;
-	const std::string requested(path);
+	std::string requested(path);
 	if (!SelectRoot(requested) || requested == topNode->path) return NULL;
-	const std::string currentPath = requested.substr(ChildOffset(topNode->path));
-	const size_t separator = PathSeparator(currentPath);
-	if (separator == std::string::npos) {
-		return topNode.node;
-	} else {
-		return findNodeWithPathFromNode(currentPath.substr(0, separator).c_str(), topNode.node);
-	}
+	const size_t separator = PathSeparator(requested, false, ChildOffset(topNode->path));
+	if (separator == std::string::npos) return topNode.node;
+	requested.resize(separator);
+	return FindBelowRoot(requested);
 }
 
 void CFileTree::GetNodeFullPath(tree_node_<FILE_ITEM>* node, std::string &path)
 {
-	path.append(node->data.path);
-	tree_node_<FILE_ITEM>* parentNode = node->parent;
-	while (parentNode != NULL)
-	{
-		if (!parentNode->data.path.empty() && !EndsInPathSeparator(parentNode->data.path)) path.insert(0, "\\");
-		path.insert(0, parentNode->data.path);
-		parentNode = parentNode->parent;
+	if (!node->parent) {
+		path = node->data.path;
+		return;
+	}
+	// Size once, then fill backwards so each component is copied only once.
+	auto needsSeparator = [node](FileNode *part) {
+		return part != node && !part->data.path.empty() && !EndsInPathSeparator(part->data.path);
+	};
+	size_t pos = 0;
+	for (auto *part = node; part; part = part->parent)
+		pos += part->data.path.size() + needsSeparator(part);
+	path.resize(pos);
+	for (auto *part = node; part; part = part->parent) {
+		const auto &name = part->data.path;
+		if (needsSeparator(part)) path[--pos] = '\\';
+		pos -= name.size();
+		if (!name.empty()) std::memcpy(&path[pos], name.data(), name.size());
 	}
 }

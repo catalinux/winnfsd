@@ -17,7 +17,6 @@ class CFileTree
 		
 	protected:
 		tree_node_<FILE_ITEM>* findNodeFromRootWithPath(const char *path);
-		tree_node_<FILE_ITEM>* findNodeWithPathFromNode(const char *path, tree_node_<FILE_ITEM>* node);
 		tree_node_<FILE_ITEM>* findParentNodeFromRootForPath(const char *path);
 };
 

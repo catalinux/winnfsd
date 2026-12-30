@@ -2320,6 +2320,20 @@ static void checkCp932()
     request(12, entry(renamed), 0);
     request(3, entry(renamed), 2);
     puts("PASS CP932 CREATE/LOOKUP/WRITE/RENAME/REMOVE and real separator rejection");
+
+    // Both the parent and child contain a DBCS trail byte equal to '\\'.
+    const auto parent = directory;
+    CHECK(CreateDirectoryA((root + "\\" + renamed).c_str(), nullptr));
+    directory = lookup(renamed);
+    create(name, 2, 0);
+    const auto nested = lookup(name);
+    CHECK(lookup(name) == nested);
+    writeData(nested, 2, 0);
+    CHECK(contents(root + "\\" + renamed + "\\" + name) == "DATA");
+    request(12, entry(name), 0);
+    directory = parent;
+    request(13, entry(renamed), 0);
+    puts("PASS CP932 nested lookup and handle path reconstruction");
 }
 
 static void afterRestart()
