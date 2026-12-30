@@ -23,12 +23,12 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM01 | Restricted CREATE and MKDIR | Independent | Partial. Native storage passed locally and both retry paths passed over loopback SMB with injected denial. [Real ACL run](tests/integration/README.md#what-runs) requires a restricted share and separate cleanup identity. |
 | RM02 | Win32 release binary and large offsets | Independent | Implemented. Win32 native sparse and CP932 passed. Stamped Win32 smoke passed at offset 33000. Existing wildcard listeners blocked standard ports and the guard rejected them. Clean-host release run pending. |
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
-| RM04 | Linux candidate validation | Candidate after code changes | Pending |
+| RM04 | Linux candidate validation | Candidate after code changes | Done. Candidate b508613 passed Linux NFSv3 and all four Connectathon groups. See [candidate validation](#candidate-validation) for skips and warnings. |
 | RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Blocked on a separate writable SMB host. [A/B procedure](tests/benchmarks/README.md#separate-smb-host-comparison) verified with one loopback pair built from b508613. Both saw grant 0x0b and 128 conflicts. With concurrent tests the unlocked GETATTR p95 rose from 2.09 to 5.81 ms. Keep this noisy check separate from RM07. No remote speedup claimed. |
 | RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
-| RM09 | Directory scan profiling | RM04 for mounted results | Direct checks passed. Exact READDIRPLUS budget 56 bytes accepted, 55 rejected. See RM09 results below and RM04 for mounted validation. |
+| RM09 | Directory scan profiling | RM04 for mounted results | Done. READDIRPLUS budget 56 bytes accepted, 55 rejected. Direct profiles below. Mounted readers passed both procedures with nine JUKEBOX replies each. |
 | RM10 | Synchronous write profiling | SMB fixture | Done for loopback SMB. 768 writes per run, full byte readback and matching verifiers. Native short write and failed flush tests passed. See RM10 results below. |
 | RM11 | File table retention | Independent | Done. At 512 through 2,048 host deletions the table held 255 occupied and 70 free slots, capacity 474, private bytes 1,056,768 and 78–79 OS handles. Generation checks passed. |
 | RM12 | MOUNT record sizes | Independent | Done. DUMP payloads for 8 and 32 retained paths were 356 and 1,412 bytes on TCP and UDP, v1 and v3. UMNTALL emptied each list. No expiry added. |
@@ -119,6 +119,33 @@ They can proceed independently of the SMB test.
 | Linux client | [Vagrant](tests/integration/README.md#github-actions) runs locally. The scheduled [UNC job](.github/workflows/integration-dedicated.yml) uses Windows SMB. | Record a Vagrant run for the candidate SHA with guest kernel, Connectathon results, skipped cases and the nine-reader READDIR and READDIRPLUS results. |
 | Conditional tests | [Storage tests](tests/nfs_storage_test.cpp) can skip sparse writes across 4 GiB or CP932 filesystem calls. [The runner](tests/run_tests.cmd) counts passing suites. | Record pass, skip with reason, or failure per case. Surface the results in the [Actions job summary](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#adding-a-job-summary). Verify both a supported run and a simulated skip. |
 | Remote performance | The [UNC comparison](TECHNICAL_DEBT.md#rpc-concurrency-and-handle-lifetime) used loopback SMB with an injected delay. [ACCESS measurements](TECHNICAL_DEBT.md#access-cost) used local NTFS. | Reproduce the [measurement plan](#measurement-plan) on a separate SMB host before making remote performance claims. |
+
+### Candidate validation
+
+The [integration runner](tests/integration/README.md#what-runs) tested
+`b5086138faf756e6ae018311b357bd39e9eb2b29` from a clean working tree.
+Subsequent RM06 and RM04 commits only document the procedure and results.
+
+* **Linux.** Vagrant with bento/ubuntu-22.04 202309.08.0 and Linux
+  5.15.0-83-generic mounted a local Windows export over NFSv3 TCP via
+  SSH forwarding, hard, nolock, nosharecache, rsize and wsize 32,768.
+  RENAME, links, name lengths, concurrent mounts, Git and Composer passed.
+  Packagist warned that the guest's Composer version was outdated.
+  The runner destroyed the VM and its drives.
+* **Mounted listings.** Nine readers each returned all 33,000 names once
+  per procedure. Including restart mounts, the server logged 1,470 READDIR
+  and 9,383 READDIRPLUS calls on the large directory. Each procedure had
+  nine JUKEBOX replies. These counts include retries.
+* **Connectathon dc52579.** Groups b, g, s and l passed. CIFS mode skipped
+  the open/rename case and F_FREESP was unavailable. Locking test 13.1
+  warned twice that mmap succeeded where EAGAIN was expected. With nolock
+  the locking group covers client-local locks only.
+* **Windows.** Node, Python and loopback UNC passed, including both
+  FILE_SYNC process restart cases. All five UNC native suites and two
+  concurrent local runs of five suites passed. Five runner tests passed.
+  Win32 passed sparse WRITE and CP932. The stamped offset-33000 build passed
+  the wire smoke test across 4 GiB and exited cleanly. The standard-port
+  release check still needs a clean runner.
 
 ## C++ and performance investigations
 
