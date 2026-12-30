@@ -19,18 +19,32 @@ class IntegrationRunnerTests(unittest.TestCase):
         self.logs.mkdir()
         self.run_tests = Run(self.base, self.logs, 30000)
 
-    def test_native_skip_is_not_unc_success(self):
+    def test_unc_requires_share_results_and_reports_conditional_cases(self):
         scratch = self.base / "scratch"
         scratch.mkdir()
-        for output in ("UNC mount integration skipped", "PASS UNC sweep", "/unc-extended"):
+        local = ("PASS sparse WRITE across and above 4 GiB\nPASS CP932 CREATE/LOOKUP\n"
+                 "PASS creation retry: rollback permitted\nPASS creation retry: injected DELETE denial\n")
+        markers = ("/unc-extended", "PASS UNC sweep", "PASS UNC creation retry: rollback and injected denial")
+        for index, missing in enumerate((*markers, None)):
+            output = local + "\n".join(line for line in markers if line != missing)
+            summary = self.base / f"summary-{index}.md"
             with (
-                self.subTest(output=output),
+                self.subTest(missing=missing),
+                patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)),
                 patch("run_integration.tempfile.TemporaryDirectory", return_value=contextlib.nullcontext(str(scratch))),
+                patch.object(self.run_tests, "check_ports"),
                 patch.object(self.run_tests, "command", return_value=output) as cmd,
             ):
-                with self.assertRaisesRegex(RuntimeError, "UNC checks did not run"):
+                if missing:
+                    with self.assertRaisesRegex(RuntimeError, "UNC checks did not run"):
+                        self.run_tests.unc(r"\\server\share")
+                    self.assertEqual(cmd.call_count, 1)
+                else:
                     self.run_tests.unc(r"\\server\share")
-                self.assertEqual(cmd.call_count, 1)
+                    self.assertEqual(cmd.call_args.args[0], "node-unc")
+                text = summary.read_text(encoding="utf-8")
+                self.assertIn("Sparse WRITE >4 GiB | PASS", text)
+                self.assertIn("CP932 filesystem | PASS", text)
 
     def test_native_summary_distinguishes_skips_and_missing_checks(self):
         summary = self.base / "summary.md"

@@ -147,6 +147,14 @@ Subsequent RM06 and RM04 commits only document the procedure and results.
   the wire smoke test across 4 GiB and exited cleanly. The standard-port
   release check still needs a clean runner.
 
+**RM01 and RM05 review.** The native runner now selects ordinary and
+restricted creation fixtures independently. An invalid restricted path
+no longer redirects the ordinary run. The integration runner requires a
+separate UNC creation result and writes the conditional test summary even
+when a required UNC result is missing. Regression tests reproduced both
+issues before the fixes. Node, Python, loopback UNC, concurrent native
+runs and Win32 storage passed after review. The real ACL check remains open.
+
 ## C++ and performance investigations
 
 ### Local baseline at c5c8bc6

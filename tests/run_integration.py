@@ -190,8 +190,10 @@ class Run:
                 report((self.logs / "native-unc.log").read_text(errors="replace"),
                        "UNC", os.getenv("GITHUB_STEP_SUMMARY"))
                 raise
-            if ("/unc-extended" not in output or "UNC mount integration skipped" in output
-                    or "PASS UNC sweep" not in output or not report(output, "UNC", os.getenv("GITHUB_STEP_SUMMARY"))):
+            complete = report(output, "UNC", os.getenv("GITHUB_STEP_SUMMARY"))
+            if (not complete or "/unc-extended" not in output or "UNC mount integration skipped" in output
+                    or "PASS UNC sweep" not in output
+                    or "PASS UNC creation retry: rollback and injected denial" not in output.splitlines()):
                 raise RuntimeError("Native UNC checks did not run")
             self.check_ports()
             self.command("node-unc", ["node", "tests/rpc_tcp_node_test.js"], env=env)
