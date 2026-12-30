@@ -23,13 +23,13 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM01 | Restricted CREATE and MKDIR | Independent | Done. The [real ACL run](tests/integration/README.md#what-runs) and ordinary rollback passed on Samba 4.19.5 at 4f49e4e. See the [creation results](#creation-results) for the Samba 4.15 limitation. |
 | RM02 | Win32 release binary and large offsets | Independent | Done. [Actions run 38](https://github.com/catalinux/winnfsd/actions/runs/52820646487/job/163506268347) verified the stamped ae4c7ab Win32 binary on standard ports. Native sparse and CP932 tests passed. MOUNT, LOOKUP, WRITE, READ, the 4 GiB sentinel, GETATTR and COMMIT passed before upload of artifact 18269262422. |
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
-| RM04 | Linux candidate validation | Candidate after code changes | Done. Candidate b508613 passed Linux NFSv3 and all four Connectathon groups. See [candidate validation](#candidate-validation) for skips and warnings. |
-| RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
+| RM04 | Linux candidate validation | Candidate after code changes | Done. Candidate 1372b40 passed Linux NFSv3 and all four Connectathon groups. See [candidate validation](#candidate-validation) for skips and warnings. |
+| RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Six integration runner tests passed, including simulated skips, conflicting and missing results. |
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Done on a separate Samba VM at 1372b40. [Five profile pairs and five controls](#separate-smb-host-results) showed shorter lock hold and mixed p95 changes. Physical LAN performance remains unmeasured. |
 | RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
-| RM09 | Directory scan profiling | RM04 for mounted results | Done. READDIRPLUS budget 56 bytes accepted, 55 rejected. Direct profiles below. Mounted readers passed both procedures with nine JUKEBOX replies each. |
-| RM10 | Synchronous write profiling | SMB fixture | Done for loopback SMB. 768 writes per run, full byte readback and matching verifiers. Native short write and failed flush tests passed. See RM10 results below. |
+| RM09 | Directory scan profiling | RM04 for mounted results | Done. READDIRPLUS budget 56 bytes accepted, 55 rejected. Direct profiles on loopback and [Samba](#separate-smb-host-results). Mounted readers passed both procedures with nine JUKEBOX replies each. |
+| RM10 | Synchronous write profiling | SMB fixture | Done on loopback and [Samba](#separate-smb-host-results). 768 writes per run, full byte readback and matching verifiers. Native short write and failed flush tests passed. |
 | RM11 | File table retention | Independent | Done. At 512 through 2,048 host deletions the table held 255 occupied and 70 free slots, capacity 474, private bytes 1,056,768 and 78–79 OS handles. Generation checks passed. |
 | RM12 | MOUNT record sizes | Independent | Done. DUMP payloads for 8 and 32 retained paths were 356 and 1,412 bytes on TCP and UDP, v1 and v3. UMNTALL emptied each list. No expiry added. |
 | RM13 | SMB directory replacement | SMB fixture | Done on Windows loopback (Win32) and the [Samba 4.19.5 VM](#separate-smb-host-results) (x64 at 1372b40). TCP and UDP returned NOTSUPP for empty and occupied destinations, preserving both trees and directory identities. |
@@ -93,7 +93,7 @@ the same baselines and harness. READDIR first pass fell from 33.52 to
 pairs improved. The page, handle and path resolution counts were unchanged
 from the table above.
 
-## Next up
+## Acceptance checks
 
 ### 1. Verify creation on restricted SMB shares (P1)
 
@@ -191,8 +191,7 @@ now links this fork's build and test matrix.
 
 ## Follow-up validation
 
-These are proposed improvements to the evidence available for a release.
-They can proceed independently of the SMB test.
+The table lists the original release checks. Results follow below.
 
 | Area | Current coverage | Completion criterion |
 | --- | --- | --- |
@@ -267,9 +266,37 @@ the fixture VM and its drives, including the restricted RM01 entries.
 
 ### Candidate validation
 
+**After RD01 and RD02.** The server and test sources at
+`1372b40fc250d76b805b8fd281daf74b26f9a1f0` passed Vagrant, Node, Python
+and Windows loopback UNC in series. After an earlier guest boot timeout,
+the temporary Vagrantfile allowed 720 seconds for boot and the launcher
+allowed 1,200 seconds for `up`. The guest script, assertions and repository
+timeouts were unchanged. The runner destroyed the VM after each attempt.
+
+* **Linux NFSv3.** bento/ubuntu-22.04 202309.08.0, Linux 5.15.0-83-generic,
+  local Windows export, TCP via SSH forwarding, hard, nolock, nosharecache,
+  rsize and wsize 32,768. Nine readers each saw all 33,000 names once per
+  procedure. Including restart mounts and retries, the large directory
+  logged 1,470 READDIR and 9,381 READDIRPLUS calls, nine JUKEBOX replies
+  per procedure. RENAME, links, name lengths and concurrent mounts passed.
+* **Connectathon dc52579.** Groups b, g, s and l passed. CIFS mode skipped
+  open/rename and F_FREESP was unavailable. Locking case 13.1 warned twice
+  about mmap succeeding. With nolock these locks are client-local. Git and
+  Composer passed. Packagist warned that the guest Composer was outdated.
+* **Windows.** Node, Python and six integration runner tests passed. Two
+  concurrent native builds each passed all five suites. Loopback UNC passed
+  all five native suites, including the new first-page check, CP932 and
+  sparse writes. Wire tests passed both FILE_SYNC restarts. Earlier attempts
+  included RPC timeouts under load and one temporary directory cleanup
+  failure. Neither recurred in the final run. The separate Win32 build
+  with port offset 33,000 passed the smoke test across 4 GiB. RM02 records
+  the last standard-port Actions run, on the older revision.
+
+#### Earlier candidate
+
 The [integration runner](tests/integration/README.md#what-runs) tested
 `b5086138faf756e6ae018311b357bd39e9eb2b29` from a clean working tree.
-Subsequent RM06 and RM04 commits only document the procedure and results.
+The immediately following RM06 and RM04 commits documented that run.
 
 * **Linux.** Vagrant with bento/ubuntu-22.04 202309.08.0 and Linux
   5.15.0-83-generic mounted a local Windows export over NFSv3 TCP via
