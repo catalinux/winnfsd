@@ -861,6 +861,49 @@ static void checkRegularFileType()
 static thread_local DWORD openError;
 DWORD NfsTestOpenError(const char *) { return openError; }
 
+static thread_local std::function<void()> conflictReopened;
+void NfsTestConflictReopened()
+{
+    if (conflictReopened) conflictReopened();
+}
+
+static void checkLookupConflict()
+{
+    const auto path = root + "\\conflict";
+    auto replace = [&](const char *bytes) {
+        save(path + ".tmp", bytes, strlen(bytes));
+        CHECK(MoveFileExA((path + ".tmp").c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING));
+    };
+    replace("old");
+    const auto original = lookup("conflict");
+    replace("first");
+    NfsFile paused(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+    NfsFile resume(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+    CHECK(paused && resume);
+    Bytes result;
+    std::thread pending([&] {
+        conflictReopened = [&] {
+            SetEvent(paused.get());
+            CHECK(WaitForSingleObject(resume.get(), 5000) == WAIT_OBJECT_0);
+        };
+        result = lookup("conflict");
+    });
+    CHECK(WaitForSingleObject(paused.get(), 5000) == WAIT_OBJECT_0);
+    request(1, directory, 0);
+    // The pending request still has the first replacement open. Move
+    // it aside rather than requiring POSIX replacement of an open file.
+    CHECK(MoveFileA(path.c_str(), (path + ".away").c_str()));
+    replace("winner");
+    const auto winner = lookup("conflict");
+    SetEvent(resume.get());
+    pending.join();
+    CHECK(result == winner && winner != original && get64(request(1, winner, 0), 24) == 6);
+    request(1, original, 70);
+    request(12, entry("conflict"), 0);
+    CHECK(DeleteFileA((path + ".away").c_str()));
+    puts("PASS LOOKUP: independent GETATTR and newer publication during conflict reopen");
+}
+
 static void checkOpenFailures()
 {
     const auto path = root + "\\open-fault";
@@ -2441,6 +2484,7 @@ int main(int argc, char **argv)
     checkCreationRetry(false, false);
     checkCreationRetry(true, false);
     checkOpenFailures();
+    checkLookupConflict();
     checkCreatedIdentity();
     checkMkdir();
     checkMkdirRollback();

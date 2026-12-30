@@ -1,6 +1,9 @@
 #pragma comment(lib, "Shlwapi.lib")
 #include "NFSProg.h"
 #include "FileTable.h"
+#ifdef WINNFSD_PROFILE
+#include "../tests/benchmarks/profile.h"
+#endif
 #include "conv.h"
 static_assert(sizeof(FILE_ITEM::handle) == NFS3_FHSIZE, "File table and NFS handle sizes must match");
 #include <string.h>
@@ -562,8 +565,17 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
     std::string dirName, fullPath;
     diropargs3 request;
     NfsMetadata directory;
+#ifdef WINNFSD_PROFILE
+    profile::Timer timer;
+#endif
     nfsstat3 stat = ReadParent(dirName, fullPath, request, directory);
+#ifdef WINNFSD_PROFILE
+    profile::sample.parent += timer.lap();
+#endif
     if (stat == NFS3_OK && !ResolveFileName(fullPath)) stat = NFS3ERR_NOENT;
+#ifdef WINNFSD_PROFILE
+    profile::sample.name += timer.lap();
+#endif
     const char *path = fullPath.c_str();
     if (stat == NFS3_OK) {
 #ifdef WINNFSD_RACE_TEST
@@ -584,7 +596,13 @@ nfsstat3 CNFS3Prog::ProcedureLOOKUP(void)
         stat = NFS3ERR_ACCES;
 
     // Both LOOKUP replies carry post-op attributes of the original directory.
+#ifdef WINNFSD_PROFILE
+    profile::sample.child += timer.lap();
+#endif
     if (stat != NFS3ERR_STALE && directory) RefreshAttributes(directory, dir_attributes);
+#ifdef WINNFSD_PROFILE
+    profile::sample.refresh += timer.lap();
+#endif
 
     Write(&stat);
 
@@ -648,6 +666,9 @@ static uint32 GrantedAccess(const NfsMetadata &entry, const std::string &path,
         if (status != NFS3_OK) return false;
         // ReOpenFile can reject directory handles. Keep the original open
         // and compare file IDs so a replacement cannot supply the grant.
+#ifdef WINNFSD_PROFILE
+        ++profile::sample.fallback;
+#endif
         HANDLE raw = CreateFileA(path.c_str(), access | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);

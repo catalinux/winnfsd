@@ -26,7 +26,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM04 | Linux candidate validation | Candidate after code changes | Pending |
 | RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
-| RM07 | LOOKUP and ACCESS timing | Independent | Pending |
+| RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
 | RM09 | Directory scan profiling | RM04 for mounted results | Pending |
 | RM10 | Synchronous write profiling | SMB fixture | Pending |
@@ -176,22 +176,36 @@ These measurements describe one revision and cannot establish a speedup.
 
 ### P2. Identify slow LOOKUP and ACCESS paths
 
-- [ ] In [ProcedureLOOKUP](src/NFS3Prog.cpp), time parent resolution,
+- [x] In [ProcedureLOOKUP](src/NFS3Prog.cpp), time parent resolution,
   name resolution, child open and final parent attribute refresh separately.
   Split existing names, insertions and host-side replacement. In
   [FindOrAdd](src/FileTable.cpp), the first open precedes the table lock,
   but an identity conflict can trigger another open under the lock.
   Measure conflict frequency and unrelated GETATTR latency with one and
   multiple clients before changing synchronization.
-- [ ] If the locked reopen dominates, prototype unlocking for I/O and
+- [x] If the locked reopen dominates, prototype unlocking for I/O and
   rechecking path, generation and identity before publishing. Retain the
   [race tests](tests/nfs_setattr_race_test.cpp) and add a paused conflicting
   reopen with an independent reader. Follow [C++ Core Guidelines CP.43](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#Rconc-short).
-- [ ] For [ACCESS §3.3.4](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.4),
+- [x] For [ACCESS §3.3.4](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.4),
   record the `PlanAccess` mask and count combined and fallback opens in
   `OpenIdentity` and `GrantedAccess`. Compare identical requested and granted masks. Keep
   attribute hints advisory and revalidate object identity. Never cache a
   grant across sharing, attribute or object changes.
+
+**RM07 evidence.** Five alternating pairs of the [metadata profile](tests/benchmarks/README.md#diagnostic-profiles)
+compared the locked and unlocked conflict reopen on loopback SMB with
+MSVC x64 /O2. Each pair forced 128 replacements alongside GETATTR.
+Median mean hold time was 850.85 µs (760.85–943.68) before and 4.27 µs
+(3.94–6.15) after. GETATTR p95 improved in all five pairs, with medians
+of 2.57 and 1.18 ms. LOOKUP p95 varied and regressed in one pair.
+Existing names and pure insertions had zero conflicts. The storage test
+paused a reopen and verified a competing publication survived.
+
+On the workspace fixture, 128 directory ACCESS calls each needed six
+fallback opens after Windows error 5. A shared file needed three after
+error 32. The full file grant required no fallback. These are diagnostic
+in-process runs on this host. A remote workload may have a different mix.
 
 ### P2. Test the lifetime of an outstanding UNC probe
 

@@ -36,3 +36,35 @@ rights, expect `none=00`, `read=01`, `file=3d`, `directory=1f` and
 `shared=21` on the current server. The old implementation echoes `3d`
 even for `shared`. Other permissions can exercise a different fallback.
 Keep this output separate from the four-line default benchmark logs.
+
+## Diagnostic profiles
+
+Run in an x64 Visual Studio developer prompt from the repository root.
+
+~~~bat
+tests\benchmarks\build.cmd profile
+cd build\benchmarks
+perf-profile.exe metadata
+~~~
+
+By default the fixture uses the current directory. For SMB, set
+`WINNFSD_TEST_UNC_ROOT` to a standard UNC path for a disposable writable
+test area. The program creates its own subdirectory. A failed check
+leaves the fixture for inspection. Run the same command with the same
+permissions on both revisions. Record the negotiated SMB dialect and
+network round trip time separately.
+
+The metadata profile reports direct request latency including the test
+stream and reply checks. Stage means cover only the named portions of
+LOOKUP. Lock wait, hold and conflict reopen are subdivisions of the child
+stage. Each condition uses 128 requests. With one client GETATTR runs
+before LOOKUP. With two, a second thread repeatedly reads an independent
+file until the LOOKUP batch ends. The replacement workload forces an
+identity conflict on every request. It does not estimate how frequently
+production clients replace files.
+
+ACCESS counts the initial combined identity opens and additional attempts
+separately. The plan and initial Windows error describe the last observed
+plan and most recent failed combined open in the batch. Compare identical
+grants. A sharing violation (32) and an access denial (5) exercise different
+paths. All timers and counters in server code require WINNFSD_PROFILE.

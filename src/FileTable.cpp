@@ -3,6 +3,9 @@
 #include "conv.h"
 #include <algorithm>
 #include <chrono>
+#ifdef WINNFSD_PROFILE
+#include "../tests/benchmarks/profile.h"
+#endif
 #include <string.h>
 #include <io.h>
 #include <stdio.h>
@@ -71,16 +74,30 @@ static NfsFile OpenIdentity(const char *path, FileIdentity &item, BY_HANDLE_FILE
     const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (read ? 0 : FILE_FLAG_BACKUP_SEMANTICS);
     const DWORD access = read ? GENERIC_READ : FILE_READ_ATTRIBUTES | (link ? FILE_READ_DATA : 0);
     const DWORD extra = probe ? probe->attempted : 0;
+#ifdef WINNFSD_PROFILE
+    ++profile::sample.opens;
+    if (probe) {
+        ++profile::sample.combined;
+        profile::sample.mask = extra;
+    }
+#endif
     HANDLE handle = CreateFileA(path, access | extra, share, NULL, OPEN_EXISTING, flags, NULL);
     if (probe) probe->opened = extra;
     if (handle == INVALID_HANDLE_VALUE && extra) {
         const DWORD error = GetLastError();
+#ifdef WINNFSD_PROFILE
+        profile::sample.error = error;
+        ++profile::sample.fallback;
+#endif
         // A shared reader often allows read/execute but not write/delete.
         // Use that smaller open for identity too, if it succeeds.
         if (error == ERROR_SHARING_VIOLATION && (extra & GENERIC_READ) &&
             (extra & (GENERIC_WRITE | DELETE))) {
             probe->opened = extra & (GENERIC_READ | FILE_EXECUTE);
             handle = CreateFileA(path, access | probe->opened, share, NULL, OPEN_EXISTING, flags, NULL);
+#ifdef WINNFSD_PROFILE
+            if (handle == INVALID_HANDLE_VALUE) ++profile::sample.fallback;
+#endif
         }
         if (handle == INVALID_HANDLE_VALUE) {
             // Retry unexpected errors on the validated object. A denied
@@ -328,11 +345,50 @@ unsigned char *CFileTable::FindOrAdd(const char *path, FileIdentityCheck *check,
         return entry && (!opened || IsEntryAllowed(entry.file.get(), path, entry.info.dwFileAttributes, entry.error));
     };
     if (!open()) return NULL;
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+#ifdef WINNFSD_PROFILE
+    profile::Timer timer;
+#endif
+    std::unique_lock<std::recursive_mutex> lock(m_mutex);
+#ifdef WINNFSD_PROFILE
+    profile::sample.wait += timer.lap();
+    profile::Hold hold;
+#endif
     auto *node = g_FileTree.FindFileItemForPath(path);
     // A faster lookup may have published a replacement while we were opening.
-    // Only the conflicting case needs to resolve the name again under the lock.
-    if (node && !SameFileIdentity(node->data.identity, identity) && !open()) return NULL;
+    // Reopen outside the lock only for standalone metadata lookups. Mount
+    // and parent creation may be holding the recursive lock and tree nodes.
+    if (node && !SameFileIdentity(node->data.identity, identity)) {
+#ifdef WINNFSD_PROFILE
+        ++profile::sample.conflicts;
+#endif
+        if (opened && added) {
+            unsigned char previous[kHandleSize];
+            memcpy(previous, node->data.handle, sizeof(previous));
+            node = nullptr;
+#ifdef WINNFSD_PROFILE
+            profile::sample.hold += hold.timer.lap();
+            profile::Timer reopen;
+#endif
+            lock.unlock();
+            if (!open()) return NULL;
+#ifdef WINNFSD_STORAGE_TEST
+            extern void NfsTestConflictReopened();
+            NfsTestConflictReopened();
+#endif
+#ifdef WINNFSD_PROFILE
+            profile::sample.reopen += reopen.lap();
+#endif
+            lock.lock();
+#ifdef WINNFSD_PROFILE
+            profile::sample.wait += reopen.lap();
+            hold.timer.lap();
+#endif
+            node = g_FileTree.FindFileItemForPath(path);
+            // A second publication won the race. Resolve once under the
+            // lock instead of retiring the winner using an older open.
+            if ((!node || memcmp(previous, node->data.handle, sizeof(previous))) && !open()) return NULL;
+        } else if (!open()) return NULL;
+    }
     if (check && !SameFileIdentity(check->expected, identity)) {
         check->changed = true;
         return NULL;
