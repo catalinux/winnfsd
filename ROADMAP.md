@@ -32,7 +32,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM10 | Synchronous write profiling | SMB fixture | Done for loopback SMB. 768 writes per run, full byte readback and matching verifiers. Native short write and failed flush tests passed. See RM10 results below. |
 | RM11 | File table retention | Independent | Done. At 512 through 2,048 host deletions the table held 255 occupied and 70 free slots, capacity 474, private bytes 1,056,768 and 78–79 OS handles. Generation checks passed. |
 | RM12 | MOUNT record sizes | Independent | Done. DUMP payloads for 8 and 32 retained paths were 356 and 1,412 bytes on TCP and UDP, v1 and v3. UMNTALL emptied each list. No expiry added. |
-| RM13 | SMB directory replacement | SMB fixture | Done for loopback SMB. Win32 TCP and UDP returned NOTSUPP for empty and occupied destinations, preserving both trees and identities. Other SMB servers unverified. |
+| RM13 | SMB directory replacement | SMB fixture | Done on Windows loopback (Win32) and the [Samba 4.19.5 VM](#separate-smb-host-results) (x64 at 1372b40). TCP and UDP returned NOTSUPP for empty and occupied destinations, preserving both trees and directory identities. |
 
 ## Directory optimizations after RM09
 

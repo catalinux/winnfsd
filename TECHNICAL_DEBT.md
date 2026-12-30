@@ -393,8 +393,9 @@ The [storage suite](tests/nfs_storage_test.cpp) checks mixed types and
 nonempty targets, both of which return `NFS3ERR_EXIST`. Successful
 replacement preserves the source and child handles and retires the old
 target handle. The [RPC suite](tests/rpc_tcp_node_test.js) verifies the
-result over TCP and UDP. The local SMB redirector tested here rejected
-this operation. In that case WinNFSd returns `NFS3ERR_NOTSUPP` and
+result over TCP and UDP. The Windows redirector rejected this operation
+both on loopback and against the [Samba VM](ROADMAP.md#separate-smb-host-results)
+for empty and occupied targets. In that case WinNFSd returns `NFS3ERR_NOTSUPP` and
 leaves both directories intact. It never removes the target first.
 
 `checkCreationAttributes` in the [storage suite](tests/nfs_storage_test.cpp)
