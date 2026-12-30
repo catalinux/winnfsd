@@ -428,6 +428,14 @@ static bool IsUncSweep(const std::string &path)
 }
 
 #ifdef WINNFSD_TABLE_TEST
+void NfsTestTableSizes(size_t &occupied, size_t &freeSlots, size_t &capacity)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_FileTable.m_mutex);
+    freeSlots = g_FileTable.m_freeSlots.size();
+    occupied = g_FileTable.m_items.size() - freeSlots;
+    capacity = g_FileTable.m_items.capacity();
+}
+
 bool NfsTestWaitForSweep()
 {
     std::lock_guard<std::mutex> lock(g_FileTable.m_sweepMutex);

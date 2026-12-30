@@ -97,6 +97,7 @@ class CFileTable
     std::future<RemoteSweep> m_remoteSweep;
 #ifdef WINNFSD_TABLE_TEST
     friend bool NfsTestWaitForSweep();
+    friend void NfsTestTableSizes(size_t &, size_t &, size_t &);
 #endif
     unsigned char *FindOrAdd(const char *path, FileIdentityCheck *check = nullptr,
                              NfsMetadata *opened = nullptr, bool *added = nullptr);

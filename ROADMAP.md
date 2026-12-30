@@ -30,7 +30,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
 | RM09 | Directory scan profiling | RM04 for mounted results | Pending |
 | RM10 | Synchronous write profiling | SMB fixture | Pending |
-| RM11 | File table retention | Independent | Pending |
+| RM11 | File table retention | Independent | Done. At 512 through 2,048 host deletions the table held 255 occupied and 70 free slots, capacity 474, private bytes 1,056,768 and 78–79 OS handles. Generation checks passed. |
 | RM12 | MOUNT record sizes | Independent | Pending |
 | RM13 | SMB directory replacement | SMB fixture | Pending |
 

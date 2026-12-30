@@ -10,12 +10,30 @@
 #include <system_error>
 #include <vector>
 #include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
 
 extern void RemovePathFromFileTable(char *path);
 
 #ifdef WINNFSD_TABLE_TEST
 bool NfsTestForceRemoteSweep;
 extern bool NfsTestWaitForSweep();
+extern void NfsTestTableSizes(size_t &, size_t &, size_t &);
+
+static bool sampleTable(unsigned deletions)
+{
+    size_t occupied, freeSlots, capacity;
+    NfsTestTableSizes(occupied, freeSlots, capacity);
+    PROCESS_MEMORY_COUNTERS_EX memory = {};
+    DWORD handles;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&memory),
+                              sizeof(memory)) || !GetProcessHandleCount(GetCurrentProcess(), &handles))
+        return false;
+    // The slot vector never shrinks, so capacity is also its high-water mark.
+    printf("Table after %u deletions: occupied=%zu free=%zu capacity=%zu private=%zu handles=%lu\n",
+           deletions, occupied, freeSlots, capacity, memory.PrivateUsage, handles);
+    return occupied && occupied + freeSlots <= capacity;
+}
 static ULONGLONG sweepClock;
 static unsigned probes, slowProbe;
 static HANDLE probeStarted, lookupDone;
@@ -335,6 +353,7 @@ int main(int argc, char **argv) {
     int churnError = 0;
     for (unsigned i = 0; i < 2048; ++i) {
 #ifdef WINNFSD_TABLE_TEST
+        if (i % 512 == 0 && !sampleTable(i)) { churnError = 48; break; }
         if (i == 320) {
             if (!overlapped || probes != 1) { churnError = 43; break; }
             sweepClock += 1000;
@@ -353,6 +372,7 @@ int main(int argc, char **argv) {
 #ifdef WINNFSD_TABLE_TEST
     SetEvent(probeStarted);
     lookupDuringProbe.join();
+    if (!churnError && !sampleTable(2048)) churnError = 48;
     CloseHandle(probeStarted);
     CloseHandle(lookupDone);
     if (!RemoveDirectoryA(concurrent.c_str())) return 47;
