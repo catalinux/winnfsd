@@ -39,8 +39,7 @@ jobs:
           package-manager-cache: false
 
       - name: Run Win32 native storage tests
-        shell: cmd
-        run: tests\run_tests.cmd --storage-win32
+        run: python -B tests/native_results.py --storage-win32
 
       - name: Exercise the stamped executable on loopback before upload
         run: node tests/rpc_tcp_node_test.js --release src/Release/WinNFSd.exe

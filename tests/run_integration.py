@@ -14,6 +14,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 import rpc_tcp_test
+from native_results import report
 
 TESTS = Path(__file__).resolve().parent
 LAB = TESTS / "integration"
@@ -182,10 +183,15 @@ class Run:
         with tempfile.TemporaryDirectory(prefix="unc-test-", dir=root) as export:
             print(f"  UNC export parent length: {len(export)}", flush=True)
             env = dict(self.env, WINNFSD_TEST_UNC_ROOT=export, CODEX_TEST_EXPORT_PATH=export)
-            output = self.command("native-unc", ["cmd.exe", "/d", "/c", r"tests\run_tests.cmd"],
-                                  env=env, timeout=600)
+            try:
+                output = self.command("native-unc", ["cmd.exe", "/d", "/c", r"tests\run_tests.cmd"],
+                                      env=env, timeout=600)
+            except (RuntimeError, sp.TimeoutExpired):
+                report((self.logs / "native-unc.log").read_text(errors="replace"),
+                       "UNC", os.getenv("GITHUB_STEP_SUMMARY"))
+                raise
             if ("/unc-extended" not in output or "UNC mount integration skipped" in output
-                    or "PASS UNC sweep" not in output):
+                    or "PASS UNC sweep" not in output or not report(output, "UNC", os.getenv("GITHUB_STEP_SUMMARY"))):
                 raise RuntimeError("Native UNC checks did not run")
             self.check_ports()
             self.command("node-unc", ["node", "tests/rpc_tcp_node_test.js"], env=env)

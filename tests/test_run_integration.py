@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from run_integration import Run
+from native_results import report
 
 
 class IntegrationRunnerTests(unittest.TestCase):
@@ -30,6 +31,20 @@ class IntegrationRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "UNC checks did not run"):
                     self.run_tests.unc(r"\\server\share")
                 self.assertEqual(cmd.call_count, 1)
+
+    def test_native_summary_distinguishes_skips_and_missing_checks(self):
+        summary = self.base / "summary.md"
+        passed = "PASS sparse WRITE across and above 4 GiB\nPASS CP932 CREATE/LOOKUP\n"
+        self.assertTrue(report(passed, "Win32", summary))
+        skipped = "SKIP large WRITE: sparse files unavailable\nSKIP CP932 filesystem calls: ACP mismatch\n"
+        self.assertTrue(report(skipped, "x64", summary))
+        self.assertFalse(report("PASS sparse WRITE only\n", "incomplete", summary))
+        self.assertFalse(report(passed + skipped, "conflict", None))
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("CP932 filesystem | PASS", text)
+        self.assertIn("SKIP — sparse files unavailable", text)
+        self.assertIn("SKIP — ACP mismatch", text)
+        self.assertIn("CP932 filesystem | FAIL", text)
 
     def test_local_directory_is_not_an_unc_share(self):
         with self.assertRaisesRegex(ValueError, "standard UNC"):

@@ -24,7 +24,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM02 | Win32 release binary and large offsets | Independent | Implemented. Win32 native sparse and CP932 passed. Stamped Win32 smoke passed at offset 33000. Existing wildcard listeners blocked standard ports and the guard rejected them. Clean-host release run pending. |
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
 | RM04 | Linux candidate validation | Candidate after code changes | Pending |
-| RM05 | Conditional test reporting | Independent | Pending |
+| RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
 | RM07 | LOOKUP and ACCESS timing | Independent | Pending |
 | RM08 | UNC sweep lifetime | Independent | Pending |

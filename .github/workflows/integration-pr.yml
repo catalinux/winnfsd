@@ -18,8 +18,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run native suites
-        shell: cmd
-        run: tests\run_tests.cmd
+        run: python -B tests/native_results.py
       - name: Check concurrent native runs
         run: python -B tests/test_native_runner.py
 
