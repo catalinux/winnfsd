@@ -1494,6 +1494,9 @@ struct DirectoryEntry {
     Bytes handle;
 };
 
+#ifdef WINNFSD_PROFILE
+static thread_local unsigned lastPageBytes;
+#endif
 struct DirectoryPage {
     uint64_t cookie = 0, verifier = 0;
     std::vector<DirectoryEntry> entries;
@@ -1523,6 +1526,9 @@ static DirectoryPage readPage(unsigned proc, const DirectoryPage &cursor, unsign
     if (reply.size() - 4 > limit)
         fprintf(stderr, "procedure %u body %zu > limit %u\n", proc, reply.size() - 4, limit);
     CHECK(reply.size() - 4 <= limit);
+#ifdef WINNFSD_PROFILE
+    lastPageBytes = static_cast<unsigned>(reply.size() - 4);
+#endif
     DirectoryPage page;
     page.verifier = get64(reply, pos);
     pos += 8;
@@ -1924,8 +1930,14 @@ static void checkPlusPagination()
     // A failed request must not consume the next name. 104 bytes for the
     // envelope with directory attributes, 28 for the name record, 8 for flags.
     readPlus(dots, 27, 4096, 10005); // NFS3ERR_TOOSMALL
+    // Omit optional attributes and handles. The padded name still costs
+    // 28 bytes, plus 20 fixed bytes and two 4-byte presence flags.
+    readPlus(dots, 28, 55, 10005);
+    const auto minimal = readPlus(dots, 28, 56);
+    CHECK(minimal.entries.size() == 1 && minimal.entries.front().handle.empty());
     const auto slim = readPlus(dots, 28, 140 + NFS3_FHSIZE);
     CHECK(slim.entries.size() == 1 && !slim.eof);
+    CHECK(minimal.cookie == slim.cookie && minimal.entries.front().name == slim.entries.front().name);
     const auto full = readPlus(dots, 28, 140 + 4 + NFS3_FHSIZE);
     CHECK(full.entries.size() == 1 && !full.eof && full.cookie == slim.cookie);
     const auto &first = full.entries[0];

@@ -45,6 +45,7 @@ Run in an x64 Visual Studio developer prompt from the repository root.
 tests\benchmarks\build.cmd profile
 cd build\benchmarks
 perf-profile.exe metadata
+perf-profile.exe directories
 ~~~
 
 By default the fixture uses the current directory. For SMB, set
@@ -68,3 +69,13 @@ separately. The plan and initial Windows error describe the last observed
 plan and most recent failed combined open in the batch. Compare identical
 grants. A sharing violation (32) and an access denial (5) exercise different
 paths. All timers and counters in server code require WINNFSD_PROFILE.
+
+The directories profile creates nine directories with 2,050 files each.
+It interleaves one, eight or nine independent cursors at cookie 2,048
+against a fresh server cache. The test clock forces the prefix budget to
+expire after 1,024 entries. The elapsed time uses a real steady clock
+and includes immediate retries, without client backoff or fixture setup.
+Each successful page must match a reference tail in order and reach EOF.
+`opens` counts calls to OpenIdentity on the calling thread. Page sizes
+sum the encoded success arms in bytes, excluding the status word.
+Use the Linux integration suite for concurrent mounted readers.

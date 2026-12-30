@@ -28,7 +28,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
 | RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
-| RM09 | Directory scan profiling | RM04 for mounted results | Pending |
+| RM09 | Directory scan profiling | RM04 for mounted results | Direct checks passed. Exact READDIRPLUS budget 56 bytes accepted, 55 rejected. See RM09 results below and RM04 for mounted validation. |
 | RM10 | Synchronous write profiling | SMB fixture | Pending |
 | RM11 | File table retention | Independent | Done. At 512 through 2,048 host deletions the table held 255 occupied and 70 free slots, capacity 474, private bytes 1,056,768 and 78–79 OS handles. Generation checks passed. |
 | RM12 | MOUNT record sizes | Independent | Done. DUMP payloads for 8 and 32 retained paths were 356 and 1,412 bytes on TCP and UDP, v1 and v3. UMNTALL emptied each list. No expiry added. |
@@ -236,6 +236,19 @@ future owns the batch and drains without a table or namespace lock.
 | --- | --- | --- |
 | [READDIR](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.16) and [READDIRPLUS](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.17) | Compare one, eight and nine late readers around the eight-search limit. Count native entries scanned per returned name, metadata opens, page sizes, JUKEBOX retries and total completion time. The 250 ms budget is checked periodically and can be exceeded by one slow call. | Preserve names exactly once, EOF, cookie progress and BAD_COOKIE after mutation. Exclude attributes and handles from dircount. Test exact and one-byte-short maxcount against the encoded success arm including [XDR padding](https://www.rfc-editor.org/rfc/rfc4506.html#section-4.11). Repeat the [mounted-client scenario](tests/integration/README.md#what-runs). |
 | [WRITE](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.7) and [COMMIT](https://www.rfc-editor.org/rfc/rfc1813.html#section-3.3.21) | Separate write and [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) time in [WriteAndFlush](src/NFS3Prog.cpp). Report verified MiB/s, errors and latency by request size and concurrency. | Keep FILE_SYNC acknowledgements behind successful flushes for data writes. Recheck short writes, failed flushes, verifier agreement and [restart readback](tests/rpc_tcp_node_test.js). Deferring flushes would require a separate durability and COMMIT design. |
+
+**RM09 results.** One [directory profile](tests/benchmarks/README.md#diagnostic-profiles)
+on loopback SMB with interleaved cursors and forced scan budget expiry.
+Both procedures scanned 513 native entries per returned name at this
+late cookie. Each page returned four names. READDIR used 216 bytes per
+page and READDIRPLUS used 856. Times include immediate retries. These
+single samples do not establish a scaling trend.
+
+| Readers | Scanned | OpenIdentity calls | JUKEBOX replies | READDIR ms | READDIRPLUS ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,052 | 6 | 1 | 13.80 | 10.52 |
+| 8 | 16,416 | 48 | 8 | 97.72 | 84.57 |
+| 9 | 18,468 | 55 | 10 | 90.10 | 136.79 |
 
 ## Limits to monitor
 

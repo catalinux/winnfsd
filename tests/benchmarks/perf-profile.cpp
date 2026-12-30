@@ -100,9 +100,66 @@ static void metadata()
     CHECK(DeleteFileA(fixed.c_str()));
 }
 
+static void directories()
+{
+    constexpr unsigned readers = 9, files = 2050;
+    Bytes dirs[readers];
+    DirectoryPage cursors[readers], tails[readers];
+    auto path = [](unsigned i) { return root + "\\late-" + std::to_string(i); };
+    for (unsigned i = 0; i < readers; ++i) {
+        CHECK(CreateDirectoryA(path(i).c_str(), nullptr));
+        for (unsigned j = 0; j < files; ++j) save(path(i) + "\\" + std::to_string(j), "", 0);
+        dirs[i] = handle(path(i));
+        auto first = readPage(16, {}, 4096, 0, 0, dirs[i]);
+        cursors[i] = {2048, first.verifier};
+        tails[i] = readPage(16, cursors[i], 4096, 0, 0, dirs[i]);
+        CHECK(tails[i].eof && tails[i].entries.size() == files + 2 - 2048);
+    }
+
+    // Deterministically exhaust the prefix budget every 1,024 entries.
+    // Only the server budget uses the test clock. Elapsed time is real.
+    slowDirectory = true;
+    for (unsigned proc : {16u, 17u}) for (unsigned n : {1u, 8u, 9u}) {
+        CNFS3Prog cold;
+        cold.SetLogOn(false);
+        sample = {};
+        directoryScans = 0;
+        unsigned retries = 0, names = 0, bytes = 0;
+        profile::Timer timer;
+        auto retry = [&](unsigned i) {
+            readPage(proc, cursors[i], 4096, 4096, 10008, dirs[i], cold);
+            ++retries;
+        };
+        auto finish = [&](unsigned i) {
+            const auto page = readPage(proc, cursors[i], 4096, 4096, 0, dirs[i], cold);
+            CHECK(page.eof && page.entries.size() == tails[i].entries.size());
+            for (size_t j = 0; j < page.entries.size(); ++j) {
+                CHECK(page.entries[j].name == tails[i].entries[j].name);
+                CHECK(page.entries[j].cookie == 2049 + j);
+            }
+            names += static_cast<unsigned>(page.entries.size());
+            bytes += lastPageBytes;
+        };
+        for (unsigned i = 0; i < n; ++i) retry(i);
+        for (unsigned i = 0; i < (std::min)(8u, n); ++i) finish(i);
+        if (n == 9) { retry(8); finish(8); }
+        const auto elapsed = timer.lap();
+        CHECK(directoryScans == n * (files + 2));
+        printf("%s readers=%u scanned=%u names=%u opens=%u pages=%u success_bytes=%u JUKEBOX=%u ms=%.2f\n",
+               proc == 16 ? "READDIR" : "READDIRPLUS", n, directoryScans, names, sample.opens,
+               n, bytes, retries, elapsed / 1000);
+    }
+    slowDirectory = false;
+    for (unsigned i = 0; i < readers; ++i) {
+        for (unsigned j = 0; j < files; ++j)
+            CHECK(DeleteFileA((path(i) + "\\" + std::to_string(j)).c_str()));
+        CHECK(RemoveDirectoryA(path(i).c_str()));
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2 || strcmp(argv[1], "metadata")) return 2;
+    if (argc != 2 || (strcmp(argv[1], "metadata") && strcmp(argv[1], "directories"))) return 2;
     program.SetLogOn(false);
     char cwd[MAX_PATH];
     const DWORD length = GetCurrentDirectoryA(MAX_PATH, cwd);
@@ -116,6 +173,7 @@ int main(int argc, char **argv)
     CHECK(CreateDirectoryA(root.c_str(), nullptr));
     RegisterNfsExportRoot(root.c_str());
     directory = handle(root);
-    metadata();
+    if (!strcmp(argv[1], "metadata")) metadata();
+    else directories();
     CHECK(RemoveDirectoryA(root.c_str()));
 }
