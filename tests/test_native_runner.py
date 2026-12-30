@@ -13,6 +13,7 @@ def run_native(parent):
     # An environment variable overrides cmd's dynamic %RANDOM% in both runs.
     env = dict(os.environ, WINNFSD_TEST_WORKDIR=parent, RANDOM="1212")
     env.pop("WINNFSD_TEST_UNC_ROOT", None)
+    env.pop("WINNFSD_RESTRICTED_UNC_ROOT", None)
     return subprocess.run(
         ["cmd.exe", "/d", "/c", r"tests\run_tests.cmd"],
         cwd=Path(__file__).resolve().parents[1], env=env, timeout=600,

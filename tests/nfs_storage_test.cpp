@@ -2319,9 +2319,9 @@ static void afterRestart()
 int main(int argc, char **argv)
 {
     program.SetLogOn(false);
-    if (argc == 2 && !strcmp(argv[1], "--creation-share")) {
-        const char *restricted = getenv("WINNFSD_RESTRICTED_UNC_ROOT");
-        const char *base = restricted ? restricted : getenv("WINNFSD_TEST_UNC_ROOT");
+    const bool restricted = argc == 2 && !strcmp(argv[1], "--restricted-creation-share");
+    if (restricted || (argc == 2 && !strcmp(argv[1], "--creation-share"))) {
+        const char *base = getenv(restricted ? "WINNFSD_RESTRICTED_UNC_ROOT" : "WINNFSD_TEST_UNC_ROOT");
         CHECK(base && !strncmp(base, "\\\\", 2));
         CHECK(strncmp(base, "\\\\?\\", 4) != 0);
         root = std::string("\\\\?\\UNC\\") + (base + 2) + "\\creation-" + std::to_string(GetCurrentProcessId());
@@ -2330,8 +2330,9 @@ int main(int argc, char **argv)
         RegisterNfsExportRoot(root.c_str());
         directory = handle(root);
         if (!restricted) checkCreationRetry(false, false);
-        checkCreationRetry(true, restricted != nullptr);
+        checkCreationRetry(true, restricted);
         if (!restricted) CHECK(RemoveDirectoryA(root.c_str()));
+        puts(restricted ? "PASS UNC creation retry: restricted ACL" : "PASS UNC creation retry: rollback and injected denial");
         return 0;
     }
     char cwd[MAX_PATH];

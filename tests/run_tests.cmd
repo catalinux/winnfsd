@@ -74,6 +74,10 @@ if defined WINNFSD_TEST_UNC_ROOT (
     call :execute %1 --creation-share
     if errorlevel 1 goto failed
 )
+if defined WINNFSD_RESTRICTED_UNC_ROOT (
+    call :execute %1 --restricted-creation-share
+    if errorlevel 1 goto failed
+)
 
 rem Relink the same storage test with Japanese ANSI encoding for this process only.
 echo [RUN] %1 --cp932

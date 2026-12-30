@@ -75,11 +75,12 @@ with normal rights and injected delete denial. To check a real ACL, run
 writable test share and `WINNFSD_RESTRICTED_UNC_ROOT` pointing to a separate
 disposable standard UNC directory. Use an identity allowed to create and
 set times but denied DELETE on children and FILE_DELETE_CHILD on the parent.
-The restricted run uses real opens and leaves its printed creation directory
-for the share owner to remove. It never changes permissions.
+Each variable selects its own run. When both are set, the ordinary share
+is tested first. The restricted run uses real opens and leaves its printed
+creation directory for the share owner to remove. It never changes permissions.
 
 The file-table suite starts a fresh process with `--remote-sweep`. With
-`WINNFSD_TEST_UNC_ROOT` set it creates 263 temporary files and a nested
+`WINNFSD_TEST_UNC_ROOT` set it creates 274 temporary files and a nested
 directory on that share.
 Otherwise the native suite exercises the same worker on local files.
 The test holds a speculative probe until the triggering lookup and a
