@@ -138,7 +138,11 @@ async function checkMountRecords(exportPath) {
  const record=name=>Buffer.concat([words(1),client,name]);
  for (const send of [rpc,udpRpc]) for (const version of [1,3]) {
   const call=(proc,args=Buffer.alloc(0))=>send(mountPort,100005,version,proc,args);
-  const dump=async (...paths)=>assert.deepStrictEqual(await call(2),Buffer.concat([...paths.map(record),words(0)]));
+  const dump=async (...paths)=>{
+   const payload=await call(2);
+   assert.deepStrictEqual(payload,Buffer.concat([...paths.map(record),words(0)]));
+   return payload.length;
+  };
   assert.deepStrictEqual(await call(4),Buffer.alloc(0));
   assert.notEqual((await call(1,opaque(Buffer.from('/missing')))).readUInt32BE(0),0);
   await dump();
@@ -156,6 +160,23 @@ async function checkMountRecords(exportPath) {
    await dump(root);
   }
   assert.deepStrictEqual(await call(4),Buffer.alloc(0));
+  await dump();
+  // Distinct paths outlive host-side removal until the client unmounts.
+  const retained=[];
+  for (let i=0;i<32;i++) {
+   const name='retained-'+String(i).padStart(2,'0');
+   const dir=path.join(exportPath,name);
+   fs.mkdirSync(dir);
+   const encoded=opaque(Buffer.from('/test/'+name));
+   assert.equal((await call(1,encoded)).readUInt32BE(0),0);
+   fs.rmdirSync(dir);
+   retained.push(encoded);
+   if (retained.length===8 || retained.length===32) {
+    const bytes=await dump(...retained);
+    console.log('MOUNT DUMP',send===rpc?'TCP':'UDP','v'+version,'pairs',retained.length,'XDR bytes',bytes);
+   }
+  }
+  await call(4);
   await dump();
  }
  console.log('PASS TCP/UDP MOUNT v1/v3 DUMP, duplicate MNT, UMNT after removal and UMNTALL');
