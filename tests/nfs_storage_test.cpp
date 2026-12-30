@@ -2012,15 +2012,24 @@ static void checkPlusPagination()
     // Omit optional attributes and handles. The padded name still costs
     // 28 bytes, plus 20 fixed bytes and two 4-byte presence flags.
     readPlus(dots, 28, 55, 10005);
+    batchedIds = pathResolutions = 0;
     const auto minimal = readPlus(dots, 28, 56);
     CHECK(minimal.entries.size() == 1 && minimal.entries.front().handle.empty());
+    CHECK(batchedIds == 1 && pathResolutions == 2);
     const auto slim = readPlus(dots, 28, 140 + NFS3_FHSIZE);
     CHECK(slim.entries.size() == 1 && !slim.eof);
     CHECK(minimal.cookie == slim.cookie && minimal.entries.front().name == slim.entries.front().name);
+    // A failure on the final directory check must discard the assembled reply.
+    failResolution = 3;
+    readPlus(dots, 28, 140 + 4 + NFS3_FHSIZE, 5);
+    CHECK(!failResolution);
+    batchedIds = pathResolutions = 0;
     const auto full = readPlus(dots, 28, 140 + 4 + NFS3_FHSIZE);
+    CHECK(batchedIds == 0 && pathResolutions == 3); // Directory, child, directory.
     CHECK(full.entries.size() == 1 && !full.eof && full.cookie == slim.cookie);
     const auto &first = full.entries[0];
     CHECK(first.name == slim.entries[0].name && first.id == slim.entries[0].id);
+    CHECK(first.id == minimal.entries[0].id);
     CHECK(first.handle == lookup(first.name.c_str()));
     const auto tail = readPlus(full, 28, 4096);
     CHECK(tail.eof && tail.entries.size() == 1);

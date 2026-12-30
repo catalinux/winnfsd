@@ -5,9 +5,11 @@
 #include <climits>
 int main(int argc, char **argv)
 {
-    if (argc != 2 || !*argv[1] || strspn(argv[1], "0123456789") != strlen(argv[1]))
+    const bool smallPage = argc == 3 && !strcmp(argv[2], "--plus-small");
+    const bool plus = smallPage || (argc == 3 && !strcmp(argv[2], "--plus"));
+    if ((!plus && argc != 2) || !*argv[1] || strspn(argv[1], "0123456789") != strlen(argv[1]))
     {
-        fprintf(stderr, "Usage: perf-tree <positive file count>\n");
+        fprintf(stderr, "Usage: perf-tree <positive file count> [--plus|--plus-small]\n");
         return 2;
     }
     const unsigned n = std::strtoul(argv[1], nullptr, 10);
@@ -34,50 +36,35 @@ int main(int argc, char **argv)
     }
 
     const auto dir = lookup("window-pages");
-    auto page = [&](unsigned cookie, unsigned high, unsigned low, unsigned status = 0) {
-        Bytes args = dir;
-        word(args, 0);
-        word(args, cookie);
-        word(args, high);
-        word(args, low);
-        word(args, 4096);
-        return request(16, args, status);
-    };
+    const unsigned budget = smallPage ? 256 : 4096;
     for (int pass = 0; pass < 4; ++pass)
     {
         auto start = std::chrono::steady_clock::now();
-        directoryScans = 0;
-        unsigned cookie = 0, high = 0, low = 0;
-        bool eof = false;
+        directoryScans = pathResolutions = 0;
+        unsigned pages = 0, handles = 0;
+        DirectoryPage cursor;
         std::vector<std::string> actual;
-        for (unsigned pages = 0; !eof && pages < n + 2; ++pages)
+        while (!cursor.eof)
         {
-            const auto reply = page(cookie, high, low);
-            size_t pos = 8 + (get(reply, 4) ? 84 : 0);
-            high = get(reply, pos);
-            low = get(reply, pos + 4);
-            pos += 8;
-            const unsigned before = cookie;
-            while (get(reply, pos))
+            CHECK(++pages <= n + 2);
+            auto cookie = cursor.cookie;
+            cursor = readPage(plus ? 17 : 16, cursor, 4096, budget, 0, dir);
+            CHECK(cursor.eof || !cursor.entries.empty());
+            for (const auto &item : cursor.entries)
             {
-                pos += 12; // presence and fileid
-                const unsigned length = get(reply, pos);
-                pos += 4;
-                CHECK(length <= reply.size() - pos);
-                const std::string name(reply.begin() + pos, reply.begin() + pos + length);
-                if (name != "." && name != "..")
-                    actual.push_back(name);
-                pos += (length + 3) & ~3u;
-                CHECK(get(reply, pos) == 0 && get(reply, pos + 4) == cookie + 1);
-                cookie = get(reply, pos + 4);
-                pos += 8;
+                CHECK(item.cookie == ++cookie);
+                if (item.name == "." || item.name == "..") continue;
+                CHECK(item.id);
+                actual.push_back(item.name);
+                if (!item.handle.empty()) ++handles;
             }
-            eof = get(reply, pos + 4) != 0;
-            CHECK(eof || cookie > before);
         }
-        CHECK(eof);
-        printf("%u files pass %d %.3f ms\n", n, pass,
-               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        printf("%u files pass %d %.3f ms", n, pass,
+               std::chrono::duration<double, std::milli>(elapsed).count());
+        if (plus) printf(" PLUS maxcount=%u pages=%u handles=%u resolutions=%u",
+                         budget, pages, handles, pathResolutions);
+        puts("");
         std::sort(expected.begin(), expected.end());
         std::sort(actual.begin(), actual.end());
         CHECK(actual == expected);

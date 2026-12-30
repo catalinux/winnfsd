@@ -54,6 +54,27 @@ fell from 32.83 ms (27.67–42.18) to 3.28 ms (2.80–3.81). Median of the
 three subsequent passes' mean fell from 33.44 to 3.24 ms. Each pass
 checked the complete set of names. No network speedup is inferred.
 
+**RD02 — READDIRPLUS.** Both listings now sample the directory on the
+initial verified open and revalidate it after assembly. PLUS uses the
+batch ID if the optional handle cannot fit. A handle still requires a
+validated child open. Tests cover a 56-byte reply, the one-byte-short
+case, ID agreement with a full reply, and failure on final validation.
+
+Direct x64 MSVC /O2 /MT NTFS results against RD01 with the same
+[perf-tree harness](tests/benchmarks/README.md). Times are medians of
+four-pass totals. Counts are per pass. Every pass checked all names.
+
+| Files / maxcount | Alternating pairs | Pages / handles | Path resolutions before → after | Total ms before → after |
+| --- | ---: | --- | --- | --- |
+| 256 / 256 | 6 | 197 / 196 | 788 → 591 | 348.72 → 239.10 |
+| 1,100 / 4,096 | 12 | 53 / 1,050 | 1,210 → 1,157 | 434.13 → 398.36 |
+
+All six small-page pairs improved (280.55–399.83 vs 226.42–286.07 ms).
+The 4 KiB runs were noisy (294.07–1,486.06 vs 277.83–914.82 ms). The
+first six pairs gave medians of 559.29 and 567.79 ms, the next six 348.26
+and 302.75 ms. The reduction of one resolution per page was consistent.
+Both RD01 and RD02 passed all five x64 suites and Win32 storage with CP932.
+
 ## Next up
 
 ### 1. Verify creation on restricted SMB shares (P1)

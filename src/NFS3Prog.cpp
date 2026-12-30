@@ -1872,7 +1872,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
     PrintLog(plus ? "READDIRPLUS" : "READDIR");
     std::string path;
     nfs_fh3 directory;
-    nfsstat3 status = GetPath(path, directory);
+    Read(&directory);
     cookie3 cookie;
     cookieverf3 requestedVerifier;
     count3 count, maxcount = 0;
@@ -1887,9 +1887,11 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         Write(&dir_attributes);
         return status;
     };
+    // Sample the verified directory handle once. The post-scan validation
+    // below must still reopen the name to catch host-side replacements.
+    nfsstat3 status = RequestAttributes(directory, dir_attributes.attributes, path);
     if (status != NFS3_OK) return failure(status);
-    dir_attributes.attributes_follow = GetFileAttributesForNFS(path.c_str(), &dir_attributes.attributes, &directory, &status);
-    if (!dir_attributes.attributes_follow) return failure(status);
+    dir_attributes.attributes_follow = true;
     if (dir_attributes.attributes.type != NF3DIR) return failure(NFS3ERR_NOTDIR);
 
     cookieverf3 verifier = DirectoryVerifier(dir_attributes.attributes);
@@ -1967,7 +1969,9 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
             ++index;
             continue;
         }
-        if (!plus && item.id) {
+        constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
+        const bool includeHandle = plus && remaining >= handleBytes;
+        if (!includeHandle && item.id) {
 #ifdef WINNFSD_STORAGE_TEST
             extern void NfsTestBatchedId();
             NfsTestBatchedId();
@@ -1977,8 +1981,7 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
             continue;
         }
         const std::string child = JoinNfsPath(path, name);
-        constexpr count3 handleBytes = 4 + NFS3_FHSIZE;
-        if (plus && remaining >= handleBytes) {
+        if (includeHandle) {
             auto file = LookupNfsAttributes(child.c_str(), entry.object.handle.contents.get());
             if (file) {
                 entry.fileid = GetFileID(file.info);
@@ -2576,6 +2579,11 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
 nfsstat3 CNFS3Prog::RequestAttributes(const nfs_fh3 &object, fattr3 &attrs)
 {
     std::string path;
+    return RequestAttributes(object, attrs, path);
+}
+
+nfsstat3 CNFS3Prog::RequestAttributes(const nfs_fh3 &object, fattr3 &attrs, std::string &path)
+{
     auto file = OpenNfsAttributes(object.contents.get(), path);
     if (!file) return HandleStatus(file);
     PrintLog(" %s ", path.c_str());

@@ -8,6 +8,8 @@ cd build\benchmarks
 perf-meta.exe
 perf-meta.exe --access
 perf-tree.exe 1100
+perf-tree.exe 1100 --plus
+perf-tree.exe 256 --plus-small
 ```
 
 Both programs reuse the NFSv3 storage test helpers. They create temporary
@@ -24,6 +26,11 @@ or pre-existing test data is required.
 * `perf-tree` takes a positive file count and reports four READDIR passes
   in milliseconds. Each pass checks the returned names. Pass 0 follows
   setup and does not guarantee a cold cache.
+* Use `--plus` for READDIRPLUS with 4,096-byte replies or `--plus-small`
+  for 256-byte replies. Both use a 4,096-byte dircount. Compare like-sized
+  fixtures and budgets. Check pages and handles before comparing elapsed
+  times. Resolutions count calls to ResolveOpenPath, not all Windows opens.
+  For A/B comparisons, compile the same perf-tree.cpp against each revision.
 
 Compare runs on the same filesystem with the same compiler flags and file
 count. Save stdout separately for each executable and workload. These
