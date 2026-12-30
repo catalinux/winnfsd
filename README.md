@@ -1,6 +1,8 @@
 # WinNFSd
 
-[![Build status](https://ci.appveyor.com/api/projects/status/github/winnfsd/winnfsd?svg=true)](https://ci.appveyor.com/project/MarcHarding/winnfsd-6y1xi/branch/master)
+[![Build and Release WinNFSd](https://github.com/catalinux/winnfsd/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/catalinux/winnfsd/actions/workflows/build-and-release.yml)
+
+[Roadmap](ROADMAP.md) · [Changes](CHANGELOG.md) · [Test matrix](tests/integration/README.md#github-actions)
 
 ## Fork 与维护说明
 
@@ -28,9 +30,9 @@
 ## CI 与测试
 
 - 在 Windows 上运行 `py -B tests/run_integration.py` 可执行 Node、Python、UNC 和 Vagrant 集成测试。环境要求、单独运行方法和日志位置见[集成测试说明](tests/integration/README.md)。
-- 现有的 AppVeyor 配置会在 Windows 上通过 VirtualBox + Vagrant 运行 connectathon 测试集，对 NFS 行为做较完整验证（见 `appveyor.yml` 与 `tests/bash` 脚本）。
-- 新增的 GitHub Actions workflow（`.github/workflows/build-and-release.yml`）主要负责：在 `windows-latest` 上编译 `WinNFSd.sln`、在每次 push/PR 校验能否成功构建，并在打 tag（`v*`）时自动创建 Release 并上传 `WinNFSd.exe`。\
-  中短期内两套 CI 将并存：AppVeyor 偏向回归测试，GitHub Actions 负责快速构建与发布。
+- GitHub Actions 在每次 push、PR 和手动运行时执行原生测试及 Node 和 Python 集成测试。发布前还会对 Win32 可执行文件进行版本校验和读写测试。
+- UNC 测试每周运行一次，也可手动触发。Vagrant 和 Connectathon 在本地运行。详见[测试矩阵](tests/integration/README.md#github-actions)。
+- 保留了 [AppVeyor 配置](appveyor.yml)，尚未确认此 fork 是否启用了该服务。
 
 ## 维护流程约定
 

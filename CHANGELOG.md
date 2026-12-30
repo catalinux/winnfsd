@@ -1,3 +1,20 @@
+## Unreleased
+
+- ACCESS now checks Windows rights and sharing on the original object.
+  A client can receive a partial grant when another writer holds the file.
+- CREATE and MKDIR apply requested timestamps. Failed initialization
+  attempts cleanup on the new object when permitted and reports parent
+  metadata. Restricted shares can retain the entry.
+- Large READDIR and READDIRPLUS requests can resume after JUKEBOX retries
+  while other clients list the directory. Slow speculative UNC checks
+  run in the background.
+- Handles for externally deleted files can be reclaimed. Reusing a slot
+  does not revive its old handle. Renames preserve surviving identities.
+- MOUNT tracks clients by path and reports exports consistently. Startup
+  diagnoses invalid exports, missing arguments and occupied listener ports.
+- TCP and UDP enforce transfer limits and check RPC versions. Release
+  builds now depend on integration tests and verify the executable version.
+
 ## 2026-12-27
 
 - [test] Verify overlapping Windows and NFS writes in both orders and concurrent FILE_SYNC requests over separate TCP connections.

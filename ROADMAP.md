@@ -22,7 +22,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | --- | --- | --- | --- |
 | RM01 | Restricted CREATE and MKDIR | Independent | Partial. Native storage passed locally and both retry paths passed over loopback SMB with injected denial. [Real ACL run](tests/integration/README.md#what-runs) requires a restricted share and separate cleanup identity. |
 | RM02 | Win32 release binary and large offsets | Independent | Implemented. Win32 native sparse and CP932 passed. Stamped Win32 smoke passed at offset 33000. Existing wildcard listeners blocked standard ports and the guard rejected them. Clean-host release run pending. |
-| RM03 | Release notes and CI instructions | Independent | Pending |
+| RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
 | RM04 | Linux candidate validation | Candidate after code changes | Pending |
 | RM05 | Conditional test reporting | Independent | Pending |
 | RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
@@ -98,15 +98,14 @@ The [smoke test](tests/rpc_tcp_node_test.js) now runs against that exact executa
 
 ### 3. Bring release notes and CI instructions up to date (P2)
 
-**Documentation debt.** At the inventory revision, 31 commits follow the
-last [changelog](CHANGELOG.md) update at `2e84945`. The [README](README.md)
-still describes GitHub Actions mainly as a build service and displays an
-AppVeyor badge for another repository.
+At the inventory revision, 31 commits followed the
+[changelog](CHANGELOG.md) update at `2e84945`. The [README](README.md)
+now links this fork's build and test matrix.
 
-- [ ] Summarize user-visible changes in `2e84945..c5c8bc6`, including
+- [x] Summarize user-visible changes in `2e84945..c5c8bc6`, including
   ACCESS grants, create failure handling, directory retries, handle reuse
   and startup diagnostics. Separate unreleased changes from tagged releases.
-- [ ] Link the fork's build status and [current test matrix](tests/integration/README.md#github-actions).
+- [x] Link the fork's build status and [current test matrix](tests/integration/README.md#github-actions).
   Verify whether [AppVeyor](appveyor.yml) still runs for this fork before
   describing it as active or retiring its configuration.
 
