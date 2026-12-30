@@ -583,6 +583,19 @@ async function checkDirectoryReplacement(exportPath) {
   const child=await lookupFile(source,'child');
   const target=await lookupFile(root,path.basename(dst));
   const where=p=>Buffer.concat([opaque(root),opaque(Buffer.from(path.basename(p)))]);
+  const marker=path.join(dst,'keep');
+  fs.writeFileSync(marker,'KEEP',{flag:'wx'});
+  const occupied=await send(nfsPort,100003,3,14,Buffer.concat([where(src),where(dst)]));
+  const denied=occupied.readUInt32BE(0);
+  assert(denied===17 || (exportPath.startsWith('\\\\') && denied===10004),
+         'unexpected nonempty directory status '+denied);
+  assert.deepStrictEqual(await lookupFile(root,path.basename(src)),source);
+  assert.deepStrictEqual(await lookupFile(root,path.basename(dst)),target);
+  assert.deepStrictEqual(await lookupFile(source,'child'),child);
+  assert.equal(fs.readFileSync(marker,'utf8'),'KEEP');
+  assert.equal(fs.readFileSync(path.join(src,'child'),'utf8'),'MOVE');
+  fs.unlinkSync(marker);
+  console.log('PASS RENAME nonempty directory, preserved both trees, status',denied);
   const reply=await send(nfsPort,100003,3,14,Buffer.concat([where(src),where(dst)]));
   const status=reply.readUInt32BE(0);
   if (exportPath.startsWith('\\\\') && status===10004) {
