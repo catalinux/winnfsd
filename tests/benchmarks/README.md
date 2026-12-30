@@ -90,3 +90,60 @@ must acknowledge the full payload after a flush and match the COMMIT
 verifier. The profile checks file lengths and every byte outside the timed
 interval. A failed check exits nonzero and invalidates the run. This does
 not test recovery after loss of power.
+
+## Separate SMB host comparison
+
+Use an x64 Visual Studio Developer PowerShell in the repository root.
+Set `WINNFSD_TEST_UNC_ROOT` to an authorized disposable test area on a
+different SMB host. A loopback share only checks the procedure. Record
+host and filesystem, dialect, RTT, compiler version, CPU, background
+load and effective rights. First verify the fixture with
+`py -B tests/run_integration.py --suites unc --unc-root $env:WINNFSD_TEST_UNC_ROOT`.
+Keep those RPC results separate from direct timings.
+
+For the RM07 comparison, build the same candidate and harness twice.
+In the temporary A copy only, route identity conflicts through the
+existing locked reopen branch. This controls for unrelated changes
+between revisions. B uses the candidate unchanged. Neither executable
+is a release binary.
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$lab = New-Item -ItemType Directory ("build\ab-" + [guid]::NewGuid().ToString('N').Substring(0,8))
+git archive --format=zip --output="$lab\candidate.zip" b508613 src tests
+if ($LASTEXITCODE) { throw 'git archive failed' }
+foreach ($variant in 'A','B') {
+    Expand-Archive "$lab\candidate.zip" "$lab\$variant"
+    Push-Location "$lab\$variant"
+    try {
+        if ($variant -eq 'A') {
+            $file = (Resolve-Path src\FileTable.cpp).Path
+            $code = [IO.File]::ReadAllText($file)
+            $branch = 'if (opened && added) {'
+            if ([regex]::Matches($code, [regex]::Escape($branch)).Count -ne 1) { throw 'Check baseline' }
+            [IO.File]::WriteAllText($file, $code.Replace($branch, 'if (false) {'))
+        }
+        tests\benchmarks\build.cmd profile
+        if ($LASTEXITCODE) { throw "Build $variant failed" }
+    } finally { Pop-Location }
+}
+
+if (!$env:WINNFSD_TEST_UNC_ROOT) { throw 'Specify a disposable UNC root' }
+foreach ($pair in 1..5) {
+    $order = if ($pair % 2) { 'A','B' } else { 'B','A' }
+    foreach ($variant in $order) {
+        $exe = "$lab\$variant\build\benchmarks\perf-profile.exe"
+        & $exe metadata *> "$lab\$variant-$pair.log"
+        if ($LASTEXITCODE) { throw "Inspect $variant-$pair.log" }
+    }
+}
+~~~
+
+Compare only pairs with the same ACCESS masks, fallback paths and
+conflict counts. Keep failed logs, repeat incomplete pairs in a new lab
+and report median, range and paired deltas for hold time and both p95
+latencies. Run the B executable with `directories` and `writes` separately
+on that share. Save their output, verify the exit codes and record
+failure counts. Use the [measurement plan](../../ROADMAP.md#measurement-plan)
+for untraced controls and mounted-client evidence. The default Vagrant
+suite exports a local directory and cannot establish remote SMB timings.

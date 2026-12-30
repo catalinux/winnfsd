@@ -25,7 +25,7 @@ log to find each change. Remote timing requires a separate SMB host.
 | RM03 | Release notes and CI instructions | Independent | Done. Reviewed 31 commits. GitHub returned no commit status contexts for c5c8bc6. AppVeyor activation remains unconfirmed and its configuration is retained. |
 | RM04 | Linux candidate validation | Candidate after code changes | Pending |
 | RM05 | Conditional test reporting | Independent | Done. Win32 native summary recorded both passes. Five runner tests passed, including simulated skips, conflicting and missing results. |
-| RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Pending |
+| RM06 | Independent SMB host comparison | RM07, RM09, RM10 and a separate SMB host | Blocked on a separate writable SMB host. [A/B procedure](tests/benchmarks/README.md#separate-smb-host-comparison) verified with one loopback pair built from b508613. Both saw grant 0x0b and 128 conflicts. With concurrent tests the unlocked GETATTR p95 rose from 2.09 to 5.81 ms. Keep this noisy check separate from RM07. No remote speedup claimed. |
 | RM07 | LOOKUP and ACCESS timing | Independent | Done. Five loopback pairs and deterministic replacement test passed. See RM07 evidence below. |
 | RM08 | UNC sweep lifetime | Independent | Done. Injected system error reproduced before fix. Table, revalidation and shutdown checks passed. Child exited 1.53 ms after release on loopback SMB and 1.65 ms in simulation. |
 | RM09 | Directory scan profiling | RM04 for mounted results | Direct checks passed. Exact READDIRPLUS budget 56 bytes accepted, 55 rejected. See RM09 results below and RM04 for mounted validation. |
