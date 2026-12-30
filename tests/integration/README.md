@@ -75,17 +75,19 @@ and two loopback SSH forwards to the temporary WinNFSd instance. It verifies
 the mount source, type and a per-run marker before running tests. Only the
 guest installs dependencies. Composer plugins and scripts are disabled.
 
-The runner prepares 24,000 empty files in the temporary export. The guest
+The runner prepares 33,000 empty files in the temporary export. The guest
 checks replacement of empty and nonempty directories, an open descriptor
 across rename, hard and symbolic links, the 255-byte name limit and four
 parallel submounts with distinct markers.
 
-For each of READDIR and READDIRPLUS, three independent read-only mounts
-list the same large directory. After 20,000 names the second reader starts
-a new listing. The third starts during the first reader's retry delay.
-The first reader must return all 24,000 names exactly once. The runner
-checks `vagrant-server.log` for exactly one JUKEBOX per procedure, so
-skipping the retry path or repeating the stall fails the suite.
+For each of READDIR and READDIRPLUS, nine independent read-only mounts
+pause after 18,500 to 30,788 names, 1,536 names apart. A tenth mount
+restarts the listing to discard the warm windows. The nine readers
+then resume together, and an eleventh mount restarts the listing during
+the kernel's retry delay. Each reader must return all 33,000 names
+exactly once. The runner checks `vagrant-server.log` for 9 or 10 JUKEBOX
+replies per procedure. The ninth reader may need an extra retry if it
+cannot continue a search left by one of the first eight.
 
 Connectathon uses commit dc52579 with WINNFSD=yes, CIFS=yes, HARDLINKS=no
 and GB2=yes. With nolock, Locking exercises local locks only. Read the log

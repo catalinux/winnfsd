@@ -1555,6 +1555,8 @@ static constexpr count3 kDirectoryReplyBytes = 8192;
 static constexpr cookie3 kDirectoryWindowEntries = 1024;
 static constexpr cookie3 kMaxPrefixEntries = 16 * kDirectoryWindowEntries;
 static constexpr size_t kDirectorySearchLimit = 8;
+// Allow several Linux JUKEBOX retry intervals before reclaiming an idle slot.
+static constexpr ULONGLONG kDirectoryRetryGraceMs = 30000;
 static constexpr size_t kDirectoryCacheBytes = 2 * 1024 * 1024;
 static constexpr size_t kDirectoryWindowLimit = 64;
 
@@ -1569,22 +1571,38 @@ static const auto DirectoryTicks = NfsTestDirectoryTicks;
 static const auto DirectoryTicks = GetTickCount64;
 #endif
 
+bool CNFS3Prog::DirectoryCache::ReclaimIdleSearch()
+{
+    if (checkpoints.empty() || DirectoryTicks() - checkpoints.back()->savedAt < kDirectoryRetryGraceMs)
+        return false;
+    checkpoints.pop_back();
+    return true;
+}
+
 // An exhausted search is cheap to close but its names may cost a long prefix
 // scan to recover. Budget open searches separately from replayable names.
 void CNFS3Prog::DirectoryCache::Trim()
 {
+    // Charge unfinished prefixes first. Ordinary pages can be replayed
+    // without their search, but losing a prefix would undo the last retry.
     size_t searches = 0, bytes = 0, count = 0;
     for (auto it = windows.begin(); it != windows.end(); ) {
         auto &item = **it;
-        if (item.search && ++searches > kDirectorySearchLimit) item.search.reset();
+        if (item.search) {
+            if (searches + checkpoints.size() >= kDirectorySearchLimit && !ReclaimIdleSearch())
+                item.search.reset();
+            else
+                ++searches;
+        }
         // A first window without a continuation is cheap to reconstruct.
         // Don't let a stream of short listings evict expensive late cookies.
-        if (!item.search && (item.resume || (count >= kDirectorySearchLimit && !item.start))) {
+        if (!item.search && count >= kDirectorySearchLimit && !item.start) {
             it = windows.erase(it);
             continue;
         }
         bytes += item.cacheBytes;
-        if (++count > kDirectoryWindowLimit || bytes > kDirectoryCacheBytes) {
+        if (++count + checkpoints.size() > kDirectoryWindowLimit ||
+            bytes + checkpoints.size() * sizeof(DirectoryWindow) > kDirectoryCacheBytes) {
             windows.erase(it, windows.end());
             break;
         }
@@ -1603,13 +1621,11 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
         for (auto it = windows.begin(); it != windows.end(); ++it) {
             auto &item = **it;
             if (item.directory != id || item.verifier != verifier) continue;
-            // Reserve unfinished searches for retries of their target window.
-            if (item.resume && item.start != start) continue;
             if (item.eof && cookie > item.start + item.names.size()) {
                 status = NFS3ERR_BAD_COOKIE;
                 return {};
             }
-            if (!item.resume && item.start == start) {
+            if (item.start == start) {
                 miss = false;
                 windows.splice(windows.begin(), windows, it);
                 return windows.front();
@@ -1637,18 +1653,37 @@ std::shared_ptr<CNFS3Prog::DirectoryWindow> CNFS3Prog::DirectoryCache::Get(
         return status == NFS3_OK ? page : nullptr;
     }
 
+    // A round robin of nine cold readers must not evict each other's
+    // unfinished scans forever. Reserve before unlocking, including scans
+    // that have not yet published. A single batch never needs a checkpoint.
+    auto saved = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto &item) {
+        return item->directory == id && item->verifier == verifier && item->start == start;
+    });
+    if (saved != checkpoints.end() && (!previous || previous->NextIndex() < (*saved)->resume))
+        previous = saved->get();
+    if (previous) index = previous->NextIndex();
+    const bool reservesSearch = start - index > kDirectoryWindowEntries;
+    if (reservesSearch && saved == checkpoints.end()) {
+        const auto reserved = std::count_if(pending.begin(), pending.end(),
+            [](const Pending &item) { return item.reservesSearch; });
+        if (checkpoints.size() + reserved >= kDirectorySearchLimit && !ReclaimIdleSearch()) {
+            status = NFS3ERR_JUKEBOX;
+            return {};
+        }
+    }
+
     auto page = std::make_shared<DirectoryWindow>();
     page->directory = id;
     page->verifier = verifier;
     page->start = start;
     std::promise<nfsstat3> loaded;
-    pending.push_back({page, loaded.get_future().share(), cookie == 0});
+    pending.push_back({page, loaded.get_future().share(), cookie == 0, reservesSearch});
     if (previous) {
         // Only the scanner consumes the predecessor's lookahead.
         page->search = std::move(previous->search);
         page->next = previous->next;
-        index = previous->NextIndex();
     }
+    if (saved != checkpoints.end()) checkpoints.erase(saved);
     lock.unlock();
     status = page->Load(path, index);
     loaded.set_value(status);
@@ -1665,13 +1700,22 @@ void CNFS3Prog::DirectoryCache::Publish(const std::shared_ptr<DirectoryWindow> &
         [&](const Pending &item) { return item.window.lock() == page; });
     if (it == pending.end()) return;
     pending.erase(it);
-    windows.remove_if([&](const std::shared_ptr<DirectoryWindow> &old) {
-        if (old->directory != page->directory) return false;
-        // A fresh listing must not discard another reader's JUKEBOX progress.
-        if (restart) return !old->resume || old->verifier != page->verifier;
-        return old->verifier == page->verifier && old->start == page->start;
-    });
-    windows.push_front(page);
+    if (page->resume) {
+        page->savedAt = DirectoryTicks();
+        checkpoints.push_front(page);
+    } else {
+        if (restart) {
+            // A fresh listing keeps other readers' progress on an unchanged directory.
+            checkpoints.remove_if([&](const auto &old) {
+                return old->directory == page->directory && old->verifier != page->verifier;
+            });
+        }
+        windows.remove_if([&](const auto &old) {
+            return old->directory == page->directory &&
+                   (restart || (old->verifier == page->verifier && old->start == page->start));
+        });
+        windows.push_front(page);
+    }
     Trim();
 }
 
@@ -1705,7 +1749,6 @@ nfsstat3 CNFS3Prog::DirectoryWindow::Load(const std::string &path, cookie3 index
             // requested window is reached and its verifier has been rechecked.
             resume = index;
             eof = false;
-            cacheBytes = sizeof(*this);
             return NFS3_OK;
         }
     }

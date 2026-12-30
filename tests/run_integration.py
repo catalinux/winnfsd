@@ -196,7 +196,7 @@ class Run:
         # Build on the host. The mounted client must see exactly these names.
         large = export / "large"
         large.mkdir()
-        for i in range(24000):
+        for i in range(33000):
             (large / f"{i:05d}").touch()
 
     @staticmethod
@@ -210,8 +210,11 @@ class Run:
                         if f"NFS {proc} " in line:
                             counts[proc] += 1
         for proc, count in counts.items():
-            if count != 1:
-                raise RuntimeError(f"Expected one {proc} JUKEBOX, got {count}")
+            # Nine cold windows. The last reader may need a second retry
+            # if no earlier reader left a usable predecessor.
+            if not 9 <= count <= 10:
+                raise RuntimeError(f"Expected 9-10 {proc} JUKEBOX replies, got {count}")
+        return counts
 
     def vagrant(self):
         # Keep the VM metadata available for recovery if destruction fails.
@@ -260,8 +263,8 @@ class Run:
                 for line in output.splitlines():
                     if "WARNING!" in line or "skipping test" in line or "not available" in line:
                         print("  " + line.strip())
-            self.check_retries(self.logs / "vagrant-server.log")
-            print("  PASS Linux READDIR and READDIRPLUS, one JUKEBOX retry each")
+            counts = self.check_retries(self.logs / "vagrant-server.log")
+            print(f"  PASS Linux listings, JUKEBOX replies {counts}")
         finally:
             if (guest / ".vagrant/machines/default/virtualbox/id").is_file():
                 vagrant("destroy", "destroy", "-f", "default")

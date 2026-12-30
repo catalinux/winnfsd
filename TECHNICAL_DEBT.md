@@ -7,11 +7,7 @@
    Both can retry without delete access. A subsequent initialization
    failure can then leave the entry in place.
    See [creation tests](#nfsv3-file-types-and-directory-operations).
-2. **Directory pagination.** Exercise more simultaneous late readers
-   than the eight retained searches. Measure repeated prefix scans and
-   JUKEBOX replies after eviction, and check for missing or duplicate
-   names with a mounted client. See [directory pagination](#directory-pagination).
-3. **Remote storage.** Measure the first slow file-table probe on an
+2. **Remote storage.** Measure the first slow file-table probe on an
    SMB export. The current backoff helps later insertions. Check the
    latency of the triggering request alongside slot reclamation and
    handle validity. See [handle lifetime](#rpc-concurrency-and-handle-lifetime).
@@ -126,7 +122,7 @@ directory verifier and saves the open search and next name. It returns
 so the client can retry the same cookie. READDIR and READDIRPLUS can
 resume each other's work. A new listing of the same unchanged directory
 keeps unfinished searches. Only a retry for the same target window can
-consume one. Eviction can still require restarting the prefix.
+consume one.
 A changed verifier takes precedence and returns `NFS3ERR_BAD_COOKIE`.
 The storage suite simulates a slow scan, interleaves a second reader
 between retries and checks that the original request resumes at entry
@@ -135,9 +131,32 @@ In a separate 18,000-file native check, a fresh handler received cookie
 17,800, stopped at 16,384 names, then served READDIRPLUS and a READDIR
 replay with 18,002 names visited in total, including the two dot entries.
 
-The [Vagrant suite](tests/integration/README.md) runs this regression with
-the Linux kernel client and counts server-side JUKEBOX replies. The
-original mounted-client check used Ubuntu 22.04.3, Linux 5.15.0-83-generic
+Nine late readers used to evict each other's unfinished searches in
+round-robin order. In `checkLateReaders`, each reader requests cookie
+2,048 in a separate directory with 2,050 files. The simulated clock
+limits prefix scans to 1,024 entries per call. After three rounds on
+`5328df2`, the server had visited 27,648 entries, returned 27 JUKEBOX
+replies and completed zero listings. The same schedule now finishes all
+nine in three rounds with 10 JUKEBOX replies and 18,468 entries visited,
+including the dot entries, with no repeated prefix work.
+
+The cache reserves a slot before starting a scan that might need a
+checkpoint. If all eight slots hold unfinished work, another such scan
+returns JUKEBOX without walking the prefix. Cached pages, short scans and
+retries of the reserved windows can proceed. Under pressure the oldest
+checkpoint can be reclaimed after 30 seconds without progress. The test
+also pauses the eighth scan while the ninth arrives and advances the
+clock to simulate abandoned readers.
+
+The [Vagrant suite](tests/integration/README.md) checks both procedures
+with nine Linux readers paused in different windows of the same directory.
+Two more mounts restart the listing before the readers resume and during
+the retry delay. On Linux 5.15.0-83-generic each reader returned all
+33,000 names exactly once. Across two runs the server logged nine
+or ten JUKEBOX replies per procedure. The ninth reader can need a
+second retry if no other reader left a usable search.
+
+The original mounted-client check used Ubuntu 22.04.3, Linux 5.15.0-83-generic
 and three independent read-only NFSv3 TCP mounts with `hard,nolock,nosharecache`.
 After reading 20,000 of 24,000 names through the first mount, start a
 fresh listing on the second mount. Start another listing on the third

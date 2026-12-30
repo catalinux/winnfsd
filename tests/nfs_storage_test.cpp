@@ -38,11 +38,11 @@ void NfsTestJoinedScan()
     if (joinedScan) SetEvent(joinedScan);
 }
 static bool slowDirectory;
+static ULONGLONG directoryTicks;
 ULONGLONG NfsTestDirectoryTicks()
 {
     if (!slowDirectory) return GetTickCount64();
-    static ULONGLONG ticks;
-    return ticks += 300;
+    return directoryTicks += 300;
 }
 
 static thread_local unsigned pathResolutions;
@@ -1519,6 +1519,88 @@ static void checkConcurrentScan(const std::function<void(unsigned, CNFS3Prog &)>
     CHECK(scans[0] + scans[1] == expected);
 }
 
+static void checkLateReaders()
+{
+    // Distinct directories prevent a later reader from borrowing another's
+    // lookahead. On the simulated slow disk each prefix needs two requests.
+    constexpr unsigned readers = 9, files = 2050;
+    Bytes dirs[readers];
+    DirectoryPage cursors[readers], tails[readers];
+    auto path = [](unsigned i) { return root + "\\late-" + std::to_string(i); };
+    for (unsigned i = 0; i < readers; ++i) {
+        CHECK(CreateDirectoryA(path(i).c_str(), NULL));
+        for (unsigned j = 0; j < files; ++j) save(path(i) + "\\" + std::to_string(j), "", 0);
+        dirs[i] = handle(path(i));
+        const auto first = readPage(16, {}, 4096, 0, 0, dirs[i]);
+        cursors[i] = {2048, first.verifier};
+        tails[i] = readPage(16, cursors[i], 4096, 0, 0, dirs[i]);
+        CHECK(tails[i].eof && tails[i].entries.size() == files + 2 - 2048);
+    }
+
+    CNFS3Prog cold;
+    cold.SetLogOn(false);
+    slowDirectory = true;
+    directoryScans = 0;
+    unsigned retries = 0;
+    auto retry = [&](unsigned i, CNFS3Prog &server) {
+        readPage(16, cursors[i], 4096, 0, 10008, dirs[i], server);
+        ++retries;
+    };
+    auto finish = [&](unsigned i) {
+        auto page = readPage(17, cursors[i], 4096, 4096, 0, dirs[i], cold);
+        CHECK(page.eof && page.entries.size() == tails[i].entries.size());
+        for (size_t j = 0; j < page.entries.size(); ++j) {
+            CHECK(page.entries[j].name == tails[i].entries[j].name);
+            CHECK(page.entries[j].cookie == 2049 + j);
+        }
+    };
+    for (unsigned i = 0; i < readers; ++i) retry(i, cold);
+    CHECK(directoryScans == 8 * 1024);
+    for (unsigned i = 0; i < 8; ++i) finish(i);
+    retry(8, cold);
+    finish(8);
+    CHECK(directoryScans == readers * (files + 2));
+    printf("PASS READDIR/PLUS: %u late readers, %u JUKEBOX, %u native entries\n",
+           readers, retries, directoryScans);
+    {
+        CNFS3Prog abandoned;
+        abandoned.SetLogOn(false);
+        for (unsigned i = 0; i < 7; ++i) retry(i, abandoned);
+        // The eighth scan is still in flight when the ninth arrives.
+        const auto before = directoryScans;
+        bool overlapped = false;
+        beforeScan = [&] {
+            if (directoryScans != before) return;
+            std::thread ninth([&] {
+                retry(8, abandoned);
+                CHECK(directoryScans == 0);
+            });
+            CHECK(WaitForSingleObject(ninth.native_handle(), 5000) == WAIT_OBJECT_0);
+            ninth.join();
+            overlapped = true;
+        };
+        retry(7, abandoned);
+        beforeScan = {};
+        CHECK(overlapped && directoryScans == before + 1024);
+        // A restart can cache names without evicting any of the eight searches.
+        auto first = readPage(16, {}, 4096, 0, 0, dirs[0], abandoned);
+        readPage(17, first, 4096, 4096, 0, dirs[0], abandoned);
+        retry(8, abandoned);
+        CHECK(directoryScans == before + 2048);
+        // Absent clients cannot reserve all searches indefinitely.
+        directoryTicks += 30000;
+        retry(8, abandoned);
+        CHECK(directoryScans == before + 3072);
+        CHECK(readPage(17, cursors[8], 4096, 4096, 0, dirs[8], abandoned).eof);
+    }
+    slowDirectory = false;
+    for (unsigned i = 0; i < readers; ++i) {
+        for (unsigned j = 0; j < files; ++j)
+            CHECK(DeleteFileA((path(i) + "\\" + std::to_string(j)).c_str()));
+        CHECK(RemoveDirectoryA(path(i).c_str()));
+    }
+}
+
 static void checkDirectoryWindows()
 {
     const std::string path = root + "\\window-pages";
@@ -2279,6 +2361,7 @@ int main(int argc, char **argv)
     checkGuardedSetattr();
     checkIndependentListings();
     checkDirectoryWindows();
+    checkLateReaders();
     checkPlusPagination();
     checkRenameDuringScan();
     checkWriteBoundaries();

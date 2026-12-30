@@ -302,6 +302,7 @@ class CNFS3Prog : public CRPCProg
         cookie3 start;
         // A nonzero resume position is an unfinished prefix, never a reply window.
         cookie3 resume = 0;
+        ULONGLONG savedAt = 0;
         cookie3 NextIndex() const { return resume ? resume : start + names.size(); }
         std::vector<std::string> names;
         bool eof;
@@ -315,17 +316,20 @@ class CNFS3Prog : public CRPCProg
     struct DirectoryCache {
         std::mutex mutex;
         std::list<std::shared_ptr<DirectoryWindow>> windows;
+        std::list<std::shared_ptr<DirectoryWindow>> checkpoints;
         // A request owns the window until its final verifier check. If all
         // replies fail, the unvalidated window must disappear on its own.
         struct Pending {
             std::weak_ptr<DirectoryWindow> window;
             std::shared_future<nfsstat3> loaded;
             bool restart;
+            bool reservesSearch;
         };
         std::list<Pending> pending;
         std::shared_ptr<DirectoryWindow> Get(const std::string &path, fileid3 id, cookieverf3 verifier,
                                             cookie3 cookie, bool &miss, nfsstat3 &status);
         void Publish(const std::shared_ptr<DirectoryWindow> &window, bool restart);
+        bool ReclaimIdleSearch();
         void Trim();
     };
     // The registered program owns the cache. Synchronous requests borrow it.

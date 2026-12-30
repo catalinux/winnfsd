@@ -32,16 +32,16 @@ class IntegrationRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "standard UNC"):
             self.run_tests.unc(str(self.base))
 
-    def test_linux_retries_require_one_jukebox_per_procedure(self):
+    def test_linux_retries_require_bounded_jukebox_per_procedure(self):
         log = self.logs / "vagrant-server.log"
         plain = "[12:34:56] NFS READDIR large  JUKEBOX\n"
         plus = "[12:34:57] NFS READDIRPLUS large  JUKEBOX\n"
-        for lines in ("", plus, plain, plain * 2 + plus, plain + plus * 2):
-            log.write_text(lines)
+        for a, b in ((0, 0), (8, 10), (9, 11), (11, 9), (10, 8)):
+            log.write_text(plain * a + plus * b)
             with self.assertRaisesRegex(RuntimeError, "JUKEBOX"):
                 Run.check_retries(log)
-        log.write_text(plain + plus + "[12:35:02] NFS READDIRPLUS JUKEBOX-test/large  \n")
-        Run.check_retries(log)
+        log.write_text(plain * 9 + plus * 10 + "[12:35:02] NFS READDIRPLUS JUKEBOX-test/large  \n")
+        self.assertEqual(Run.check_retries(log), {"READDIR": 9, "READDIRPLUS": 10})
 
     def test_failed_guest_is_destroyed_in_its_own_environment(self):
         calls = []

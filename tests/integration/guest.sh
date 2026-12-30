@@ -25,7 +25,7 @@ test "$(findmnt -rn -M "$mnt" -o SOURCE,FSTYPE)" = "127.0.0.1:/lab nfs"
 test "$(cat "$mnt/marker")" = "$marker"
 
 uname -sr
-timeout 300 python3 -u - "$mnt" "$opts" "$marker" <<'PY'
+timeout 900 python3 -u - "$mnt" "$opts" "$marker" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
@@ -91,23 +91,29 @@ with ThreadPoolExecutor(4) as pool:
 assert (root / 'marker').read_text() == marker
 print('PASS Linux concurrent MOUNT')
 
-# Separate superblocks keep the second and third listings out of the
-# first reader's page cache. Only the server shares directory windows.
+# Separate superblocks keep the readers out of each other's page cache.
 def first_page(path):
     with os.scandir(path) as entries:
         next(entries)
 
-def during_retry(path):
-    time.sleep(2)
-    first_page(path)
+def consume(entries, expected, mode, limit=None):
+    for count, item in enumerate(entries, 1):
+        expected.remove(item.name)  # Reject duplicates and unexpected names.
+        if mode == 'READDIRPLUS':
+            assert item.stat().st_size == 0
+        if count == limit:
+            return
+    assert limit is None and not expected, len(expected)
 
+readers = 9
+names = {f'{i:05d}' for i in range(33000)}
 for mode in ('READDIR', 'READDIRPLUS'):
     # Linux 5.15 rejects rdirplus=force. Its default client chooses PLUS
     # when the caller uses entry attributes. The host checks both RPCs.
     options = f'{opts},ro' + (',nordirplus' if mode == 'READDIR' else '')
-    with ExitStack() as mounts, ThreadPoolExecutor(1) as pool:
+    with ExitStack() as mounts, ThreadPoolExecutor(readers) as pool:
         paths = []
-        for i in range(3):
+        for i in range(readers + 2):
             point = Path.cwd() / f'reader-{i}'
             point.mkdir(exist_ok=True)
             subprocess.run(['sudo', '-n', 'mount', '-t', 'nfs', '-o', options,
@@ -115,17 +121,20 @@ for mode in ('READDIR', 'READDIRPLUS'):
             mounts.callback(subprocess.run, ['sudo', '-n', 'umount', point], check=True)
             assert (point / 'marker').read_text() == marker
             paths.append(point / 'large')
-        expected = {f'{i:05d}' for i in range(24000)}
-        with os.scandir(paths[0]) as entries:
-            for count, item in enumerate(entries, 1):
-                expected.remove(item.name)  # Reject duplicates and unexpected names.
-                if mode == 'READDIRPLUS':
-                    assert item.stat().st_size == 0
-                if count == 20000:
-                    first_page(paths[1])
-                    interleaved = pool.submit(during_retry, paths[2])
-            assert not expected, len(expected)
-            interleaved.result()
+        # Pause in distinct late windows so the server cannot coalesce the
+        # nine misses. A fresh listing evicts all their warm windows.
+        paused = []
+        for i in range(readers):
+            entries = mounts.enter_context(os.scandir(paths[i]))
+            expected = names.copy()
+            consume(entries, expected, mode, 18500 + 1536 * i)
+            paused.append((entries, expected))
+        first_page(paths[-2])
+        tails = [pool.submit(consume, entries, expected, mode) for entries, expected in paused]
+        time.sleep(2)  # Restart again during the kernel's JUKEBOX retry delay.
+        first_page(paths[-1])
+        for tail in tails:
+            tail.result()
         print('PASS Linux listing', mode)
 PY
 
