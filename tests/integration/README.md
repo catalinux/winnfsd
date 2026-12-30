@@ -37,7 +37,7 @@ leave the pre-existing directory intact. The test uses both the long and
 | --- | --- |
 | node | RPC over TCP and UDP, directory pagination, FILE_SYNC across forced restarts, junctions and a second junction run with the CP932 manifest |
 | python | Startup with each TCP and UDP port occupied in turn, listener cleanup, RpcTcpTests against a temporary server and a clean exit on quit |
-| unc | All five native suites with both UNC aliases enabled, followed by the Node RPC suite on that share |
+| unc | All five native suites with both UNC aliases and a file-table sweep on the share, followed by the Node RPC suite on that share |
 | vagrant | Linux NFSv3 rename, links, name lengths, concurrent mounts, JUKEBOX retries, four Connectathon groups, Git checkout of Monolog 1.19.0 and Composer installation with an autoload check |
 
 The Node suite resets 30 TCP connections after sending partial portmapper
@@ -68,6 +68,18 @@ drive share for the run's log directory. It never creates an SMB share or
 changes permissions. Supply a standard UNC path if the administrative
 share is unavailable. The Node suite exercises paths over 1,024 characters.
 The runner logs the export parent length.
+
+The file-table suite starts a fresh process with `--remote-sweep`. With
+`WINNFSD_TEST_UNC_ROOT` set it creates 263 temporary files and a nested
+directory on that share.
+Otherwise the native suite exercises the same worker on local files.
+The test holds a speculative probe until the triggering lookup and a
+second insertion return. It prints the first lookup's elapsed time in
+`native-unc.log`. The pass condition is the order of those events, so it
+does not depend on network speed. The test also checks slot reuse,
+resumption after a slow first probe, direct checks during backoff, and
+delayed results after the original file returns, a child of a restored
+directory is reopened or a new generation occupies a slot.
 
 The Vagrant group creates its own headless VirtualBox machine and leaves
 `tests/Vagrantfile` and existing VMs alone. The VM uses NAT, no synced folders

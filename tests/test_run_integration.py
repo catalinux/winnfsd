@@ -21,12 +21,15 @@ class IntegrationRunnerTests(unittest.TestCase):
     def test_native_skip_is_not_unc_success(self):
         scratch = self.base / "scratch"
         scratch.mkdir()
-        with patch("run_integration.tempfile.TemporaryDirectory",
-                   return_value=contextlib.nullcontext(str(scratch))), \
-                patch.object(self.run_tests, "command", return_value="UNC mount integration skipped") as cmd:
-            with self.assertRaisesRegex(RuntimeError, "UNC checks did not run"):
-                self.run_tests.unc(r"\\server\share")
-            self.assertEqual(cmd.call_count, 1)
+        for output in ("UNC mount integration skipped", "PASS UNC sweep", "/unc-extended"):
+            with (
+                self.subTest(output=output),
+                patch("run_integration.tempfile.TemporaryDirectory", return_value=contextlib.nullcontext(str(scratch))),
+                patch.object(self.run_tests, "command", return_value=output) as cmd,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "UNC checks did not run"):
+                    self.run_tests.unc(r"\\server\share")
+                self.assertEqual(cmd.call_count, 1)
 
     def test_local_directory_is_not_an_unc_share(self):
         with self.assertRaisesRegex(ValueError, "standard UNC"):

@@ -1,6 +1,8 @@
 #include "../src/FileTable.h"
 #include "../src/conv.h"
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdio.h>
 #include <string>
@@ -11,8 +13,10 @@
 extern void RemovePathFromFileTable(char *path);
 
 #ifdef WINNFSD_TABLE_TEST
+bool NfsTestForceRemoteSweep;
+extern bool NfsTestWaitForSweep();
 static ULONGLONG sweepClock;
-static unsigned probes;
+static unsigned probes, slowProbe;
 static HANDLE probeStarted, lookupDone;
 static bool overlapped;
 ULONGLONG NfsTestSweepTicks(bool completed)
@@ -21,7 +25,7 @@ ULONGLONG NfsTestSweepTicks(bool completed)
         SetEvent(probeStarted);
         overlapped = WaitForSingleObject(lookupDone, 5000) == WAIT_OBJECT_0;
         sweepClock += 50;
-    }
+    } else if (completed && probes == slowProbe) sweepClock += 50;
     return sweepClock;
 }
 #endif
@@ -33,7 +37,100 @@ static bool copyHandle(const char *path, unsigned char (&out)[64]) {
     return true;
 }
 
-int main() {
+#ifdef WINNFSD_TABLE_TEST
+// Start with an empty table so the first sample is the deleted file in
+// slot zero. Exercise the same worker on local CI and real UNC exports.
+static int checkRemoteSweep()
+{
+    const char *unc = getenv("WINNFSD_TEST_UNC_ROOT");
+    NfsTestForceRemoteSweep = !unc || !*unc;
+    std::string root = NfsTestForceRemoteSweep ? "build-codex" : unc;
+    root += "\\sweep-" + std::to_string(GetCurrentProcessId());
+    if (!CreateDirectoryA(root.c_str(), NULL)) return 50;
+    RegisterNfsExportRoot(root.c_str());
+    auto name = [&](unsigned i) {
+        return root + (i == 6 ? "\\5\\" : "\\") + std::to_string(i);
+    };
+    auto create = [&](unsigned i) {
+        if (i == 5) return CreateDirectoryA(name(i).c_str(), NULL) != FALSE;
+        HANDLE file = CreateFileA(name(i).c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+        return file != INVALID_HANDLE_VALUE && CloseHandle(file);
+    };
+    constexpr unsigned files = 264;
+    unsigned char handles[files][64];
+    auto lookup = [&](unsigned i) { return copyHandle(name(i).c_str(), handles[i]); };
+    for (unsigned i = 0; i < files; ++i)
+        if (!create(i) || (i < 255 && !lookup(i))) return 51;
+    if (!DeleteFileA(name(0).c_str())) return 52;
+    probeStarted = CreateEvent(NULL, TRUE, FALSE, NULL);
+    lookupDone = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!probeStarted || !lookupDone) return 53;
+
+    // The first probe cannot finish until this same thread has returned
+    // from the triggering lookup and completed another insertion.
+    const auto start = std::chrono::steady_clock::now();
+    const bool inserted = lookup(255);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const bool progress = inserted && WaitForSingleObject(probeStarted, 5000) == WAIT_OBJECT_0 && lookup(256);
+    SetEvent(lookupDone);
+    if (!NfsTestWaitForSweep() || !progress || !overlapped || probes != 1) return 54;
+    CloseHandle(probeStarted);
+    CloseHandle(lookupDone);
+
+    // Collect the result, then reuse the missing slot during backoff.
+    std::string path;
+    if (!lookup(257) || !lookup(258) || probes != 1 ||
+        memcmp(handles[0], handles[258], sizeof(unsigned)) || !memcmp(handles[0], handles[258], 32) ||
+        GetFilePath(handles[0], path) || !GetFilePath(handles[258], path) || path != name(258) ||
+        !GetFilePath(handles[1], path) || path != name(1)) return 55;
+    // A direct check must still see deletion during the pause.
+    if (!DeleteFileA(name(3).c_str()) || GetFilePath(handles[3], path)) return 56;
+
+    // Both names disappear during the second batch. Restore and validate
+    // the same file at slot 1, but issue a new generation for slot 2.
+    sweepClock += 1000;
+    const auto parked = root + "\\parked";
+    if (!MoveFileA(name(1).c_str(), parked.c_str()) || !DeleteFileA(name(2).c_str()) ||
+        !lookup(259) || !NfsTestWaitForSweep() || probes != 3 ||
+        !MoveFileA(parked.c_str(), name(1).c_str()) ||
+        !GetFilePath(handles[1], path) || path != name(1)) return 57;
+    auto replaced = name(2);
+    RemovePathFromFileTable(&replaced[0]);
+    // Slot 3 will take the entire time budget. Slot 4 must be sampled
+    // after the pause even though its path was already copied.
+    slowProbe = 4;
+    if (!DeleteFileA(name(4).c_str())) return 61;
+    unsigned char replacement[64];
+    if (!create(2) || !copyHandle(replaced.c_str(), replacement) || !NfsTestWaitForSweep() ||
+        memcmp(handles[2], replacement, sizeof(unsigned)) || !memcmp(handles[2], replacement, 32) ||
+        GetFilePath(handles[2], path) || !GetFilePath(replacement, path) || path != replaced ||
+        !GetFilePath(handles[1], path) || path != name(1)) return 58;
+    if (!lookup(260) || probes != 4) return 62;
+    sweepClock += 1000;
+    // The next batch sees both slot 4 and directory 5 missing. Reopening
+    // its child after restoring the directory must protect the whole path.
+    if (!MoveFileA(name(5).c_str(), parked.c_str()) || !lookup(261) || !NfsTestWaitForSweep() ||
+        !MoveFileA(parked.c_str(), name(5).c_str()) ||
+        !GetFilePath(handles[6], path) || path != name(6)) return 64;
+    if (!lookup(262) || !NfsTestWaitForSweep() ||
+        !GetFilePath(handles[6], path) || path != name(6) ||
+        !GetFilePath(handles[5], path) || path != name(5)) return 65;
+    if (!lookup(263) || !NfsTestWaitForSweep() || memcmp(handles[4], handles[263], sizeof(unsigned)) ||
+        GetFilePath(handles[4], path) || !GetFilePath(handles[263], path) || path != name(263)) return 63;
+    for (unsigned i = 1; i < files; ++i)
+        if (i != 3 && i != 4 && i != 5 && !DeleteFileA(name(i).c_str())) return 59;
+    if (!RemoveDirectoryA(name(5).c_str()) || !RemoveDirectoryA(root.c_str())) return 60;
+    printf("PASS %s sweep: triggering lookup %.3f ms, nonblocking probe, backoff and generation reuse\n",
+           NfsTestForceRemoteSweep ? "simulated remote" : "UNC",
+           std::chrono::duration<double, std::milli>(elapsed).count());
+    return 0;
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef WINNFSD_TABLE_TEST
+    if (argc == 2 && !strcmp(argv[1], "--remote-sweep")) return checkRemoteSweep();
+#endif
     if (_conv_from_utf8(NULL) || _conv_to_932(NULL) || _utf8_to_932("\xff")) return 1;
     wchar_t *empty = _conv_from_utf8("");
     if (!empty || *empty) return 2;

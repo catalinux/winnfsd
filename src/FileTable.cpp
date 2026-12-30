@@ -2,6 +2,7 @@
 #include "FileTree.h"
 #include "conv.h"
 #include <algorithm>
+#include <chrono>
 #include <string.h>
 #include <io.h>
 #include <stdio.h>
@@ -305,6 +306,14 @@ unsigned char *CFileTable::GetHandleByPath(const char *path, FileIdentityCheck *
     return handle;
 }
 
+// Called under the table lock. Retiring a directory invalidates its entire
+// subtree, so a newer successful open also supersedes probes of its parents.
+static void RevalidatePath(tree_node_<FILE_ITEM> *node)
+{
+    for (; node; node = node->parent)
+        node->data.revalidated = true;
+}
+
 unsigned char *CFileTable::FindOrAdd(const char *path, FileIdentityCheck *check, NfsMetadata *opened, bool *added)
 {
     if (!path) return NULL;
@@ -342,6 +351,7 @@ unsigned char *CFileTable::FindOrAdd(const char *path, FileIdentityCheck *check,
     }
 
     node->data.attributesHint = entry.info.dwFileAttributes;
+    RevalidatePath(node);
     if (opened) *opened = std::move(entry);
 	static thread_local unsigned char snapshot[kHandleSize];
 	memcpy(snapshot, node->data.handle, sizeof(snapshot));
@@ -353,22 +363,33 @@ static bool MissingName(DWORD error)
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
-void CFileTable::RetireMissing(const unsigned char *handle, const std::string &path)
+static bool ConfirmMissing(const std::string &path, const std::string *savedRoot = nullptr)
 {
     // Probe the entry itself. Sharing violations, permissions and offline
     // exports must not retire handles. Never hold the table lock during I/O.
-    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES || !MissingName(GetLastError())) return;
-    const auto root = ExportRootFor(path);
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES || !MissingName(GetLastError())) return false;
     FileIdentity identity;
-    if (root.empty() || !ReadFileIdentity(root.c_str(), identity)) return;
+    if (savedRoot) return !savedRoot->empty() && ReadFileIdentity(savedRoot->c_str(), identity);
+    const auto root = ExportRootFor(path);
+    return !root.empty() && ReadFileIdentity(root.c_str(), identity);
+}
 
+void CFileTable::RetireMissing(const unsigned char *handle, const std::string &path)
+{
+    if (ConfirmMissing(path)) RetireIfUnchanged(handle, path);
+}
+
+void CFileTable::RetireIfUnchanged(const unsigned char *handle, const std::string &path, bool deferred)
+{
     unsigned int id;
     memcpy(&id, handle, sizeof(id));
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     auto *node = GetItemByID(id);
     // During the probe a rename may have preserved the generation, or a
     // new object may have taken the same slot. Check both name and handle.
-    if (node && !memcmp(handle, node->data.handle, kHandleSize) &&
+    // A name can also disappear and return with the same identity. A
+    // successful lookup since sampling supersedes the deferred observation.
+    if (node && !(deferred && node->data.revalidated) && !memcmp(handle, node->data.handle, kHandleSize) &&
         g_FileTree.FindFileItemForPath(path.c_str()) == node) {
         RemoveItem(path.c_str());
         // A confirmed host deletion merits a short burst of closer checks.
@@ -388,20 +409,58 @@ static ULONGLONG SweepTicks(bool completed = false)
 #endif
 }
 
+static constexpr ULONGLONG kSweepPauseMs = 1000;
+
+static ULONGLONG SweepBackoff(ULONGLONG started)
+{
+    const auto finished = SweepTicks(true);
+    return finished - started >= 32 ? finished + kSweepPauseMs : 0;
+}
+
+static bool IsUncSweep(const std::string &path)
+{
+#ifdef WINNFSD_TABLE_TEST
+    extern bool NfsTestForceRemoteSweep;
+    if (NfsTestForceRemoteSweep) return true;
+#endif
+    return path.compare(0, 2, "\\\\") == 0 &&
+        (path.compare(0, 4, "\\\\?\\") != 0 || !_strnicmp(path.c_str(), "\\\\?\\UNC\\", 8));
+}
+
+#ifdef WINNFSD_TABLE_TEST
+bool NfsTestWaitForSweep()
+{
+    std::lock_guard<std::mutex> lock(g_FileTable.m_sweepMutex);
+    auto &task = g_FileTable.m_remoteSweep;
+    return task.valid() && task.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+}
+#endif
+
 void CFileTable::SweepMissing()
 {
     // Optional reclamation must not queue other lookups behind a slow share.
     std::unique_lock<std::mutex> sweep(m_sweepMutex, std::try_to_lock);
-    if (!sweep || SweepTicks() < m_sweepAfter) return;
-    for (unsigned probe = 0; probe < 2; ++probe) {
-        unsigned char handle[kHandleSize];
-        std::string path;
+    if (!sweep) return;
+    if (m_remoteSweep.valid()) {
+        if (m_remoteSweep.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+        const auto result = m_remoteSweep.get();
+        // Only this sweep advances the cursor. Return the unexamined
+        // second slot if the first probe exhausted the time budget.
+        if (result.retryLast) --m_sweepCursor;
+        for (const auto &item : result.probes)
+            if (item.missing) RetireIfUnchanged(item.handle, item.path, true);
+        m_sweepAfter = result.after;
+    }
+    if (SweepTicks() < m_sweepAfter) return;
+    RemoteSweep batch;
+    bool remote = false;
+    for (auto &item : batch.probes) {
         {
             std::lock_guard<std::recursive_mutex> lock(m_mutex);
-            if (m_items.size() - m_freeSlots.size() < 256) return;
+            if (m_items.size() - m_freeSlots.size() < 256) break;
             if (m_probeDelay) {
                 --m_probeDelay;
-                return;
+                break;
             }
             // Avoid two extra metadata calls per file on a cold listing.
             // Sample once per 16 additions until a missing entry is found.
@@ -410,18 +469,44 @@ void CFileTable::SweepMissing()
             if (m_sweepCursor == m_items.size()) m_sweepCursor = 0;
             auto *node = m_items[m_sweepCursor++];
             if (!node) continue;
-            memcpy(handle, node->data.handle, sizeof(handle));
-            g_FileTree.GetNodeFullPath(node, path);
+            memcpy(item.handle, node->data.handle, sizeof(item.handle));
+            g_FileTree.GetNodeFullPath(node, item.path);
+            remote = remote || IsUncSweep(item.path);
+            if (remote) node->data.revalidated = false;
+        }
+        if (remote) {
+            // The sampled entry may be on a different export than the new name.
+            item.root = ExportRootFor(item.path);
+            continue;
         }
         const auto started = SweepTicks();
-        RetireMissing(handle, path);
-        const auto finished = SweepTicks(true);
-        if (finished - started >= 32) {
-            // Only defer speculative work. A direct stale-handle check still
-            // validates the name, export root and generation immediately.
-            m_sweepAfter = finished + 1000;
-            return;
-        }
+        RetireMissing(item.handle, item.path);
+        item.path.clear();
+        m_sweepAfter = SweepBackoff(started);
+        if (m_sweepAfter) return;
+    }
+    if (!remote) return;
+
+    // At most one batch, with no queue. The worker owns only snapshots:
+    // no tree pointers, namespace lock or references to process globals.
+    // A later insertion applies the result after checking path and generation.
+    try {
+        m_remoteSweep = std::async(std::launch::async, [batch = std::move(batch)]() mutable {
+            for (auto &item : batch.probes) {
+                if (item.path.empty()) continue;
+                if (batch.after) {
+                    batch.retryLast = true;
+                    break;
+                }
+                const auto started = SweepTicks();
+                item.missing = ConfirmMissing(item.path, &item.root);
+                batch.after = SweepBackoff(started);
+            }
+            return std::move(batch);
+        });
+    } catch (const std::system_error &) {
+        // A failed worker launch must not fail the lookup or block on SMB.
+        m_sweepAfter = SweepTicks() + kSweepPauseMs;
     }
 }
 
@@ -472,6 +557,7 @@ NfsMetadata CFileTable::OpenByHandle(unsigned char *handle, std::string &path, O
         failed.error = entry.error;
         return failed;
     }
+    RevalidatePath(node);
     // A long-lived handle may see read-only changes without another LOOKUP.
     if (probe && node->data.attributesHint != entry.info.dwFileAttributes)
         node->data.attributesHint = entry.info.dwFileAttributes;
@@ -495,6 +581,7 @@ bool CFileTable::MatchesOpenHandle(unsigned char *handle, intptr_t nativeHandle,
         auto *node = GetItemByID(id);
         if (!node || memcmp(handle, node->data.handle, kHandleSize) != 0 ||
             !SameFileIdentity(node->data.identity, identity)) return false;
+        RevalidatePath(node);
         g_FileTree.GetNodeFullPath(node, requested);
     }
     return IsOpenPathAllowed(reinterpret_cast<HANDLE>(nativeHandle), requested, error);
@@ -609,6 +696,7 @@ void CFileTable::RenameFile(const char *pathFrom, const char *pathTo, const File
     if (ReadFileIdentity(pathTo, moved) && SameFileIndex(source, moved))
         node->data.identity = moved;
     g_FileTree.RenameItem(node, pathTo);
+    RevalidatePath(node);
 }
 
 // Keep the stored spelling as the tree key. A rename destination still

@@ -7,10 +7,6 @@
    Both can retry without delete access. A subsequent initialization
    failure can then leave the entry in place.
    See [creation tests](#nfsv3-file-types-and-directory-operations).
-2. **Remote storage.** Measure the first slow file-table probe on an
-   SMB export. The current backoff helps later insertions. Check the
-   latency of the triggering request alongside slot reclamation and
-   handle validity. See [handle lifetime](#rpc-concurrency-and-handle-lifetime).
 
 ## RPC concurrency and handle lifetime
 
@@ -67,13 +63,40 @@ arrive, so files deleted outside NFS need not be requested again. Starting
 at 256 occupied slots, it normally checks one slot per 16 new entries.
 A confirmed deletion accelerates the next 32 probes to at most two per
 addition. This is incremental reclamation, with no background timer or
-hard limit on live handles. Only one insertion at a time does speculative
-work. Other insertions skip it instead of waiting. A probe lasting at
-least 32 ms suspends speculative work for one second across the table.
-The first lookup still pays for that probe. Direct stale-handle checks
-continue during the pause. The file table test uses an event to finish
-a concurrent insertion while a probe is paused, advances a test clock,
-and verifies slot reuse across 2,048 deletions with a live sibling.
+hard limit on live handles. A probe lasting at least 32 ms suspends
+speculative work for one second across the table. Direct stale-handle
+checks continue during the pause.
+
+The table checks the sampled path, which can belong to a different
+export from the triggering request. Local probes run inline. A standard
+or extended UNC path sends the rest of the batch to one asynchronous
+task. It owns copies of the paths, export roots and handles. Insertions
+skip speculative work while the task is running. There is no queue.
+A later insertion collects the result without waiting and retires a
+missing entry only if its path and handle still match and no successful
+open has revalidated it or a descendant since sampling. A slot therefore becomes
+available one or more insertions later than with an inline check.
+
+The [native file-table test](tests/file_table_test.cpp) checks 2,048
+host deletions with a live sibling. Its separate `--remote-sweep` case
+requires the triggering lookup and another insertion to finish while
+the probe is paused. It advances a test clock through backoff and
+checks both a restored file and a replacement in the same slot. If a
+slow first probe stops a two-slot batch, the next sweep must revisit
+the second slot. The [UNC integration suite](tests/integration/README.md)
+runs that case against an SMB export.
+
+In six alternating pairs against `91d0b97` on a Windows loopback SMB
+share (MSVC x64, /O2), an in-process NFSv3 LOOKUP added the 256th
+entry and triggered the first probe. With a 100 ms pause injected
+after the SMB call, the synchronous version took a median of 105.22 ms
+per LOOKUP and the asynchronous version took 5.38 ms. Without the delay,
+medians were 4.31 ms and 4.64 ms respectively. The fast-share timings
+overlapped. This measures the effect of waiting for a slow probe,
+with no NFS transport or physical network in the measurement.
+In a separate run on the same share, 2,048 create, lookup and delete
+cycles reused 1,628 slots and reached slot 420. The export handle
+remained valid and the first deleted file's handle was stale.
 
 In a separate local MSVC x64 comparison with `75627aa`, creating,
 acquiring and deleting 20,000 distinct files reached slot 271 instead

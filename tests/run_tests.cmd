@@ -57,6 +57,10 @@ if not "%errorlevel%"=="0" goto failed
 echo [RUN] %1
 call :execute %1
 if not "%errorlevel%"=="0" goto failed
+if "%1"=="file_table_test" (
+    call :execute %1 --remote-sweep
+    if errorlevel 1 goto failed
+)
 if not "%1"=="nfs_storage_test" goto passed
 
 rem Relink the same storage test with Japanese ANSI encoding for this process only.

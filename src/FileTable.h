@@ -3,6 +3,7 @@
 
 #include <string>
 #include <functional>
+#include <future>
 #include <vector>
 
 #include "tree.hh"
@@ -30,6 +31,7 @@ struct FILE_ITEM {
     unsigned char handle[64] = {};
     FileIdentity identity = {};
     DWORD attributesHint = 0; // Only predicts the desired access for the next open.
+    bool revalidated = false; // This path or a descendant was validated since sampling.
 };
 
 struct CloseNfsFile {
@@ -82,10 +84,25 @@ class CFileTable
     ULONGLONG m_sweepAfter = 0;
     size_t m_sweepCursor = 0;
     unsigned m_probeDelay = 0, m_sweepRemaining = 0;
+    struct SweepProbe {
+        unsigned char handle[sizeof(FILE_ITEM::handle)] = {};
+        std::string path, root;
+        bool missing = false;
+    };
+    struct RemoteSweep {
+        SweepProbe probes[2];
+        ULONGLONG after = 0;
+        bool retryLast = false;
+    };
+    std::future<RemoteSweep> m_remoteSweep;
+#ifdef WINNFSD_TABLE_TEST
+    friend bool NfsTestWaitForSweep();
+#endif
     unsigned char *FindOrAdd(const char *path, FileIdentityCheck *check = nullptr,
                              NfsMetadata *opened = nullptr, bool *added = nullptr);
     void SweepMissing();
     void RetireMissing(const unsigned char *handle, const std::string &path);
+    void RetireIfUnchanged(const unsigned char *handle, const std::string &path, bool deferred = false);
     tree_node_<FILE_ITEM>* AddItem(const char *path);
     tree_node_<FILE_ITEM>* GetItemByID(unsigned int id);
     void InvalidateSubtree(tree_node_<FILE_ITEM>* node);

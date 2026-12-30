@@ -183,7 +183,8 @@ class Run:
             env = dict(self.env, WINNFSD_TEST_UNC_ROOT=export, CODEX_TEST_EXPORT_PATH=export)
             output = self.command("native-unc", ["cmd.exe", "/d", "/c", r"tests\run_tests.cmd"],
                                   env=env, timeout=600)
-            if "/unc-extended" not in output or "UNC mount integration skipped" in output:
+            if ("/unc-extended" not in output or "UNC mount integration skipped" in output
+                    or "PASS UNC sweep" not in output):
                 raise RuntimeError("Native UNC checks did not run")
             self.check_ports()
             self.command("node-unc", ["node", "tests/rpc_tcp_node_test.js"], env=env)
