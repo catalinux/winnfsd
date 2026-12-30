@@ -490,12 +490,8 @@ static ULONGLONG SweepBackoff(ULONGLONG started)
     return finished - started >= 32 ? finished + kSweepPauseMs : 0;
 }
 
-static bool IsUncSweep(const std::string &path)
+bool IsUncPath(const std::string &path)
 {
-#ifdef WINNFSD_TABLE_TEST
-    extern bool NfsTestForceRemoteSweep;
-    if (NfsTestForceRemoteSweep) return true;
-#endif
     return path.compare(0, 2, "\\\\") == 0 &&
         (path.compare(0, 4, "\\\\?\\") != 0 || !_strnicmp(path.c_str(), "\\\\?\\UNC\\", 8));
 }
@@ -560,7 +556,11 @@ void CFileTable::SweepMissing()
             if (!node) continue;
             memcpy(item.handle, node->data.handle, sizeof(item.handle));
             g_FileTree.GetNodeFullPath(node, item.path);
-            remote = remote || IsUncSweep(item.path);
+            remote = remote || IsUncPath(item.path);
+#ifdef WINNFSD_TABLE_TEST
+            extern bool NfsTestForceRemoteSweep;
+            remote = remote || NfsTestForceRemoteSweep;
+#endif
             if (remote) node->data.revalidated = false;
         }
         if (remote) {

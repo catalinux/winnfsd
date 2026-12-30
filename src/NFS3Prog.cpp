@@ -1887,10 +1887,21 @@ nfsstat3 CNFS3Prog::ReadDirectoryEntries(bool plus)
         Write(&dir_attributes);
         return status;
     };
-    // Sample the verified directory handle once. The post-scan validation
-    // below must still reopen the name to catch host-side replacements.
-    nfsstat3 status = RequestAttributes(directory, dir_attributes.attributes, path);
-    if (status != NFS3_OK) return failure(status);
+    nfsstat3 status = NFS3_OK;
+    {
+        auto opened = OpenNfsAttributes(directory.contents.get(), path);
+        if (!opened) return failure(HandleStatus(opened));
+        PrintLog(" %s ", path.c_str());
+        if (IsUncPath(path)) {
+            // SMB can retain pre-mutation timestamps on the first handle.
+            // Reopen before deriving the verifier, even for cookie zero.
+            opened.file.reset();
+            if (!GetFileAttributesForNFS(path.c_str(), &dir_attributes.attributes, &directory, &status))
+                return failure(status);
+        } else {
+            FillOpenAttributes(opened, dir_attributes.attributes);
+        }
+    }
     dir_attributes.attributes_follow = true;
     if (dir_attributes.attributes.type != NF3DIR) return failure(NFS3ERR_NOTDIR);
 
@@ -2579,11 +2590,6 @@ bool CNFS3Prog::GetFileAttributesForNFS(const char *path, fattr3 *pAttr, const n
 nfsstat3 CNFS3Prog::RequestAttributes(const nfs_fh3 &object, fattr3 &attrs)
 {
     std::string path;
-    return RequestAttributes(object, attrs, path);
-}
-
-nfsstat3 CNFS3Prog::RequestAttributes(const nfs_fh3 &object, fattr3 &attrs, std::string &path)
-{
     auto file = OpenNfsAttributes(object.contents.get(), path);
     if (!file) return HandleStatus(file);
     PrintLog(" %s ", path.c_str());

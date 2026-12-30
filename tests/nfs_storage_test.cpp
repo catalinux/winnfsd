@@ -1776,6 +1776,34 @@ static void checkLateReaders()
     }
 }
 
+// A redirector can still report the directory timestamps from LOOKUP on
+// the first attributes-only open after populating a new directory.
+static void checkUncFirstPage()
+{
+    for (unsigned proc : {16u, 17u}) {
+        const auto name = "listing-" + std::to_string(proc);
+        const auto path = root + "\\" + name;
+        CHECK(CreateDirectoryA(path.c_str(), nullptr));
+        const auto dir = lookup(name.c_str());
+        const auto child = path + "\\child";
+        save(child, "X", 1);
+        const auto page = readPage(proc, {}, 4096, 4096, 0, dir);
+        CHECK(page.eof);
+        const auto id = GetFileID(child.c_str());
+        unsigned seen = 0;
+        for (const auto &item : page.entries) {
+            if (item.name == "." || item.name == "..") continue;
+            CHECK(item.name == "child" && id && item.id == id);
+            if (proc == 17) CHECK(!item.handle.empty());
+            ++seen;
+        }
+        CHECK(seen == 1);
+        CHECK(DeleteFileA(child.c_str()));
+        request(13, entry(name.c_str()), 0);
+    }
+    puts("PASS UNC READDIR and READDIRPLUS after populating a newly looked-up directory");
+}
+
 static void checkDirectoryIds()
 {
     const auto path = root + "\\ids";
@@ -2427,7 +2455,10 @@ int main(int argc, char **argv)
         printf("Creation fixture %s\n", root.c_str());
         RegisterNfsExportRoot(root.c_str());
         directory = handle(root);
-        if (!restricted) checkCreationRetry(false, false);
+        if (!restricted) {
+            checkUncFirstPage();
+            checkCreationRetry(false, false);
+        }
         checkCreationRetry(true, restricted);
         if (!restricted) CHECK(RemoveDirectoryA(root.c_str()));
         puts(restricted ? "PASS UNC creation retry: restricted ACL" : "PASS UNC creation retry: rollback and injected denial");

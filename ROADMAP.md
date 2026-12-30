@@ -54,8 +54,8 @@ fell from 32.83 ms (27.67–42.18) to 3.28 ms (2.80–3.81). Median of the
 three subsequent passes' mean fell from 33.44 to 3.24 ms. Each pass
 checked the complete set of names. No network speedup is inferred.
 
-**RD02 — READDIRPLUS.** Both listings now sample the directory on the
-initial verified open and revalidate it after assembly. PLUS uses the
+**RD02 — READDIRPLUS.** Both listings sample local directories on the
+initial verified open and revalidate them after assembly. PLUS uses the
 batch ID if the optional handle cannot fit. A handle still requires a
 validated child open. Tests cover a 56-byte reply, the one-byte-short
 case, ID agreement with a full reply, and failure on final validation.
@@ -74,6 +74,24 @@ The 4 KiB runs were noisy (294.07–1,486.06 vs 277.83–914.82 ms). The
 first six pairs gave medians of 559.29 and 567.79 ms, the next six 348.26
 and 302.75 ms. The reduction of one resolution per page was consistent.
 Both RD01 and RD02 passed all five x64 suites and Win32 storage with CP932.
+
+**RD02 SMB review.** On signed SMB 3.1.1 with Samba 4.19.5, five of five
+long-path listings at `4f49e4e` returned BAD_COOKIE on the first page
+after populating a directory. All five passed at RD01. The first open
+still reported old mtime and ctime, even when resampled on that handle.
+UNC listings now reopen the directory before computing the verifier and
+retain the independent check after assembly. The new `checkUncFirstPage`
+test failed on the old code and passed after the fix. The local reduction
+in path resolutions above does not apply to UNC directories.
+
+After the fix the standard Samba UNC run passed all five native suites
+and the complete Node RPC suite. Win32 storage passed both shares and
+CP932. Six new alternating NTFS pairs per case gave these medians with
+the same baselines and harness. READDIR first pass fell from 33.52 to
+2.97 ms. READDIRPLUS four-pass totals fell from 200.77 to 148.61 ms at
+256 bytes and from 357.93 to 316.11 ms at 4 KiB. Only four of six 4 KiB
+pairs improved. The page, handle and path resolution counts were unchanged
+from the table above.
 
 ## Next up
 

@@ -118,6 +118,7 @@ std::shared_timed_mutex &NfsNamespaceMutex();
 std::string JoinNfsPath(const std::string &directory, const std::string &child);
 extern bool FileExists(const char *path);
 bool ResolveFileName(std::string &path);
+bool IsUncPath(const std::string &path);
 uint64_t GetFileID(const BY_HANDLE_FILE_INFORMATION &info);
 uint64_t GetFileID(const char *path);
 uint64_t ParentDirectoryID(const std::string &path, uint64_t self);

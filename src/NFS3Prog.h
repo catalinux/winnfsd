@@ -358,7 +358,6 @@ class CNFS3Prog : public CRPCProg
     nfsstat3 ReadDirectory(std::string &dirName, std::string &fullPath,
                            diropargs3 &request, NfsMetadata &directory);
     nfsstat3 RequestAttributes(const nfs_fh3 &object, fattr3 &attrs);
-    nfsstat3 RequestAttributes(const nfs_fh3 &object, fattr3 &attrs, std::string &path);
     void FillOpenAttributes(NfsMetadata &entry, fattr3 &attrs);
     void CreatedEntry(const char *path, ftype3 type, post_op_fh3 &object, post_op_attr &attributes);
     nfsstat3 WriteCreationResult(nfsstat3 status, post_op_fh3 &object, post_op_attr &attributes,

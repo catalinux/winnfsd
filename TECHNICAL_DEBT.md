@@ -144,6 +144,13 @@ READDIR uses the batch ID when available. Reparse points and missing IDs
 still need per-name opens. A directory search retains its current native
 batch across window boundaries. A failure after the first batch returns
 an error instead of restarting in the middle of a listing.
+
+UNC listings retain the extra open before calculating the cookie verifier.
+On the [tested SMB share](ROADMAP.md#directory-optimizations-after-rm09),
+the first open could report timestamps from before a child was added.
+`checkUncFirstPage` populates a directory after LOOKUP, checks both listing
+procedures and compares the returned child ID with a separate open.
+
 A cold cookie with no retained window still requires walking the prefix.
 The server checks the elapsed time every 1,024 skipped names. If more
 prefix remains after 250 ms or 16,384 skipped names, it rechecks the
