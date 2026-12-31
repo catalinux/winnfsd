@@ -30,7 +30,13 @@ or pre-existing test data is required.
   for 256-byte replies. Both use a 4,096-byte dircount. Compare like-sized
   fixtures and budgets. Check pages and handles before comparing elapsed
   times. Resolutions count calls to ResolveOpenPath, not all Windows opens.
-  For A/B comparisons, compile the same perf-tree.cpp against each revision.
+
+For A/B comparisons, export each revision's `src` into a separate clean
+directory and use one revision of `tests` for both builds. The timer
+includes reply parsing in `readPage` from `tests/nfs_storage_test.cpp`.
+Check that this file, `perf-tree.cpp` and `build.cmd` match across both
+directories before compiling. Record both server revisions and the test
+revision. Keep the first traversal separate from the three repeats.
 
 Compare runs on the same filesystem with the same compiler flags and file
 count. Save stdout separately for each executable and workload. These

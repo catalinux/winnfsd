@@ -86,12 +86,28 @@ in path resolutions above does not apply to UNC directories.
 
 After the fix the standard Samba UNC run passed all five native suites
 and the complete Node RPC suite. Win32 storage passed both shares and
-CP932. Six new alternating NTFS pairs per case gave these medians with
-the same baselines and harness. READDIR first pass fell from 33.52 to
-2.97 ms. READDIRPLUS four-pass totals fell from 200.77 to 148.61 ms at
-256 bytes and from 357.93 to 316.11 ms at 4 KiB. Only four of six 4 KiB
-pairs improved. The page, handle and path resolution counts were unchanged
-from the table above.
+CP932. Six more alternating NTFS pairs per READDIRPLUS case used the
+same RD01 baseline and perf-tree driver. Median four-pass totals fell
+from 200.77 to 148.61 ms at 256 bytes and from 357.93 to 316.11 ms at
+4 KiB. Only four of six 4 KiB pairs improved. The page, handle and path
+resolution counts were unchanged from the table above.
+
+**Final READDIR comparison.** The first post-fix comparison used different
+reply parsers inside the timer. The following measurements replace it.
+Both builds used the same `tests` tree from `02220d4` with `src` from
+`ae4c7ab` or `02220d4`. Ten alternating pairs of `perf-tree 1100` ran on
+local NTFS with x64 MSVC C++14 /O2 /MT, one client and no cache flush.
+All 20 runs passed the name, file ID presence and cookie checks.
+
+| READDIR pass | Baseline ms, median [range] | Candidate ms, median [range] |
+| --- | ---: | ---: |
+| 0 | 30.980 [27.468–56.707] | 2.854 [2.442–4.970] |
+| 1 | 28.798 [26.629–80.662] | 2.901 [2.305–3.574] |
+| 2 | 29.611 [26.350–67.772] | 2.799 [2.423–4.204] |
+| 3 | 29.084 [27.521–72.656] | 2.782 [2.309–3.594] |
+
+First-pass time fell in all ten pairs. The median paired saving was
+27.974 ms (23.799–53.962 ms). The reduction between medians was 90.79%.
 
 ## Acceptance checks
 
